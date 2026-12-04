@@ -12,8 +12,11 @@ direction: a database failure that is not a bad id must not be masked.
 
 from __future__ import annotations
 
+import inspect
+import re
 import sqlite3
 import uuid
+from typing import get_args, get_type_hints
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -180,6 +183,74 @@ async def test_malformed_id_status_on_admin_routes(app_client):
                     malformed,
                     resp.text,
                 )
+
+
+def _is_uuid_annotation(annotation) -> bool:
+    """Only a bare uuid.UUID counts; Annotated wrappers are unwrapped first."""
+    while hasattr(annotation, "__metadata__"):
+        annotation = get_args(annotation)[0]
+    return annotation is uuid.UUID
+
+
+def _uuid_typed_path_params(endpoint, path: str) -> set[str]:
+    """Path-template params the route validates as UUID, endpoint or Depends.
+
+    Most workspace routes declare `workspace_id: str` and inherit the 422
+    from `require_existing_workspace` (`workspace_id: UUID`), so the Depends
+    tree is walked too.
+    """
+    names = set(re.findall(r"\{([^}]+)\}", path))
+    found: set[str] = set()
+    seen: set[int] = set()
+
+    def visit(func) -> None:
+        if func is None or id(func) in seen:
+            return
+        seen.add(id(func))
+        try:
+            parameters = inspect.signature(func).parameters
+        except (TypeError, ValueError):
+            return
+        try:
+            resolved = get_type_hints(func)
+        except Exception:
+            resolved = {}
+        for name, parameter in parameters.items():
+            if name in names and _is_uuid_annotation(resolved.get(name, parameter.annotation)):
+                found.add(name)
+            dependency = getattr(parameter.default, "dependency", None)
+            if callable(dependency):
+                visit(dependency)
+
+    visit(endpoint)
+    return found
+
+
+def _iter_routes(routes, prefix=""):
+    """Flatten FastAPI's lazy _IncludedRouter wrappers, keeping full paths."""
+    for entry in routes:
+        inner = getattr(entry, "original_router", None)
+        context = getattr(entry, "include_context", None)
+        if inner is not None and context is not None:
+            yield from _iter_routes(inner.routes, prefix + (context.prefix or ""))
+        elif getattr(entry, "path", None) and getattr(entry, "methods", None):
+            yield prefix + entry.path, entry.methods, entry.endpoint
+
+
+def test_every_uuid_typed_path_param_is_framework_validated(app):
+    """CONV-API-05: every uuid.UUID-typed path param is in the validated set.
+
+    The status tests above read `FRAMEWORK_VALIDATED_UUID_ROUTES` as the
+    expectation; without this walk a new typed route silently defaults to the
+    404 branch there and the mismatch goes unnoticed.
+    """
+    covered = set()
+    for path, methods, endpoint in _iter_routes(app.routes):
+        normalized = re.sub(r"\{[^}]+\}", "{m}", path)
+        for _name in _uuid_typed_path_params(endpoint, path):
+            for method in methods:
+                covered.add((method.lower(), normalized))
+    assert covered == FRAMEWORK_VALIDATED_UUID_ROUTES
 
 
 async def test_unknown_id_stays_404(app_client, owner):
