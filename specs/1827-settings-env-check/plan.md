@@ -7,8 +7,15 @@ Spec: `specs/1827-settings-env-check/spec.md` (Status: Clarified; requirements t
 Add a standalone check script `scripts/check-settings-env.sh` following the existing
 `scripts/check-label-contract.sh` pattern (`set -euo pipefail`, `cd` to repo root,
 collect failures, `exit $fail`), wired into `make` and an always-on CI job.
-On the same branch, add the two missing integer tunables to `apps/api/.env.example`
-with comments and delete the CONV-CFG-02 Known deviations row.
+On the same branch, add the three missing tunables to `apps/api/.env.example`
+(one comment line immediately above each entry) and delete the CONV-CFG-02 Known
+deviations row. Pre-fix reproduction on this tree shows three missing names, not
+two: besides the two `AUTH_IP_MAIL_*` tunables the extractor also reports
+`EXTENSION_MODULES` (`settings.py:63` defines `extension_modules`, with no template
+entry), which the Known deviations row does not list. FR-001 ("every setting") and
+AC-1 (silent clean run) therefore require all three entries; the spec's "two
+tunables" (FR-004/AC-4) is met as the two `AUTH_IP_MAIL_*` lines within that set.
+No allowlist: the issue and the spec's Out of Scope both reject one.
 
 Why standalone instead of extending `check-conventions.sh`: that script does not exist
 yet (`ls scripts/check-conventions*` finds nothing; it belongs to parent issue #1822,
@@ -40,14 +47,22 @@ values, matching the surrounding style, as the spec's Clarifications already rec
 - `.github/workflows/ci.yml`: new always-on job running the script (no
   `vars.FLEET_WORKFLOWS` gate — this is a template quality gate like `db-check` and
   `trailing-newline`, not a fleet workflow).
-- `apps/api/.env.example`: two active lines with one comment each, placed with the
-  neighbouring rate-limit entries (after `AUTH_REGISTER_RATE_LIMIT_WINDOW_SECONDS`,
-  before `FERNET_KEYS`):
-  `# Coarse per-IP budget on mail-triggering auth routes (register, forgot-password, resend-verification); see settings.py and #1346.`
+- `apps/api/.env.example`: three active lines, each with its own preceding comment
+  line (one comment per entry, satisfying the strict per-entry reading of
+  CONV-CFG-02 "an entry ... with a comment"). AUTH lines sit with the neighbouring
+  rate-limit entries (after `AUTH_REGISTER_RATE_LIMIT_WINDOW_SECONDS`, before
+  `FERNET_KEYS`); the `EXTENSION_MODULES` line sits near them with values mirroring
+  the field defaults (20/300/`src.project`):
+  `# Coarse per-IP budget on mail-triggering auth routes (attempts in the window).`
   `AUTH_IP_MAIL_MAX_ATTEMPTS=20`
+  `# Window in seconds for the per-IP mail-triggering budget.`
   `AUTH_IP_MAIL_WINDOW_SECONDS=300`
-  Exact comment wording chosen at build time from `settings.py:121-127`; values mirror
-  the field defaults (20/300).
+  `# Comma-separated extension modules loaded at startup (empty means none).`
+  `EXTENSION_MODULES=src.project`
+  Exact comment wording chosen at build time from `settings.py:60-63,121-129`;
+  values mirror the field defaults. Neither tunable nor `EXTENSION_MODULES` is a
+  secret (plain `int`/`str` budgets and a module path with non-secret defaults), so
+  all three use active values, matching the surrounding style.
 - `docs/architecture/CONVENTIONS.md`: delete the CONV-CFG-02 row from Known deviations
   (`:345`); update the `#1827` row in CI check candidates (`:367`) to reflect that the
   script now exists.
@@ -66,15 +81,17 @@ the repo has no shell-test harness for check scripts besides the `*.test.sh` sel
 and adding one is out of scope for a 10-line grep loop):
 
 1. Reproduce (AC-2): run the issue's one-liner on the untouched tree; expect exactly
-   `missing AUTH_IP_MAIL_MAX_ATTEMPTS` and `missing AUTH_IP_MAIL_WINDOW_SECONDS`.
+   three lines: `missing EXTENSION_MODULES`, `missing AUTH_IP_MAIL_MAX_ATTEMPTS`,
+   and `missing AUTH_IP_MAIL_WINDOW_SECONDS`.
 2. Post-fix clean run (AC-1): run the new script; expect no output, exit 0.
 3. Negative probe (AC-2): temporarily append a synthetic field (e.g.
    `    probe_field_xyz: int = 1`) to `settings.py`, run the script, expect
    `missing PROBE_FIELD_XYZ` and non-zero exit; revert.
 4. Commented-entry probe (AC-3): temporarily comment out one template line
    (`#AUTH_IP_MAIL_MAX_ATTEMPTS=20`), run the script, expect pass; revert.
-5. Record checks (AC-4, AC-5): grep the template for both names with preceding
-   comments; grep CONVENTIONS.md confirms no `CONV-CFG-02` deviations row.
+5. Record checks (AC-4, AC-5): grep the template for all three names, each immediately
+   preceded by a `#` comment line; grep CONVENTIONS.md confirms no `CONV-CFG-02`
+   deviations row.
 6. Wiring check (AC-6): `make <target>` passes; CI job definition present and
    ungated (fleet-gated jobs use `if: vars.FLEET_WORKFLOWS == 'true'`; this one must not).
 7. Smoke test: `make db-check` (touches settings/template adjacency? no — the smallest
@@ -102,5 +119,5 @@ trailing-newline on edited files. Web jobs are unaffected (no web files touched)
 ## Rollback
 
 Revert the branch (single PR): delete the script, Makefile target, and CI job; remove
-the two template lines; restore the Known deviations row. No data migration involved;
+the three template lines; restore the Known deviations row. No data migration involved;
 reverting the template cannot break deployed environments (defaults unchanged).
