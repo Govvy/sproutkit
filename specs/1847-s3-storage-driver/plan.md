@@ -1,4 +1,4 @@
-# Plan: S3-compatible storage driver with MinIO contract tests in CI
+# Plan: S3-compatible storage driver with Garage contract tests in CI
 
 **Issue**: #1847 **Spec**: `specs/1847-s3-storage-driver/spec.md` (Status: Clarified)
 **Conventions touched**: CONV-CFG-01, CONV-CFG-02. No deviation. No new HTTP error code.
@@ -11,7 +11,7 @@ the #1846 precedent.
 Parent decisions carried from #18: env-selected driver pattern (same as secrets/email),
 async interface or sync work in a thread pool, private by default, local driver serves
 app-signed expiring URLs and S3 uses service-signed presigned GET, one shared contract
-suite runs in CI against MinIO, typed errors `NotFound` / `AccessDenied` /
+suite runs in CI against Garage (round-2 MinIO substitution, see CI section), typed errors `NotFound` / `AccessDenied` /
 `StorageUnavailable`, credentials and signed URLs never logged.
 
 ## Approach
@@ -27,7 +27,7 @@ streaming is unbuffered in memory and the event loop does not stall.
 
 Rejected: `aioboto3`/`aiobotocore` — a second async HTTP stack (`aiohttp`) for no
 contract gain; managed-transfer and presign semantics are less battle-tested against
-MinIO than the sync client's; fake-client unit tests would need an async fake for every
+self-hosted S3 services (Garage) than the sync client's; fake-client unit tests would need an async fake for every
 method. Rejected as separate choice: `botocore` alone — technically sufficient (the
 low-level client is botocore's), but client creation, the ambient credential chain, and
 all documentation are `boto3`-shaped; the extra tree (`s3transfer`, `jmespath`) is the
@@ -80,10 +80,19 @@ temp file, stream chunks with incremental `hashlib.sha256`, then publish):
 - Stream input: spool to a `tempfile.mkstemp` file chunk by chunk on the event loop
   (hashlib update per chunk, as `local.py:322-326`), size counted. Spool removed in a
   `finally` (close + unlink in a thread), including on cancellation. Peak memory is one
-  caller chunk plus one part; disk use equals object size (documented risk).
+  caller chunk plus one part; disk use equals object size (documented risk). If the
+  caller's chunk stream raises mid-spool, the spool is closed/unlinked, no upload is
+  created yet (spool precedes both single put and multipart create, so this covers the
+  multipart spool phase too), and the failure maps to `StorageUnavailable` with no
+  retry — the source stream cannot be rewound or replayed. Cancellation during spool
+  cleans up the same way and propagates as cancellation, not a typed error.
 - Size known after spool/hash →
-  - `size < threshold`: one `put_object` (`Body` = the bytes, or the spool file object
-    rewound to 0; `ContentType`; `ChecksumSHA256`; `Metadata={"sha256": hex}`).
+  - `size < threshold`: one `put_object` (`Body` = the bytes, or the spool file object;
+    `ContentType`; `ChecksumSHA256`; `Metadata={"sha256": hex}`). The retry closure
+    seeks the spool file to 0 on **every** attempt before calling `put_object` (a
+    partially sent attempt leaves the file position mid-stream; only the closure knows
+    the body is seekable, so the rewind lives in the closure, not the generic retry
+    helper). Bytes input needs no rewind (immutable).
   - `size >= threshold`: manual multipart — `create_multipart_upload` (`ContentType`,
     `Metadata={"sha256": hex}` set here, at create), then sequential `upload_part`
     calls (part size below), then `complete_multipart_upload`. Sequential parts, one
@@ -96,7 +105,9 @@ temp file, stream chunks with incremental `hashlib.sha256`, then publish):
   multipart; the part size only slices. A threshold configured below 5 MiB still
   produces valid uploads: non-final parts are at least 5 MiB, the final part may be
   smaller. Parts are read from the spool sequentially (one sync helper doing
-  seek/read/hash/upload inside its thread); for bytes input parts are
+  seek/read/hash/upload inside its thread; every part-upload attempt re-seeks to the
+  part offset and re-reads only that part, so a transient part failure retries the
+  same bytes); for bytes input parts are
   `memoryview` slices converted in the upload thread.
 - Any failure or cancellation after `create_multipart_upload` →
   `abort_multipart_upload` best effort (single attempt, in a thread, errors swallowed
@@ -120,15 +131,18 @@ Algorithm: **SHA-256**, sent on every upload.
 - Single: `put_object(..., ChecksumSHA256=<base64 raw digest>)`.
 - Multipart: `upload_part(..., ChecksumSHA256=<base64 digest of that part>)` per part;
   no full-object checksum on `complete_multipart_upload` (full-object checksums are
-  algorithm-dependent composites and are the least portable part across AWS/MinIO;
-  per-part verification on receipt satisfies "the service can verify integrity on
-  receipt" for every byte range).
+  algorithm-dependent composites and are the least portable part across AWS/self-hosted
+  services; per-part verification on receipt satisfies "the service can verify
+  integrity on receipt" for every byte range).
 - Justification: the SHA-256 is already computed incrementally for the contract via
   C-accelerated `hashlib` (zero extra pass); AWS accepts `x-amz-checksum-sha256` on
-  put and per-part upload; MinIO accepts the SHA-256 checksum header and
+  put and per-part upload. The pinned Garage server was probed with boto3 on
+  2026-12-12 before this revision: correct single and per-part `ChecksumSHA256`
+  values were accepted and a wrong single checksum was rejected (`InvalidDigest`),
+  so Garage validates rather than merely tolerates the header.
   `request_checksum_calculation="when_required"` prevents botocore adding its own
-  CRC32/trailer MinIO may not expect. The contract run against real MinIO is the gate
-  for this choice; the fallback if MinIO rejects per-part SHA-256 is per-part CRC32
+  CRC32/trailer. The full contract run against Garage in CI remains the gate; the
+  fallback if a future pinned Garage rejects per-part SHA-256 is per-part CRC32
   (`zlib.crc32`, stdlib) with the persisted sha256 metadata unchanged — a one-helper
   change, recorded as a risk, not a silent second deviation.
 - Persisted digest: user metadata `sha256` (set at put/create, preserved by `copy`
@@ -149,6 +163,10 @@ Mirror `_LocalIterator`/`_LocalOpen` (`local.py:441-488`):
   `NotFound` surfaces inside iteration as `test_storage.py:307` expects). Each
   `__anext__` runs `body.read(chunk_size)` in a thread — one chunk in memory.
   Exhaustion, read error, `aclose()`, and context exit all close the body in a thread.
+  A `body.read` error mid-iteration maps through the same typed classifier as other
+  failures (connection/timeout and any non-absence, non-permission error →
+  `StorageUnavailable`); there is no mid-iteration retry or transparent reopen,
+  because chunks already yielded cannot be replayed to the caller.
 - `open` is an async context manager yielding the same iterator; exit closes the body
   even if reading did not finish. `_open_effective(effective_key)` implements the same
   for already-prefixed keys (signed-download route only, `routes/storage.py:63`).
@@ -163,7 +181,9 @@ Mirror `_LocalIterator`/`_LocalOpen` (`local.py:441-488`):
   'attachment; filename="<download_name>"'} if download_name else without disposition,
   ExpiresIn=ttl)`. Signing is local CPU work on the real client, called synchronously
   (no I/O, no thread hop needed; fake clients implement it as a plain method).
-  Expired/tampered behaviour is the service's (MinIO/AWS reject after expiry).
+  Expired/tampered behaviour is the service's (Garage/AWS reject after expiry;
+  probed on the pinned Garage 2026-12-12: fetch at 1 s TTL returned 200 before
+  expiry and was rejected after).
 - Contract exception 2 of 2: the returned address is the service-signed presigned URL,
   not the app-served `/api/v1/storage/download?token=...` the local/memory drivers mint.
 - `public_url` is **not** overridden. The inherited base implementation
@@ -184,11 +204,14 @@ memory; both already fail construction on an unusable root). S3 overrides:
   `asyncio.wait_for(..., readiness_timeout_seconds)` default 5.0 s. Any exception —
   timeout, connection error, `NoSuchBucket`, `AccessDenied`, other 4xx/5xx — returns
   `False`. Success returns `True`. The driver never creates the bucket.
-- Incomplete configuration: bucket is required at build (FR-002), so there is no handle
-  to ask. The plan treats the build-time `ValueError` naming `STORAGE_S3_BUCKET` as the
-  fail-closed surface for that case and records the tension with FR-014 wording as a
-  risk (below); endpoint-unreachable and bucket-absent are answered `False` by
-  `ready()` itself.
+- Incomplete configuration (round-2 resolution, plan-check F2): the spec is amended
+  to one rule — missing bucket (FR-002) and half credential pair (FR-013) fail at
+  build naming the setting, so no adapter exists and `ready()` is never consulted
+  for that case; that build failure is the fail-closed outcome. `ready()` is defined
+  only on successfully built adapters and answers service-side health only:
+  endpoint-unreachable, bucket-absent-at-runtime, and refusals return `False`.
+  Tests assert both limbs separately (build raises with no adapter in T003;
+  service-side `False` cases in T006).
 
 ### Retry (AC-5, FR-007)
 
@@ -199,7 +222,11 @@ call:
   per attempt); transient failures sleep `retry_base_seconds * 2**attempt` (default
   base 0.1 s) plus full jitter `uniform(0, delay)` via `asyncio.sleep`, then retry.
   Definitive failures raise the typed mapping immediately (1 attempt). Exhaustion
-  raises `StorageUnavailable` with a fixed sanitised message.
+  raises `StorageUnavailable` with a fixed sanitised message. Body rewind is the
+  closure's job, not the helper's: the single-put closure seeks the spool file to 0
+  before **every** attempt (see write path), and each multipart part attempt re-seeks
+  to its part offset. Mid-stream source errors are never retried (the source cannot
+  be replayed) and map to `StorageUnavailable` as described in the write/read paths.
 - Transient = botocore connection/timeout errors (`EndpointConnectionError`,
   `ConnectTimeoutError`, `ReadTimeoutError`, `ConnectionClosedError`), HTTP 429/5xx,
   and error codes `Throttling`, `ThrottlingException`, `RequestThrottled`,
@@ -228,8 +255,10 @@ lacks list permission, indistinguishable from a real refusal at the key level. R
 3. `exists()` catches only `NotFound` → `False`; `AccessDenied` propagates, matching
    `local.py:386-391`.
 
-In CI the test credentials are MinIO root-equivalent, so the probe succeeds and absent
-keys map to `NotFound` (contract behaviour). With least-privilege credentials lacking
+In CI the test key is the Garage key that created the per-test bucket (bucket-owner
+equivalent for that bucket, probed: put/head/delete/list/delete-bucket all succeed
+for an S3-created bucket), so the probe succeeds and absent keys map to `NotFound`
+(contract behaviour). With least-privilege credentials lacking
 `ListBucket`, an absent key surfaces as `AccessDenied` — documented limitation, and
 the spec edge case only requires honouring the contract "whenever the service provides
 any way to tell absence from refusal"; the listing is that way. Treating every 403 as
@@ -249,7 +278,7 @@ missing objects.
   StartAfter=<cursor>)`. Cursor is the last returned key (same semantics as local:
   `local.py:419-427`), not the opaque S3 continuation token — this keeps the existing
   contract test `list(cursor="zzz")` → empty page (`test_storage.py:145-146`) valid on
-  MinIO. Fetching `page_size+1` detects a next page; `next_cursor` is the last key of
+  Garage (`StartAfter` listing was verified in the pre-plan probe). Fetching `page_size+1` detects a next page; `next_cursor` is the last key of
   the page or `None`. Each item is then `head_object`-ed for content type/sha256
   (list responses carry neither), mirroring local `list` heading every page key
   (`local.py:423-426`); cost is one head per item, bounded by `page_size` (risk noted).
@@ -278,37 +307,82 @@ messages are fixed strings (`"storage unavailable"`, `"storage access denied"`,
 errors whose messages embed a secret-looking string and a signed URL and assert
 neither appears in `caplog` output nor in the raised typed exception.
 
-### CI MinIO wiring (AC-9, FR-016)
+### CI Garage wiring (AC-9, FR-016)
 
-Add the MinIO service to the existing `api-test` job (`.github/workflows/ci.yml:32-43`;
-today it has no `services:` block and no `if:` guard — the fleet-gated jobs are
-`branch-guard-test`, `label-contract`, `release-notes`, `source-guard-test`,
-`merge-queue-test`, all `if: vars.FLEET_WORKFLOWS == 'true'`). No new job, no fleet
-guard: the contract run must happen in every `api-test` run, template and derived.
+Server substitution evidence (2026-12-12, this environment): `minio/minio` is not
+pullable — Docker Hub tags API `repositories/minio/minio/tags` returns 404 and
+`docker manifest inspect`/`docker pull` for `latest` and
+`RELEASE.2025-04-22T22-12-26Z` fail (access denied / repository does not exist).
+Candidates pulled/started and probed with boto3 over real HTTP:
+`dxflrs/garage:v2.1.0@sha256:4c9b34c113e61358466e83fd6e7d66e6d18657ede14b776eb78a93ee8da7cf6a`
+(39 MB) **passed** — create/head bucket, single + per-part `ChecksumSHA256`
+accepted and wrong single checksum rejected (`InvalidDigest`), multipart
+round-trip, metadata via `sha256` user metadata, `StartAfter` listing, copy with
+`MetadataDirective=COPY`, presigned fetch 200 before / rejected after a 1 s TTL,
+unsigned GET 403 (anonymous refused), abort residue (no object, no incomplete
+uploads), empty object, 1024-byte key put/head/get/delete, S3 `create_bucket`
+for a new bucket by a `--create-bucket` key followed by put/head/delete/list/
+delete-bucket. `chrislusf/seaweedfs:4.28` was rejected: keys over 255 bytes fail
+(`KeyTooLongError`), which breaks the contract's 1024-byte key case.
+`motoserver/moto:5.2.7` was rejected: it accepts wrong credentials (no auth
+enforcement), so the unauthenticated-GET case cannot be proven. `adobe/s3mock`
+and `localstack/localstack` were manifest-inspect-verified only (not started) and
+are not needed given the Garage result. Garage is therefore the CI proof server;
+the spec amendment is recorded in spec Clarifications (FR-016/AC-9).
 
-- Service: `minio/minio:RELEASE.<pinned>` — repo pinning style is floating minor tags
-  in compose (`postgres:16-alpine`, `nats:2.10-alpine` in
-  `infra/docker/docker-compose.dev.yml`); MinIO publishes only full `RELEASE.*` tags,
-  so the pin is one full release tag, never `:latest`. The exact tag is verified with
-  `docker pull` at implementation time (candidate `RELEASE.2025-04-22T22-12-26Z`;
-  pull must succeed before commit). Env `MINIO_ROOT_USER`/`MINIO_ROOT_PASSWORD`
-  (throwaway CI-only credentials, password ≥ 8 chars), port `9000:9000`, server command
-  default. No in-container healthcheck `options` (the MinIO image's tooling is not
-  relied on): a runner step polls `http://localhost:9000/minio/health/live` with
-  `curl` up to 30×2 s and fails the step — hence the job — if MinIO never becomes
-  ready.
-- Job env (test-only names, distinct from runtime `STORAGE_S3_*`, following the
+Garage cannot be a GitHub `services:` container: it needs a mounted config file
+and in-container init (`layout assign`, key creation) via the `/garage` CLI, and
+service containers offer neither a config mount from the checkout nor exec from
+job steps. It therefore runs as **steps in the existing `api-test` job**
+(`.github/workflows/ci.yml:32-43`, today no `services:` block and no `if:` guard —
+the fleet-gated jobs are `branch-guard-test`, `label-contract`, `release-notes`,
+`source-guard-test`, `merge-queue-test`, all `if: vars.FLEET_WORKFLOWS == 'true'`).
+No new job, no fleet guard: the contract run must happen in every `api-test` run,
+template and derived, and a failed init/wait step fails the job before pytest
+(fail closed, AC-9). Steps, in order (all commands verified locally 2026-12-12):
+
+1. Write `$RUNNER_TEMP/garage.toml` (heredoc in the step): `metadata_dir`/
+   `data_dir` under `/tmp/garage/` inside the container (ephemeral; no host data
+   volume), `db_engine = "sqlite"`, `replication_factor = 1`,
+   `rpc_secret` generated per run (`openssl rand -hex 32`, never committed),
+   `rpc_bind_addr = "[::]:3901"`, `rpc_public_addr = "127.0.0.1:3901"`,
+   `[s3_api]` with `api_bind_addr = "[::]:3900"` and `s3_region = "us-east-1"`,
+   `[admin]` with `api_bind_addr = "[::]:3903"` and a fixed throwaway CI-only
+   `admin_token` literal.
+2. `docker run -d --name sproutkit-s3-test -p 3900:3900 -p 3903:3903
+   -v "$RUNNER_TEMP/garage.toml:/etc/garage.toml:ro"
+   dxflrs/garage:v2.1.0@sha256:4c9b34c113e61358466e83fd6e7d66e6d18657ede14b776eb78a93ee8da7cf6a`
+   (digest-pinned, never `:latest`; the image has no shell, so all later setup is
+   `docker exec ... /garage ...`).
+3. Init step (`set -euo pipefail`): node id via
+   `docker exec sproutkit-s3-test /garage status 2>/dev/null | awk '$NF=="v2.1.0"{print $1; exit}'`;
+   `layout assign -z dc1 -c 1G <node>`; `layout apply --version 1`;
+   `KEY_OUT=$(docker exec sproutkit-s3-test /garage key create sproutkit-ci)`;
+   parse `Key ID:` / `Secret key:` lines from `KEY_OUT`;
+   `key allow --create-bucket <key-id>`; append
+   `S3_TEST_ACCESS_KEY_ID`/`S3_TEST_SECRET_ACCESS_KEY` to `$GITHUB_ENV`.
+   No bucket-allow/seed-bucket step: a bucket created via S3 by this key is
+   owned by it (probed: put/head/delete/list/delete-bucket succeed).
+4. Wait step: poll `curl -fs http://localhost:3903/health` up to 30×2 s (200
+   "Garage is fully operational" once the layout is applied); exhaustion fails
+   the step, hence the job.
+- Job/step env (test-only names, distinct from runtime `STORAGE_S3_*`, following the
   `$NATS_URL` precedent in `tests/test_nats_integration.py:7-12`):
-  `STORAGE_S3_CONTRACT_REQUIRED=1`, `S3_TEST_ENDPOINT_URL=http://localhost:9000`,
-  `S3_TEST_ACCESS_KEY_ID`, `S3_TEST_SECRET_ACCESS_KEY`, `S3_TEST_REGION=us-east-1`.
-- Fixture gate in `tests/test_storage.py`: the `storage` fixture gains an `"s3"` param.
-  Required flag set → endpoint env must be present and a per-test bucket must be
-  creatable, otherwise the fixture fails (never skips). Flag unset → probe the
-  endpoint; unreachable → `pytest.skip(...)` with the local `docker run` command in the
-  message, so `make api-test` stays green without a service and MinIO-backed cases are
-  reported skipped locally, failed in CI (AC-9).
+  `STORAGE_S3_CONTRACT_REQUIRED=1`, `S3_TEST_ENDPOINT_URL=http://localhost:3900`,
+  `S3_TEST_REGION=us-east-1`; `S3_TEST_ACCESS_KEY_ID`/`S3_TEST_SECRET_ACCESS_KEY`
+  come from step 3 via `$GITHUB_ENV`.
+- Shared gate helper (plan-check F8): `s3_contract_env()` in
+  `apps/api/tests/conftest.py` encapsulates the gate — returns the `S3_TEST_*`
+  env when configured; required flag set but endpoint missing/unreachable →
+  `pytest.fail`; flag unset and unreachable → `pytest.skip(...)` naming the local
+  Garage `docker run` + init command. Both `tests/test_storage.py` (storage
+  fixture `"s3"` param) and `tests/test_storage_s3.py` (module fixture for
+  real-service cases) import this one helper via `from tests.conftest import
+  s3_contract_env` (existing import precedent, e.g. `tests/test_admin.py:14`);
+  no fixture from one file is assumed available in the other.
 - Bucket per test: the s3 fixture creates a fresh bucket (`sproutkit-it-<uuid>`) via a
-  raw boto3 client built from the test env, yields an adapter with no prefix (contract
+  raw boto3 client built from the test env (Garage S3 `create_bucket` probed
+  working above), yields an adapter with no prefix (contract
   `list` assertions expect exact key sets), and best-effort deletes objects + bucket on
   teardown. The driver itself never creates a bucket (FR-014).
 - `e2e.yml` is web-only (`web-e2e` job, main only): unchanged.
@@ -325,12 +399,16 @@ New files (paths mirror `storage/` layout, confirmed with `ls`):
   `exists`, `delete`, `delete_prefix`, `list` (StartAfter cursor), `copy`,
   `signed_url` (presigned GET), `ready()` (`head_bucket`).
 - `apps/api/tests/test_storage_s3.py` — fake-client unit tests (retry counts and
-  classification, multipart boundary/part slicing/checksum capture, abort behaviour,
-  readiness incl. timeout, logging sanitisation, presign form, addressing-style URL
-  form, credential-pair and missing-bucket build errors, ambient-chain pass-through)
-  plus S3-specific real-service cases (MinIO multipart round-trip with a lowered
+  classification incl. per-attempt spool rewind, multipart boundary/part
+  slicing/checksum capture, abort behaviour incl. cancellation, spool cleanup on
+  failure/cancellation, readiness incl. timeout, logging sanitisation, presign
+  form, addressing-style URL form, credential-pair and missing-bucket build errors
+  asserting no adapter is returned, ambient-chain pass-through) plus S3-specific
+  real-service cases against Garage (multipart round-trip with a lowered
   threshold, presigned fetch before/after expiry, unauthenticated GET refused,
-  prefix applied). Separate file mirrors `tests/test_nats_integration.py` as the
+  prefix applied, forced-failure/cancellation incomplete-upload residue asserts).
+  Real-service cases import the shared `s3_contract_env()` gate from
+  `tests/conftest.py`. Separate file mirrors `tests/test_nats_integration.py` as the
   real-service precedent; the shared suite stays in `test_storage.py`.
 
 Edited files (all confirmed with `ls`/`grep`/`read`):
@@ -365,14 +443,21 @@ Edited files (all confirmed with `ls`/`grep`/`read`):
   Verified absent today: no `boto3`/`aioboto3`/`botocore`/`minio` in pyproject,
   `src/storage/`, or workflows (grep, empty).
 - `apps/api/tests/test_storage.py` — `_make` gains an `"s3"` branch; fixture params
-  become `["local", "memory", "s3"]` with the MinIO bucket/gate logic above; the two
+  become `["local", "memory", "s3"]` with the Garage bucket/gate logic above
+  (gate via the shared `s3_contract_env()` helper); the two
   documented exception asserts (`test_put_bytes_roundtrip:52` etag,
   `test_signed_and_public_url_shapes:348` signed form) branch on driver; module
-  docstring gains the local MinIO `docker run` instructions and skip behaviour.
+  docstring gains the local Garage run+init instructions and skip behaviour.
   No other core-case assertions change.
-- `.github/workflows/ci.yml` — `api-test` job only: MinIO service, job env
-  (`STORAGE_S3_CONTRACT_REQUIRED=1` + `S3_TEST_*`), and the curl wait-for-MinIO step
-  before the pytest step. No `if:` guard added.
+- `apps/api/tests/conftest.py` — add the shared `s3_contract_env()` gate helper
+  (reads `S3_TEST_*`/`STORAGE_S3_CONTRACT_REQUIRED`; fail when required but
+  unconfigured/unreachable, skip with the local Garage command when not required)
+  imported by both `test_storage.py` and `test_storage_s3.py`.
+- `.github/workflows/ci.yml` — `api-test` job only: Garage config-write,
+  `docker run`, init (`layout assign`/`apply`, `key create`/`allow`), and admin
+  `/health` wait steps before the pytest step; step env
+  (`STORAGE_S3_CONTRACT_REQUIRED=1` + `S3_TEST_*`, key/secret via `$GITHUB_ENV`
+  from the init step). No `services:` block, no `if:` guard added.
 
 No change: `apps/api/src/storage/local.py`, `memory.py` (drivers unchanged, FR-018);
 `apps/api/src/api/routes/storage.py` (its `AccessDenied` → 503
@@ -420,12 +505,13 @@ No change: `apps/api/src/storage/local.py`, `memory.py` (drivers unchanged, FR-0
   normalised, not asserted equal); (2) `signed_url` returns a service-signed presigned
   URL (`test_signed_and_public_url_shapes` branches for s3: starts with the configured
   endpoint). Every other parametrized case (`storage` fixture,
-  `test_storage.py:28-30`) must pass unchanged against MinIO, including the
+  `test_storage.py:28-30`) must pass unchanged against Garage, including the
   filesystem-shaped cases (`test_multibyte_component_identical_on_both_drivers`,
   `test_key_at_exactly_1024_accepted`, `test_meta_suffix_key_coexists_with_base_key`,
   `test_hashed_impersonation_key_coexists_with_long_key`): all are ordinary keys on
-  S3 semantics, verified by reading them; any failure there is a driver bug to fix,
-  not a third exception to add.
+  S3 semantics, verified by reading them and by probing the pinned Garage
+  (1024-byte key put/head/get/delete succeeded pre-plan); any failure there is a
+  driver bug to fix, not a third exception to add.
 
 ## Test plan
 
@@ -439,15 +525,20 @@ Factory tests monkeypatch `settings` attributes (existing pattern,
 
 - AC-1: factory tests — `s3` builds `S3StorageAdapter`; unset still builds local;
   unknown value raises naming options including `s3`; missing bucket raises
-  `ValueError` naming `STORAGE_S3_BUCKET`; half credential pair raises naming both
-  env vars (also AC-2).
+  `ValueError` naming `STORAGE_S3_BUCKET` with no adapter returned; half credential
+  pair raises naming both env vars with no adapter returned (also AC-2; the
+  no-adapter build failure is the fail-closed incomplete-configuration outcome per
+  amended FR-014/AC-8, asserted here rather than via `ready()`).
 - AC-2: addressing form — offline presign with a real boto3 client (explicit test
   credentials, no network): path-style URL contains `/<bucket>/<key>` after the
-  endpoint; virtual-hosted contains `<bucket>.<host>/<key>`. Ambient chain — both
-  credential settings empty → client builder receives no explicit keys (captured via
-  monkeypatched builder or injected factory) and a real client resolves credentials
-  from monkeypatched `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` env. Real MinIO
-  contract run uses path-style (default).
+  endpoint; virtual-hosted contains `<bucket>.<host>/<key>`. This offline form
+  proof is the full virtual-hosted proof for this issue (amended AC-2: live
+  virtual-hosted operations against a hostname-addressable endpoint are out of
+  scope; the loopback Garage endpoint cannot resolve bucket hosts). Ambient chain
+  — both credential settings empty → client builder receives no explicit keys
+  (captured via monkeypatched builder or injected factory) and a real client
+  resolves credentials from monkeypatched `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`
+  env. Real Garage contract run uses path-style (default).
 - AC-3: contract put bytes/stream round-trips (s3 param) incl. head equality; fake
   boundary cases — size == threshold → `create_multipart_upload` called, size ==
   threshold−1 → only `put_object`; threshold setting moves the boundary (two adapter
@@ -457,46 +548,96 @@ Factory tests monkeypatch `settings` attributes (existing pattern,
   re-read; fake heartbeat — body `read` blocks in its thread (`time.sleep`), a counter
   task advances during the read (mirror `test_storage.py:607`); recorded part sizes
   during a streamed multipart put are all ≤ effective part size while total size is
-  larger (memory bound proof without `tracemalloc` flakiness).
+  larger (memory bound proof without `tracemalloc` flakiness); spool cleanup —
+  with `tempfile.tempdir` monkeypatched to `tmp_path`, the spool directory is empty
+  after (a) the source stream raises mid-spool, (b) a failed `put_object`, and
+  (c) cancellation during spool/upload.
 - AC-5: fake retry matrix — transient then success (no caller error, attempt count
   2–4); persistent transient → exactly 4 attempts then `StorageUnavailable`;
   definitive 404/403 → 1 attempt, `NotFound`/`AccessDenied`; backoff pure-function
-  bounds (delay doubles per attempt, jitter within `[0, delay)`).
+  bounds (delay doubles per attempt, jitter within `[0, delay)`); per-attempt spool
+  rewind — fake `put_object` reads the spool `Body` fully on attempt 1 then raises
+  a transient error, attempt 2 must receive the full bytes (assert recorded bodies
+  per attempt are identical and complete; a fake that does not read the body would
+  miss this, so this fake reads it); mid-stream errors — a source stream raising
+  during spool (below-threshold and multipart spool phases) → `StorageUnavailable`,
+  1 attempt, no upload created; a download `body.read` raising mid-iteration →
+  `StorageUnavailable` after close, no retry.
 - AC-6: fake multipart abort — part fails definitively (`EntityTooSmall`-style or
   exhausted transient) → `abort_multipart_upload` called once with the upload id,
   `complete` never called, previous value at the key intact in the fake store, new
-  key absent; abort itself failing still raises the original mapped error. Real
-  MinIO multipart success + overwrite in `test_storage_s3.py`.
-- AC-7: contract signed/public shapes (s3 exceptions); real MinIO presign — fetch via
+  key absent; abort itself failing still raises the original mapped error;
+  cancellation during a blocked part upload → abort called once, `complete` never
+  called, no visible object at a new key and previous value intact. Real Garage —
+  multipart success + overwrite; forced failure after create (delegating proxy
+  client that raises on part 2) → put raises `StorageUnavailable`, then raw-client
+  asserts: `head_object` → 404 for a new key (previous value intact for overwrite),
+  `list_objects_v2` for the key shows nothing, and `list_multipart_uploads` for
+  the key is empty (no incomplete-upload residue). Cancellation-during-multipart
+  against the real service (proxy blocks a part, task cancelled) asserts the same
+  residue-free outcome when the service is available.
+- AC-7: contract signed/public shapes (s3 exceptions); real Garage presign — fetch via
   `httpx` before expiry → 200, exact bytes, `Content-Disposition` filename; after
   expiry (ttl 1 s, sleep) → service rejects; unauthenticated plain GET of the object
   URL → refused (403) proving no public grant; signing absent key → `NotFound`
   (contract); `public_url` composes configured base, and with no base returns
   `/<key>` containing neither endpoint nor bucket host (fake/adapter-kwarg test).
-- AC-8: fake readiness — `head_bucket` ok → `True`; 404/403/connection error →
-  `False`; sleeping fake + tiny `readiness_timeout_seconds` → `False` within a bounded
-  elapsed time (assert elapsed < timeout + slack). Local/memory `ready()` default
-  `True` covered by contract-adjacent asserts.
-- AC-9: full parametrized contract suite against MinIO (CI service; locally via the
+- AC-8: fake readiness (service-side only, on built adapters) — `head_bucket` ok →
+  `True`; 404/403/connection error → `False`; sleeping fake + tiny
+  `readiness_timeout_seconds` → `False` within a bounded elapsed time (assert
+  elapsed < timeout + slack). Local/memory `ready()` default-`True` asserts are
+  explicit unit asserts in `test_storage_s3.py` (task T006). Incomplete
+  configuration is a build failure with no adapter (AC-1 test-plan bullet above),
+  not a `ready()` case.
+- AC-9: full parametrized contract suite against Garage (CI steps; locally via the
   docker smoke below). Local skip behaviour: with no `S3_TEST_*` env the s3 params
   skip and the suite passes — verified by running `make api-test` locally without
-  MinIO. CI fail-on-skip: `STORAGE_S3_CONTRACT_REQUIRED=1` + unreachable endpoint →
-  fixture fails (unit-testable by monkeypatching env in the fixture test).
+  Garage. CI fail-on-skip: `STORAGE_S3_CONTRACT_REQUIRED=1` + unreachable endpoint →
+  fixture fails (unit-testable by monkeypatching env in the fixture test), and the
+  CI Garage init/wait steps fail the job before pytest if Garage never becomes
+  healthy.
 - AC-10: `caplog` — success line carries op/key/size/outcome/duration; failure line
   and raised exception contain neither the embedded secret string nor the signed URL
   from the fake underlying error message.
 
-Smoke test (smallest real run against a real service): local MinIO via docker, using
-the same image/env as the CI service, then one contract case:
+Smoke test (smallest real run against a real service): local Garage via docker,
+using the same digest-pinned image and init sequence as the CI steps (config file
+written first, `rpc_secret` generated locally with `openssl rand -hex 32`), then
+one contract case:
 
 ```bash
-docker run -d --name sproutkit-minio -p 9000:9000 \
-  -e MINIO_ROOT_USER=sproutkit-test -e MINIO_ROOT_PASSWORD=sproutkit-test-secret \
-  minio/minio:RELEASE.<pinned> server /data
-cd apps/api && S3_TEST_ENDPOINT_URL=http://localhost:9000 \
-  S3_TEST_ACCESS_KEY_ID=sproutkit-test S3_TEST_SECRET_ACCESS_KEY=sproutkit-test-secret \
+mkdir -p /tmp/sproutkit-s3-smoke
+cat > /tmp/sproutkit-s3-smoke/garage.toml <<EOF
+metadata_dir = "/tmp/garage/meta"
+data_dir = "/tmp/garage/data"
+db_engine = "sqlite"
+replication_factor = 1
+rpc_secret = "$(openssl rand -hex 32)"
+rpc_bind_addr = "[::]:3901"
+rpc_public_addr = "127.0.0.1:3901"
+[s3_api]
+api_bind_addr = "[::]:3900"
+s3_region = "us-east-1"
+[admin]
+api_bind_addr = "[::]:3903"
+admin_token = "smoke-admin-token"
+EOF
+docker run -d --name sproutkit-s3-smoke -p 3900:3900 -p 3903:3903 \
+  -v /tmp/sproutkit-s3-smoke/garage.toml:/etc/garage.toml:ro \
+  dxflrs/garage:v2.1.0@sha256:4c9b34c113e61358466e83fd6e7d66e6d18657ede14b776eb78a93ee8da7cf6a
+NODE=$(docker exec sproutkit-s3-smoke /garage status 2>/dev/null | awk '$NF=="v2.1.0"{print $1; exit}')
+docker exec sproutkit-s3-smoke /garage layout assign -z dc1 -c 1G "$NODE"
+docker exec sproutkit-s3-smoke /garage layout apply --version 1
+KEY_OUT=$(docker exec sproutkit-s3-smoke /garage key create sproutkit-smoke)
+KEY_ID=$(printf '%s' "$KEY_OUT" | awk -F': *' '/^Key ID:/{print $2}')
+KEY_SECRET=$(printf '%s' "$KEY_OUT" | awk -F': *' '/^Secret key:/{print $2}')
+docker exec sproutkit-s3-smoke /garage key allow --create-bucket "$KEY_ID"
+for i in $(seq 1 30); do curl -fs http://localhost:3903/health && break; sleep 2; done
+cd apps/api && S3_TEST_ENDPOINT_URL=http://localhost:3900 \
+  S3_TEST_ACCESS_KEY_ID="$KEY_ID" S3_TEST_SECRET_ACCESS_KEY="$KEY_SECRET" \
+  S3_TEST_REGION=us-east-1 \
   uv run pytest tests/test_storage.py -k "s3 and test_put_bytes_roundtrip" -q
-docker rm -f sproutkit-minio
+docker rm -f sproutkit-s3-smoke
 ```
 
 Quality gate (sources: `Makefile:195-199` targets `api-test`/`api-lint`; CI jobs
@@ -513,15 +654,25 @@ Quality gate (sources: `Makefile:195-199` targets `api-test`/`api-lint`; CI jobs
 
 ## Risks
 
-- MinIO service quirks are the main unknown: per-part SHA-256 checksum acceptance,
-  `StartAfter` listing, presigned URL form, and `head_bucket` codes are all gated by
-  the real-MinIO contract run in Phase 1/CI, not assumed. Fallback for checksum
-  rejection: per-part CRC32 via stdlib `zlib.crc32` (one helper; persisted sha256
-  metadata unchanged) — recorded here so a switch is a deliberate, reviewed change.
-- Virtual-hosted addressing cannot be exercised against `localhost` MinIO (bucket
-  subdomain DNS does not resolve). AC-2's virtual-hosted half is proven by the offline
-  presigned-URL form on a real client; live virtual-hosted I/O needs a service/DNS
-  that supports it and is not claimed by the CI run.
+- Garage service quirks beyond the pre-plan probe are the main unknown: the probe
+  verified per-part SHA-256 acceptance/validation, `StartAfter` listing, presigned
+  form and expiry, `head_bucket` codes, copy metadata, abort residue, and the
+  1024-byte key case on the pinned image; the full contract run in Phase 1/CI gates
+  anything the probe did not cover (e.g. Garage buckets are versioned — list/head
+  after delete were probed correct, and fixture teardown deletion is best-effort).
+  Fallback for checksum rejection by a future pinned Garage: per-part CRC32 via
+  stdlib `zlib.crc32` (one helper; persisted sha256 metadata unchanged) — recorded
+  here so a switch is a deliberate, reviewed change.
+- Abort is best-effort with errors swallowed (original mapped error still raised):
+  if `abort_multipart_upload` itself fails, an invisible incomplete upload can
+  remain in the bucket (no visible partial object at the key). Operators should
+  apply a bucket lifecycle abort-incomplete-multipart rule; the driver cannot
+  guarantee server-side residue cleanup when the abort call fails.
+- Virtual-hosted addressing cannot be exercised live against the loopback Garage
+  endpoint (bucket subdomain DNS does not resolve). Per amended AC-2 (F4), the
+  virtual-hosted half is proven by client configuration plus the offline
+  presigned-URL form on a real client; live virtual-hosted I/O needs a
+  hostname-addressable endpoint and is out of scope for this issue.
 - 403 disambiguation needs `ListBucket`; least-privilege credentials without it get
   `AccessDenied` for absent keys (documented limitation under Approach).
 - Objects written by the multipart path rely on the post-complete head for the
@@ -542,14 +693,14 @@ Quality gate (sources: `Makefile:195-199` targets `api-test`/`api-lint`; CI jobs
   (`routes/storage.py:46`); under `s3` each call constructs a boto3 client (no network
   at construction). No container change is in scope; noted for the endpoints issue.
 - `settings.py` is high-impact (imported widely): seven additive defaulted fields only.
-- Spec tension recorded, not resolved by editing the spec: FR-002/AC-1 require build
-  failure without a bucket, while FR-014/AC-8 phrase incomplete configuration as a
-  not-ready readiness answer. This plan implements build-time failure for the missing
-  bucket and `ready() == False` for every service-side failure; plan-check should
-  confirm this reading.
-- CI MinIO image tag must be pull-verified at implementation (`docker pull`); if the
-  candidate tag does not exist, pin the current `RELEASE.*` tag instead. Never
-  `:latest`.
+- Incomplete-configuration rule is settled in the amended spec (F2): build failure
+  with no adapter for missing bucket / half credential pair; `ready()` service-side
+  only on built adapters. No residual spec tension remains on this point; T003
+  asserts the build limb and T006 the service limb.
+- CI Garage image is digest-pinned and was pull/start/probe-verified on
+  2026-12-12 in this environment (see CI section). Never `:latest`; a future
+  re-pin requires re-running the probe items listed there (notably per-part
+  SHA-256, presigned expiry, `StartAfter`, 1024-byte key, S3 `create_bucket`).
 
 ## Rollback
 
@@ -559,6 +710,7 @@ for the running system, and objects already in the bucket are left intact (orpha
 there, operator's decision). Full code rollback is the revert of the implementation
 commits: new `s3.py` + `test_storage_s3.py`, additive edits to `base.py`/`factory.py`/
 `settings.py`/`.env.example`/`test_storage.py`, `boto3` in `pyproject.toml` +
-`uv.lock`, and the `api-test` service/env in `.github/workflows/ci.yml`. Leftover
+`uv.lock`, and the `api-test` Garage steps/env in `.github/workflows/ci.yml` (plus
+the `s3_contract_env()` helper in `tests/conftest.py`). Leftover
 `STORAGE_S3_*` env vars are unread after revert (pydantic settings ignore unknown
 env). No migration, no data model, no HTTP surface to unwind.
