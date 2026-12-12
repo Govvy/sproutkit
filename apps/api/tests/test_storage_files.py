@@ -414,6 +414,24 @@ async def test_ceiling_boundary_and_content_length_guard(app_client, tmp_path, m
     assert await _file_count(ws["id"]) == 1
 
 
+async def test_nonpositive_ceiling_skips_body_limit_guard_to_503(app_client, tmp_path, monkeypatch):
+    # app_client is an ASGI transport client (see conftest), mirroring the
+    # reviewer's probe. A 2 MiB body exceeds the collapsed <=1 MiB guard
+    # limit, so a 503 here proves the guard was skipped and the documented
+    # downstream mapping (docs/API_ERRORS.md) applied instead of 413.
+    _patch_storage(monkeypatch, tmp_path, storage_max_upload_bytes=0)
+    owner, ws, _ = await _owner_and_ws(app_client, "ceiling-nonpositive@example.com")
+    big = PNG_BYTES + b"x" * (2 * 1024 * 1024)
+
+    resp = await _upload(app_client, owner, ws["id"], big)
+    _assert_error(resp, 503, "storage_unavailable")
+
+    monkeypatch.setattr(settings, "storage_max_upload_bytes", -5)
+    resp = await _upload(app_client, owner, ws["id"], big)
+    _assert_error(resp, 503, "storage_unavailable")
+    assert await _file_count(ws["id"]) == 0
+
+
 # ------------------------------------------------------------------ T010
 
 

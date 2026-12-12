@@ -134,7 +134,11 @@ class UploadBodyLimitMiddleware(BaseHTTPMiddleware):
     """
 
     async def dispatch(self, request: Request, call_next):
-        if request.method == "POST" and request.url.path == "/api/v1/storage/files":
+        if (
+            settings.storage_max_upload_bytes > 0
+            and request.method == "POST"
+            and request.url.path == "/api/v1/storage/files"
+        ):
             raw = request.headers.get("content-length")
             if raw is not None:
                 try:
