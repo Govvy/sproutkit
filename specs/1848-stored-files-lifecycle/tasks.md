@@ -27,5 +27,5 @@
 ## Phase 3 — Polish
 
 - [x] T019 [AC-1] scripts/db-check.sh — extend check-3 `EXPECTED` pin with `"stored_files": {"ck_stored_files_status", "ck_stored_files_owner_ref", "ck_stored_files_ready_metadata"}`
-- [ ] T020 [AC-1] apps/api/tests/test_stored_files.py — explicit downgrade verification beyond `db-check` (which only upgrades): scratch SQLite + embedded Postgres, `alembic upgrade template@head` → `alembic downgrade <generated down_revision>` → `alembic upgrade template@head`, all clean
-- [ ] T021 [polish] apps/api/tests/test_stored_files.py — quality gate + smoke: `make db-check`, targeted `uv run --extra dev pytest tests/test_stored_files.py tests/test_workspace_delete_cascade.py`, then full `make api-test` and `make api-lint` (Makefile:145,195,198; CI jobs `db-check`/`api-test`/`api-lint` in `.github/workflows/ci.yml`); trailing newlines on new files
+- [x] T020 [AC-1] apps/api/tests/test_stored_files.py — explicit downgrade verification beyond `db-check` (which only upgrades): scratch SQLite + embedded Postgres, `alembic upgrade template@head` → `alembic downgrade <generated down_revision>` → `alembic upgrade template@head`, all clean
+- [x] T021 [polish] apps/api/tests/test_stored_files.py — quality gate + smoke: `make db-check`, targeted `uv run --extra dev pytest tests/test_stored_files.py tests/test_workspace_delete_cascade.py`, then full `make api-test` and `make api-lint` (Makefile:145,195,198; CI jobs `db-check`/`api-test`/`api-lint` in `.github/workflows/ci.yml`); trailing newlines on new files
