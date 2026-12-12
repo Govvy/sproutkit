@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio  # noqa: E402
 import inspect  # noqa: E402
 import os  # noqa: E402
+import socket  # noqa: E402
 from datetime import timedelta  # noqa: E402
 from typing import TYPE_CHECKING  # noqa: E402
+from urllib.parse import urlparse  # noqa: E402
 
 _TEST_DB_NAME = "test_sproutkit.db"
 os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///./{_TEST_DB_NAME}"
@@ -38,6 +40,83 @@ from src.settings import settings  # noqa: E402
 
 if TYPE_CHECKING:  # noqa: E402
     from src.models.jobs import JobRun
+
+
+def s3_contract_env() -> dict[str, str]:
+    """Gate for the Garage-backed S3 contract cases (#1847).
+
+    Returns the `S3_TEST_*` configuration when a Garage endpoint is
+    configured and reachable. When `STORAGE_S3_CONTRACT_REQUIRED` is set
+    (CI) a missing or unreachable endpoint fails the test; otherwise the
+    case skips naming the local Garage run. Local instructions: the
+    `dxflrs/garage:v2.1.0` digest-pinned `docker run` with a mounted
+    `garage.toml`, `layout assign`/`layout apply`, and `key create` +
+    `key allow --create-bucket` init sequence from the `test_storage.py`
+    module docstring (the same sequence the CI steps run).
+    """
+    endpoint = os.environ.get("S3_TEST_ENDPOINT_URL", "").strip().rstrip("/")
+    access_key_id = os.environ.get("S3_TEST_ACCESS_KEY_ID", "")
+    secret_access_key = os.environ.get("S3_TEST_SECRET_ACCESS_KEY", "")
+    region = os.environ.get("S3_TEST_REGION", "") or "us-east-1"
+    required_raw = os.environ.get("STORAGE_S3_CONTRACT_REQUIRED", "").strip().lower()
+    required = required_raw not in ("", "0", "false", "no")
+    reachable = False
+    if endpoint:
+        try:
+            parsed = urlparse(endpoint)
+            port = parsed.port or (443 if parsed.scheme == "https" else 80)
+            host = parsed.hostname
+        except ValueError:
+            host, port = None, 0
+        if host:
+            try:
+                with socket.create_connection((host, port), timeout=2):
+                    reachable = True
+            except OSError:
+                reachable = False
+    if endpoint and access_key_id and secret_access_key and reachable:
+        return {
+            "endpoint": endpoint,
+            "region": region,
+            "access_key_id": access_key_id,
+            "secret_access_key": secret_access_key,
+        }
+    missing = []
+    if not endpoint:
+        missing.append("S3_TEST_ENDPOINT_URL unset")
+    if not access_key_id:
+        missing.append("S3_TEST_ACCESS_KEY_ID unset")
+    if not secret_access_key:
+        missing.append("S3_TEST_SECRET_ACCESS_KEY unset")
+    if endpoint and not reachable:
+        missing.append(f"S3_TEST_ENDPOINT_URL={endpoint!r} unreachable")
+    garage_image = (
+        "dxflrs/garage:v2.1.0@sha256:4c9b34c113e61358466e83fd6e7d66e6d18657ede14b776eb78a93"
+        "ee8da7cf6a"
+    )
+    message = (
+        "S3 Garage contract cases require a reachable Garage S3 endpoint "
+        f"({'; '.join(missing)}); run local Garage via the digest-pinned "
+        f"`docker run {garage_image}` "
+        "plus layout/key init from the test_storage.py docstring, then set "
+        "S3_TEST_ENDPOINT_URL/S3_TEST_ACCESS_KEY_ID/S3_TEST_SECRET_ACCESS_KEY/S3_TEST_REGION"
+    )
+    if required:
+        pytest.fail(message)
+    pytest.skip(message)
+
+
+def s3_test_client(env: dict[str, str]):
+    """Raw boto3 client for the Garage contract fixtures (test-only env)."""
+    from src.storage.s3 import build_s3_client
+
+    return build_s3_client(
+        endpoint=env["endpoint"],
+        region=env["region"],
+        path_style=True,
+        access_key_id=env["access_key_id"],
+        secret_access_key=env["secret_access_key"],
+    )
 
 
 def _db_path() -> Path:
