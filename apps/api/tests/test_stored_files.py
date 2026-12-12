@@ -638,3 +638,306 @@ async def test_complete_after_delete_fails_as_absent(bus, storage, seeded):
     with pytest.raises(StoredFileNotFound):
         await complete(bus, storage, ws_a, rec.id)
     assert await by_key(bus, storage, "dead.bin") is None
+
+
+# --------------------------------------------------------------------- #1849
+# upload_stream / mint_download_url capabilities (T002-T005).
+
+from src.services.stored_files import (  # noqa: E402
+    SNIFFABLE_CONTENT_TYPES,
+    StoredFilePolicyError,
+    StoredFileTooLarge,
+    StoredFileTypeNotAllowed,
+    UploadPolicy,
+    sanitize_download_name,
+    sniff_content_type,
+)
+
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00\x01png-payload"
+PDF_BYTES = b"%PDF-1.7\npdf-payload\n"
+
+
+async def _chunks(chunks):
+    for chunk in chunks:
+        yield chunk
+
+
+async def _upload(bus, storage, workspace_id, source, policy, *, ceiling=None, **kwargs):
+    async with SessionFactory() as session:
+        svc_kwargs = {} if ceiling is None else {"upload_ceiling_bytes": ceiling}
+        svc = StoredFileService(session, bus, storage, **svc_kwargs)
+        stream = source if hasattr(source, "__aiter__") else _chunks(source)
+        actor = kwargs.pop("actor_user_id", None)
+        return await svc.upload_stream(
+            workspace_id=workspace_id, actor_user_id=actor, stream=stream, policy=policy, **kwargs
+        )
+
+
+async def _stored_bytes(storage, key) -> bytes:
+    return b"".join([chunk async for chunk in storage.get(key)])
+
+
+async def _object_count(storage) -> int:
+    return len((await storage.list()).items)
+
+
+@pytest.mark.parametrize(
+    "window,expected",
+    [
+        (PNG_BYTES, "image/png"),
+        (b"\xff\xd8\xff\xe0jpeg", "image/jpeg"),
+        (b"GIF87a\x01\x00", "image/gif"),
+        (b"GIF89a\x01\x00", "image/gif"),
+        (PDF_BYTES, "application/pdf"),
+        (b"PK\x03\x04zip", "application/zip"),
+        (b"PK\x05\x06" + b"\x00" * 18, "application/zip"),
+        (b"PK\x07\x08span", "application/zip"),
+        (b"hello\nworld\n", "text/plain"),
+        ("héllo wörld\n".encode(), "text/plain"),
+        (b"a", "text/plain"),  # F6: one-byte ASCII text is text/plain (FR-004)
+        (b"", None),
+        (b"%PDF", None),  # truncated-signature prefix
+        (b"GIF8", None),
+        (b"\x89PNG", None),
+        (b"PK\x03", None),
+        (b"\xff\xd8", None),
+        (b"\x00\x01\x02\xff\xfe\x80binary", None),
+        (b"text\x00with-nul", None),
+        (b"\xff\xfe invalid utf-8 \x80\x81", None),
+    ],
+)
+def test_sniff_content_type_table(window, expected):
+    assert sniff_content_type(window) == expected
+
+
+def test_sniffable_set_is_exactly_the_six_types():
+    assert SNIFFABLE_CONTENT_TYPES == frozenset(
+        {"image/png", "image/jpeg", "image/gif", "application/pdf", "application/zip", "text/plain"}
+    )
+
+
+def test_sanitize_download_name_table():
+    assert sanitize_download_name(None, "ws/file.txt") == "file.txt"
+    assert sanitize_download_name("../a/b.txt", "ws/file.txt") == ".._a_b.txt"
+    assert sanitize_download_name('a"b\\c\rd\ne\x01f.txt', "ws/file.txt") == "a_b_c_d_e_f.txt"
+    assert sanitize_download_name("   ", "ws/file.txt") == "file.txt"
+    assert sanitize_download_name("", "no-dir") == "no-dir"
+
+
+async def test_upload_stream_accepts_allowed_and_rejects_policy(bus, storage, seeded):
+    _, ws_a, _ = seeded
+    rec = await _upload(
+        bus,
+        storage,
+        ws_a,
+        [PNG_BYTES],
+        UploadPolicy(allowed_content_types=frozenset({"image/png"}), max_bytes=10_000),
+    )
+    assert rec.status == "ready"
+    assert rec.content_type == "image/png"
+    assert rec.size == len(PNG_BYTES)
+    assert rec.sha256 == hashlib.sha256(PNG_BYTES).hexdigest()
+    assert await _stored_bytes(storage, rec.key) == PNG_BYTES
+
+    # Disallowed sniffed type stores nothing.
+    before_rows = await row_count()
+    before_objects = await _object_count(storage)
+    with pytest.raises(StoredFileTypeNotAllowed) as exc:
+        await _upload(
+            bus,
+            storage,
+            ws_a,
+            [PNG_BYTES],
+            UploadPolicy(allowed_content_types=frozenset({"application/pdf"}), max_bytes=10_000),
+        )
+    assert exc.value.code == "file_type_not_allowed"
+    assert await row_count() == before_rows
+    assert await _object_count(storage) == before_objects
+
+    # Smaller maximum rejects the same bytes with the size code, no residue.
+    with pytest.raises(StoredFileTooLarge) as exc:
+        await _upload(
+            bus,
+            storage,
+            ws_a,
+            [PNG_BYTES],
+            UploadPolicy(
+                allowed_content_types=SNIFFABLE_CONTENT_TYPES, max_bytes=len(PNG_BYTES) - 1
+            ),
+        )
+    assert exc.value.code == "file_too_large"
+    assert await row_count() == before_rows
+    assert await _object_count(storage) == before_objects
+
+
+@pytest.mark.parametrize(
+    "policy,ceiling",
+    [
+        (UploadPolicy(allowed_content_types=frozenset(), max_bytes=100), None),
+        (UploadPolicy(allowed_content_types=SNIFFABLE_CONTENT_TYPES, max_bytes=0), None),
+        (UploadPolicy(allowed_content_types=SNIFFABLE_CONTENT_TYPES, max_bytes=-5), None),
+        (
+            UploadPolicy(allowed_content_types=frozenset({"video/mp4"}), max_bytes=100),
+            None,
+        ),
+        (UploadPolicy(allowed_content_types=SNIFFABLE_CONTENT_TYPES, max_bytes=100), 0),
+    ],
+    ids=["empty-allowlist", "zero-max", "negative-max", "outside-sniffable", "zero-ceiling"],
+)
+async def test_upload_stream_invalid_policy_stores_nothing(bus, storage, seeded, policy, ceiling):
+    _, ws_a, _ = seeded
+    with pytest.raises(StoredFilePolicyError) as exc:
+        await _upload(bus, storage, ws_a, [PNG_BYTES], policy, ceiling=ceiling)
+    assert exc.value.code == "stored_file_policy_invalid"
+    assert await row_count() == 0
+    assert await _object_count(storage) == 0
+
+
+async def test_upload_stream_boundary_exact_and_over(bus, storage, seeded):
+    _, ws_a, _ = seeded
+    exact = b"\x89PNG\r\n\x1a\n" + b"x" * 8  # 16 bytes
+    rec = await _upload(
+        bus,
+        storage,
+        ws_a,
+        [exact],
+        UploadPolicy(allowed_content_types=SNIFFABLE_CONTENT_TYPES, max_bytes=16),
+    )
+    assert rec.size == 16
+
+    with pytest.raises(StoredFileTooLarge):
+        await _upload(
+            bus,
+            storage,
+            ws_a,
+            [exact + b"y"],
+            UploadPolicy(allowed_content_types=SNIFFABLE_CONTENT_TYPES, max_bytes=16),
+        )
+    assert await row_count() == 1
+    assert await _object_count(storage) == 1
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [b"", b"%PDF", b"\x00\xff\xfe random binary \x80\x81"],
+    ids=["empty", "truncated", "random-binary"],
+)
+async def test_upload_stream_undetectable_rejected_no_residue(bus, storage, seeded, payload):
+    _, ws_a, _ = seeded
+    with pytest.raises(StoredFileTypeNotAllowed):
+        await _upload(
+            bus,
+            storage,
+            ws_a,
+            [payload] if payload else [],
+            UploadPolicy(allowed_content_types=SNIFFABLE_CONTENT_TYPES, max_bytes=10_000),
+        )
+    assert await row_count() == 0
+    assert await _object_count(storage) == 0
+
+
+async def test_upload_stream_declared_type_rule(bus, storage, seeded):
+    _, ws_a, _ = seeded
+    policy = UploadPolicy(allowed_content_types=SNIFFABLE_CONTENT_TYPES, max_bytes=10_000)
+    rec = await _upload(
+        bus, storage, ws_a, [PNG_BYTES], policy, declared_content_type="application/octet-stream"
+    )
+    assert rec.content_type == "image/png"
+    rec = await _upload(
+        bus, storage, ws_a, [PNG_BYTES], policy, declared_content_type="image/png; charset=binary"
+    )
+    assert rec.content_type == "image/png"
+    with pytest.raises(StoredFileTypeNotAllowed):
+        await _upload(bus, storage, ws_a, [PDF_BYTES], policy, declared_content_type="image/png")
+    assert await row_count() == 2
+
+
+class _RecordingStream:
+    """Async iterable counting how many chunks were pulled from it."""
+
+    def __init__(self, chunks):
+        self._chunks = list(chunks)
+        self.pulled = 0
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self.pulled >= len(self._chunks):
+            raise StopAsyncIteration
+        chunk = self._chunks[self.pulled]
+        self.pulled += 1
+        return chunk
+
+
+async def test_upload_stream_multichunk_and_early_stop(bus, storage, seeded):
+    owner, ws_a, _ = seeded
+    # Multi-chunk concatenation with correct metadata; owner pair round-trips.
+    chunks = [PNG_BYTES[:5], PNG_BYTES[5:11], PNG_BYTES[11:], b"tail"]
+    owner_id = str(uuid.uuid4())
+    policy = UploadPolicy(allowed_content_types=SNIFFABLE_CONTENT_TYPES, max_bytes=10_000)
+    rec = await _upload(
+        bus,
+        storage,
+        ws_a,
+        chunks,
+        policy,
+        owner_type="message",
+        owner_id=owner_id,
+        actor_user_id=owner.id,
+    )
+    payload = b"".join(chunks)
+    assert rec.content_type == "image/png"
+    assert rec.size == len(payload)
+    assert rec.sha256 == hashlib.sha256(payload).hexdigest()
+    assert await _stored_bytes(storage, rec.key) == payload
+    assert rec.owner_type == "message"
+    assert rec.owner_id == owner_id
+
+    # Early stop inside the sniff window: max 10, 4-byte chunks, stops at pull 3.
+    stream = _RecordingStream([b"aaaa"] * 10)
+    small = UploadPolicy(allowed_content_types=SNIFFABLE_CONTENT_TYPES, max_bytes=10)
+    with pytest.raises(StoredFileTooLarge):
+        async with SessionFactory() as session:
+            await StoredFileService(session, bus, storage).upload_stream(
+                workspace_id=ws_a, actor_user_id=None, stream=stream, policy=small
+            )
+    assert stream.pulled == 3
+
+    # Early stop past the sniff window: first chunk fills the window, the
+    # limiter stops pulling once the effective maximum is crossed.
+    first = b"a" * 8192
+    stream = _RecordingStream([first] + [b"bbbb"] * 20)
+    windowed = UploadPolicy(allowed_content_types=SNIFFABLE_CONTENT_TYPES, max_bytes=8192 + 4)
+    with pytest.raises(StoredFileTooLarge):
+        async with SessionFactory() as session:
+            await StoredFileService(session, bus, storage).upload_stream(
+                workspace_id=ws_a, actor_user_id=None, stream=stream, policy=windowed
+            )
+    assert stream.pulled == 3  # window chunk + two 4-byte chunks that cross the cap
+    assert await row_count() == 1  # only the first successful upload remains
+    assert await _object_count(storage) == 1
+
+
+class _FailingPutStorage(MemoryStorageAdapter):
+    async def put(self, key, data, *, content_type=None):
+        raise StorageUnavailable("storage down")
+
+
+async def test_upload_stream_storage_failure_no_ready_record(bus, seeded):
+    _, ws_a, _ = seeded
+    failing = _FailingPutStorage()
+    policy = UploadPolicy(allowed_content_types=SNIFFABLE_CONTENT_TYPES, max_bytes=10_000)
+    with pytest.raises(StoredFileError) as exc:
+        await _upload(bus, failing, ws_a, [PNG_BYTES], policy)
+    assert exc.value.code == "storage_unavailable"
+    assert await list_files(bus, failing, ws_a) == []
+
+
+async def test_upload_stream_ceiling_caps_caller_policy(bus, storage, seeded):
+    _, ws_a, _ = seeded
+    policy = UploadPolicy(allowed_content_types=SNIFFABLE_CONTENT_TYPES, max_bytes=10_000)
+    with pytest.raises(StoredFileTooLarge):
+        await _upload(bus, storage, ws_a, [PNG_BYTES], policy, ceiling=len(PNG_BYTES) - 1)
+    assert await row_count() == 0
+    assert await _object_count(storage) == 0

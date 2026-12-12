@@ -1,6 +1,11 @@
 from __future__ import annotations
 
-from datetime import datetime
+import codecs
+import logging
+import uuid
+from collections.abc import AsyncIterable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
@@ -13,8 +18,71 @@ from src.events.publisher import publish_audit
 from src.models.stored_file import StoredFile, StoredFileStatus
 from src.models.workspace import Workspace
 from src.storage.base import NotFound as StorageNotFound
-from src.storage.base import StorageAdapter
+from src.storage.base import StorageAdapter, StorageError
 from src.storage.factory import build_storage
+
+logger = logging.getLogger(__name__)
+
+SNIFF_WINDOW_BYTES = 8192
+GENERIC_UPLOAD_MAX_BYTES = 10 * 1024 * 1024
+SNIFFABLE_CONTENT_TYPES = frozenset(
+    {"image/png", "image/jpeg", "image/gif", "application/pdf", "application/zip", "text/plain"}
+)
+_SNIFF_SUFFIXES = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/gif": ".gif",
+    "application/pdf": ".pdf",
+    "application/zip": ".zip",
+    "text/plain": ".txt",
+}
+_BINARY_SIGNATURES: tuple[tuple[bytes, str], ...] = (
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+    (b"%PDF-", "application/pdf"),
+    (b"PK\x03\x04", "application/zip"),
+    (b"PK\x05\x06", "application/zip"),
+    (b"PK\x07\x08", "application/zip"),
+)
+
+
+def sniff_content_type(window: bytes) -> str | None:
+    """Sniffed type from a bounded leading window, or None if undetectable."""
+    if not window:
+        return None
+    for signature, content_type in _BINARY_SIGNATURES:
+        if window.startswith(signature):
+            return content_type
+    # A strict prefix of a binary signature is undetectable, not text.
+    for signature, _ in _BINARY_SIGNATURES:
+        if len(window) < len(signature) and signature.startswith(window):
+            return None
+    if b"\x00" in window:
+        return None
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    try:
+        decoder.decode(window, final=False)
+    except UnicodeDecodeError:
+        return None
+    return "text/plain"
+
+
+def sanitize_download_name(raw: object, key: str) -> str:
+    fallback = key.rsplit("/", 1)[-1] or "download"
+    if not isinstance(raw, str):
+        return fallback
+    cleaned = "".join(
+        "_" if char in '/\\"' or ord(char) < 32 or ord(char) == 127 else char for char in raw
+    )
+    return cleaned.strip() or fallback
+
+
+@dataclass(frozen=True)
+class UploadPolicy:
+    allowed_content_types: frozenset[str]
+    max_bytes: int
 
 
 class StoredFileError(CodedError):
@@ -27,6 +95,18 @@ class StoredFileNotFound(StoredFileError):
 
 class StoredFileConflict(StoredFileError):
     code = "stored_file_conflict"
+
+
+class StoredFileTooLarge(StoredFileError):
+    code = "file_too_large"
+
+
+class StoredFileTypeNotAllowed(StoredFileError):
+    code = "file_type_not_allowed"
+
+
+class StoredFilePolicyError(StoredFileError):
+    code = "stored_file_policy_invalid"
 
 
 def _owner_pair(owner_type: str | None, owner_id: str | None) -> tuple[str | None, str | None]:
@@ -53,10 +133,16 @@ class StoredFileService:
         session: AsyncSession,
         bus: EventBus | None = None,
         storage: StorageAdapter | None = None,
+        upload_ceiling_bytes: int | None = None,
     ) -> None:
         self._session = session
         self._bus = bus
         self._storage = storage if storage is not None else build_storage()
+        if upload_ceiling_bytes is None:
+            from src.settings import settings
+
+            upload_ceiling_bytes = settings.storage_max_upload_bytes
+        self._upload_ceiling_bytes = upload_ceiling_bytes
 
     async def _audit(self, record: StoredFile, action: str, actor_user_id: str | None) -> None:
         if actor_user_id is None:
@@ -226,6 +312,176 @@ class StoredFileService:
             await self._session.commit()
             await self._audit(record, "stored_file.deleted", actor_user_id)
         return len(records)
+
+    async def upload_stream(
+        self,
+        *,
+        workspace_id: str,
+        actor_user_id: str | None,
+        stream: AsyncIterable[bytes],
+        policy: UploadPolicy,
+        owner_type: str | None = None,
+        owner_id: str | None = None,
+        declared_content_type: str | None = None,
+    ) -> StoredFile:
+        allowed = frozenset(policy.allowed_content_types)
+        ceiling = self._upload_ceiling_bytes
+        if (
+            ceiling <= 0
+            or not allowed
+            or policy.max_bytes <= 0
+            or not allowed <= SNIFFABLE_CONTENT_TYPES
+        ):
+            raise StoredFilePolicyError("invalid upload policy")
+        owner_type, owner_id = _owner_pair(owner_type, owner_id)
+        effective_max = min(policy.max_bytes, ceiling)
+
+        iterator = stream.__aiter__()
+        buffered: list[bytes] = []
+        buffered_len = 0
+        pending: bytes | None = None
+        exhausted = False
+        while buffered_len < SNIFF_WINDOW_BYTES and not exhausted:
+            try:
+                chunk = await iterator.__anext__()
+            except StopAsyncIteration:
+                exhausted = True
+                break
+            if not chunk:
+                continue
+            chunk = bytes(chunk)
+            room = SNIFF_WINDOW_BYTES - buffered_len
+            if len(chunk) > room:
+                buffered.append(chunk[:room])
+                buffered_len += room
+                pending = chunk[room:]
+                break
+            buffered.append(chunk)
+            buffered_len += len(chunk)
+            if buffered_len > effective_max:
+                raise StoredFileTooLarge("file too large")
+        if buffered_len > effective_max:
+            raise StoredFileTooLarge("file too large")
+
+        sniffed = sniff_content_type(b"".join(buffered))
+        if sniffed is None or sniffed not in allowed:
+            raise StoredFileTypeNotAllowed("file type not allowed")
+        if declared_content_type:
+            declared = declared_content_type.split(";")[0].strip().lower()
+            if declared and declared != "application/octet-stream" and declared != sniffed:
+                raise StoredFileTypeNotAllowed("file type not allowed")
+
+        suffix = _SNIFF_SUFFIXES[sniffed]
+        record: StoredFile | None = None
+        for attempt in range(2):
+            key = f"{workspace_id}/{uuid.uuid4().hex}{suffix}"
+            try:
+                record = await self.register_file(
+                    workspace_id=workspace_id,
+                    key=key,
+                    owner_type=owner_type,
+                    owner_id=owner_id,
+                    actor_user_id=actor_user_id,
+                )
+                break
+            except StoredFileConflict:
+                if attempt == 1:
+                    raise
+        assert record is not None  # the loop either registers or raises
+
+        fed = 0
+        oversize = False
+
+        async def limited() -> AsyncIterable[bytes]:
+            nonlocal fed, oversize
+            for part in buffered:
+                if fed + len(part) > effective_max:
+                    oversize = True
+                    remaining = effective_max - fed
+                    if remaining > 0:
+                        yield part[:remaining]
+                    return
+                fed += len(part)
+                yield part
+            if pending:
+                if fed + len(pending) > effective_max:
+                    oversize = True
+                    remaining = effective_max - fed
+                    if remaining > 0:
+                        yield pending[:remaining]
+                    return
+                fed += len(pending)
+                yield pending
+            if not exhausted:
+                async for part in iterator:
+                    if not part:
+                        continue
+                    part = bytes(part)
+                    if fed + len(part) > effective_max:
+                        oversize = True
+                        remaining = effective_max - fed
+                        if remaining > 0:
+                            yield part[:remaining]
+                        return
+                    fed += len(part)
+                    yield part
+
+        async def discard() -> None:
+            try:
+                await self.delete_file(workspace_id=workspace_id, file_id=record.id)
+            except Exception:
+                logger.exception("failed to discard rejected upload %s", record.id)
+
+        try:
+            await self._storage.put(record.key, limited(), content_type=sniffed)
+        except StorageError:
+            await discard()
+            raise StoredFileError("storage unavailable", code="storage_unavailable") from None
+        if oversize:
+            await discard()
+            raise StoredFileTooLarge("file too large")
+        try:
+            return await self.complete_file(
+                workspace_id=workspace_id, file_id=record.id, actor_user_id=actor_user_id
+            )
+        except StorageError:
+            await discard()
+            raise StoredFileError("storage unavailable", code="storage_unavailable") from None
+
+    async def mint_download_url(
+        self,
+        *,
+        workspace_id: str,
+        file_id: str,
+        expires_in_seconds: int | None = None,
+        download_name: str | None = None,
+    ) -> tuple[str, datetime, int]:
+        try:
+            normalized_id = str(uuid.UUID(file_id))
+        except (ValueError, AttributeError, TypeError):
+            raise StoredFileNotFound("stored file not found") from None
+        record = await self._scoped(workspace_id, normalized_id)
+        if record is None or record.status != StoredFileStatus.READY.value:
+            raise StoredFileNotFound("stored file not found")
+        resolved = (
+            expires_in_seconds
+            if expires_in_seconds is not None
+            else self._storage.signed_ttl_seconds
+        )
+        effective_ttl = min(resolved, 3600)
+        if effective_ttl < 1:
+            raise StoredFilePolicyError("invalid download expiry")
+        name = sanitize_download_name(download_name, record.key)
+        try:
+            url = await self._storage.signed_url(
+                record.key, expires_seconds=effective_ttl, download_name=name
+            )
+        except StorageNotFound:
+            raise StoredFileError("stored object not found", code="storage_not_found") from None
+        except StorageError:
+            raise StoredFileError("storage unavailable", code="storage_unavailable") from None
+        expires_at = now_utc() + timedelta(seconds=effective_ttl)
+        return url, expires_at, effective_ttl
 
     async def list_pending_created_before(self, *, before: datetime) -> list[StoredFile]:
         stmt = (
