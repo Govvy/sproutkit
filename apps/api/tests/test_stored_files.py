@@ -15,19 +15,19 @@ from datetime import timedelta
 
 import pytest
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, StatementError
+
+from src.core.dates import now_utc
+from src.db.base import MalformedUUIDError
+from src.db.session import SessionFactory
 from src.models.stored_file import StoredFile
+from src.services.auth import AuthService
 from src.services.stored_files import (
     StoredFileConflict,
     StoredFileError,
     StoredFileNotFound,
     StoredFileService,
 )
-
-from src.core.dates import now_utc
-from src.db.base import MalformedUUIDError
-from src.db.session import SessionFactory
-from src.services.auth import AuthService
 from src.services.workspaces import WorkspaceService
 from src.storage.base import StorageUnavailable, StoredObject
 from src.storage.memory import MemoryStorageAdapter
@@ -622,8 +622,12 @@ async def test_audit_actor_sequence_and_no_actor(bus, storage, seeded):
 
 
 async def test_malformed_workspace_id_rejected_without_row(bus, storage, seeded):
-    with pytest.raises(MalformedUUIDError):
+    # Existing identifier handling: SQLAlchemy wraps the StringUUID bind
+    # failure in a StatementError whose orig is MalformedUUIDError
+    # (src/api/errors.py, is_malformed_uuid_error).
+    with pytest.raises(StatementError) as exc:
         await register(bus, storage, "not-a-uuid", "bad-ws.bin")
+    assert isinstance(exc.value.orig, MalformedUUIDError)
     assert await row_count() == 0
 
 
