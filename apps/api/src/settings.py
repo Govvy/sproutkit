@@ -92,6 +92,13 @@ class Settings(BaseSettings):
     storage_public_base_url: str = ""
     storage_max_key_length: int = 1024
     storage_signed_url_ttl_seconds: int = 900
+    storage_s3_endpoint: str = ""
+    storage_s3_region: str = "us-east-1"
+    storage_s3_bucket: str = ""
+    storage_s3_path_style: bool = True
+    storage_s3_access_key_id: str = ""
+    storage_s3_secret_access_key: str = ""
+    storage_s3_multipart_threshold_bytes: int = 8388608
 
     # CORS / frontend. cors_origins is comma-separated; an entry containing `*`
     # is a pattern, where `*` stands for any run of origin characters and the
