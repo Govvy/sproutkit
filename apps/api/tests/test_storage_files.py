@@ -594,6 +594,28 @@ async def test_download_name_sanitization_both_drivers(app_client, tmp_path, mon
     for bad in ("/", "\\", "\r", "\n", "\x01"):
         assert bad not in filename
 
+    # Non-latin-1 characters become "_" so the local fetch route can build
+    # the Content-Disposition header (R1); latin-1 characters stay.
+    mint = await _mint(
+        app_client, owner, ws["id"], record["id"], json={"download_name": "文件.pdf"}
+    )
+    assert mint.status_code == 200, mint.text
+    fetched = await app_client.get(mint.json()["url"])
+    assert fetched.status_code == 200, fetched.text
+    disposition = fetched.headers["content-disposition"]
+    disposition.encode("latin-1")
+    assert disposition == 'attachment; filename="__.pdf"'
+
+    mint = await _mint(
+        app_client, owner, ws["id"], record["id"], json={"download_name": "café-文件.pdf"}
+    )
+    assert mint.status_code == 200, mint.text
+    fetched = await app_client.get(mint.json()["url"])
+    assert fetched.status_code == 200, fetched.text
+    disposition = fetched.headers["content-disposition"]
+    disposition.encode("latin-1")
+    assert disposition == 'attachment; filename="café-__.pdf"'
+
     # Fallback is the storage key's final segment.
     mint = await _mint(app_client, owner, ws["id"], record["id"], json={})
     assert mint.status_code == 200, mint.text
@@ -615,6 +637,21 @@ async def test_download_name_sanitization_both_drivers(app_client, tmp_path, mon
     assert mint.status_code == 200, mint.text
     disposition = fake.presign_calls[-1]["Params"]["ResponseContentDisposition"]
     assert disposition == 'attachment; filename="a_b_c_d__e_f.pdf"'
+
+    # The same unicode name is sanitized identically on the S3 presign path.
+    mint = await _mint(
+        app_client, owner, ws["id"], record2["id"], json={"download_name": "文件.pdf"}
+    )
+    assert mint.status_code == 200, mint.text
+    disposition = fake.presign_calls[-1]["Params"]["ResponseContentDisposition"]
+    assert disposition == 'attachment; filename="__.pdf"'
+
+    mint = await _mint(
+        app_client, owner, ws["id"], record2["id"], json={"download_name": "café-文件.pdf"}
+    )
+    assert mint.status_code == 200, mint.text
+    disposition = fake.presign_calls[-1]["Params"]["ResponseContentDisposition"]
+    assert disposition == 'attachment; filename="café-__.pdf"'
 
 
 # ------------------------------------------------------------------ T015

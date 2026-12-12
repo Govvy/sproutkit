@@ -74,7 +74,8 @@ def sanitize_download_name(raw: object, key: str) -> str:
     if not isinstance(raw, str):
         return fallback
     cleaned = "".join(
-        "_" if char in '/\\"' or ord(char) < 32 or ord(char) == 127 else char for char in raw
+        "_" if char in '/\\"' or ord(char) < 32 or ord(char) == 127 or ord(char) > 255 else char
+        for char in raw
     )
     return cleaned.strip() or fallback
 

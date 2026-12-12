@@ -722,6 +722,8 @@ def test_sanitize_download_name_table():
     assert sanitize_download_name('a"b\\c\rd\ne\x01f.txt', "ws/file.txt") == "a_b_c_d_e_f.txt"
     assert sanitize_download_name("   ", "ws/file.txt") == "file.txt"
     assert sanitize_download_name("", "no-dir") == "no-dir"
+    assert sanitize_download_name("文件.pdf", "ws/file.txt") == "__.pdf"
+    assert sanitize_download_name("café-文件.pdf", "ws/file.txt") == "café-__.pdf"
 
 
 async def test_upload_stream_accepts_allowed_and_rejects_policy(bus, storage, seeded):
