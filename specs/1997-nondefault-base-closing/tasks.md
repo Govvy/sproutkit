@@ -4,13 +4,13 @@ Phases: tests first, implementation, polish. Test tasks are written against the 
 
 ## Phase 1 — Setup and tests first
 
-- [ ] T001 [AC-1] scripts/test_merge_queue.py — add `test_structured_present_none_in_state_no_fallback`: structured nodes present but none in the sought state returns `[]` with no body consultation and no `pr view` call, plus an overlap case where a body-named structured number appears once from the structured result; keep `test_closing_issues_filters_by_state` unchanged (AC-1, AC-3)
-- [ ] T002 [AC-2] scripts/test_merge_queue.py — add `test_fallback_multiple_keywords_one_line_mixed_case`: no structured references, body `closes #12 FIXES #34 Resolves #56` on one line returns `[12, 34, 56]` for the merge-close lookup
-- [ ] T003 [AC-3] scripts/test_merge_queue.py — add `test_fallback_dedupes_preserving_first_appearance`: repeated keyword-named numbers return once each in first-appearance order
-- [ ] T004 [AC-4] scripts/test_merge_queue.py — add `test_fallback_ignores_bare_and_unrecognised_mentions`: empty body, bare `#N`, PR-number mention without a keyword, `Closed`/`Close`/`fix`/`fixed`/`Resolve`/`resolved` variants, and whole-word case `encloses #N` return nothing; `Closes #N and #M` and `Closes #N, #M` return only N
-- [ ] T005 [AC-5] scripts/test_merge_queue.py — add revert-path fallback tests: `closing_issues(..., want="CLOSED")` with no structured references returns the body candidates, and a full `handle_red_dev` run reopens a currently-closed fallback issue with the failed-run comment and the `agent:ci-fix` label
-- [ ] T006 [AC-6] scripts/test_merge_queue.py — add `test_fallback_close_skips_already_closed` (no closing mutation or duplicate comment) and `test_reopen_skips_still_open` (no reopen, comment, or label; mixed closed/open list mutates only the closed issue)
-- [ ] T007 [AC-7] scripts/test_merge_queue.py — add `test_unreadable_structured_response_no_fallback` (invalid JSON and `_read` raising `RuntimeError` both return `[]`, no body fetch) and `test_unavailable_pr_body_on_revert_still_reverts` (body fetch fails, revert still completes with no reopen mutations)
+- [x] T001 [AC-1] scripts/test_merge_queue.py — add `test_structured_present_none_in_state_no_fallback`: structured nodes present but none in the sought state returns `[]` with no body consultation and no `pr view` call, plus an overlap case where a body-named structured number appears once from the structured result; keep `test_closing_issues_filters_by_state` unchanged (AC-1, AC-3)
+- [x] T002 [AC-2] scripts/test_merge_queue.py — add `test_fallback_multiple_keywords_one_line_mixed_case`: no structured references, body `closes #12 FIXES #34 Resolves #56` on one line returns `[12, 34, 56]` for the merge-close lookup
+- [x] T003 [AC-3] scripts/test_merge_queue.py — add `test_fallback_dedupes_preserving_first_appearance`: repeated keyword-named numbers return once each in first-appearance order
+- [x] T004 [AC-4] scripts/test_merge_queue.py — add `test_fallback_ignores_bare_and_unrecognised_mentions`: empty body, bare `#N`, PR-number mention without a keyword, `Closed`/`Close`/`fix`/`fixed`/`Resolve`/`resolved` variants, and whole-word case `encloses #N` return nothing; `Closes #N and #M` and `Closes #N, #M` return only N
+- [x] T005 [AC-5] scripts/test_merge_queue.py — add revert-path fallback tests: `closing_issues(..., want="CLOSED")` with no structured references returns the body candidates, and a full `handle_red_dev` run reopens a currently-closed fallback issue with the failed-run comment and the `agent:ci-fix` label
+- [x] T006 [AC-6] scripts/test_merge_queue.py — add `test_fallback_close_skips_already_closed` (no closing mutation or duplicate comment) and `test_reopen_skips_still_open` (no reopen, comment, or label; mixed closed/open list mutates only the closed issue)
+- [x] T007 [AC-7] scripts/test_merge_queue.py — add `test_unreadable_structured_response_no_fallback` (invalid JSON and `_read` raising `RuntimeError` both return `[]`, no body fetch) and `test_unavailable_pr_body_on_revert_still_reverts` (body fetch fails, revert still completes with no reopen mutations)
 
 ## Phase 2 — Implementation
 
