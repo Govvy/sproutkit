@@ -139,6 +139,11 @@ from src.db.embedded import embedded_uri
 EXPECTED = {
     "refresh_tokens": {"ck_refresh_tokens_revoke_reason"},
     "workspace_members": {"ck_workspace_members_status"},
+    "stored_files": {
+        "ck_stored_files_status",
+        "ck_stored_files_owner_ref",
+        "ck_stored_files_ready_metadata",
+    },
 }
 
 

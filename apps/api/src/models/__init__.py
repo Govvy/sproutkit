@@ -17,6 +17,7 @@ from src.models.jobs import (
 )
 from src.models.oauth import OAuthAccount
 from src.models.secret import StoredSecret
+from src.models.stored_file import StoredFile
 from src.models.two_factor import UserTotpCredential
 from src.models.user_profile import UserProfile
 from src.models.webhook import WebhookDelivery, WebhookSubscription
@@ -46,6 +47,7 @@ __all__ = [
     "RefreshToken",
     "Role",
     "StoredSecret",
+    "StoredFile",
     "User",
     "UserTotpCredential",
     "UserProfile",
