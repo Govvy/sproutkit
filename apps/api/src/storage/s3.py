@@ -259,7 +259,7 @@ class S3StorageAdapter(StorageAdapter):
             raise AccessDenied("storage access denied")
         raise NotFound("storage key not found")
 
-    async def _call(self, fn, *, op: str, key: str, missing_key: str | None = None):
+    async def _call(self, fn, *, missing_key: str | None = None):
         for attempt in range(_MAX_ATTEMPTS):
             try:
                 return await asyncio.to_thread(fn)
@@ -373,7 +373,7 @@ class S3StorageAdapter(StorageAdapter):
                             Metadata={"sha256": hex_digest},
                         )
 
-                    resp = await self._call(_single_put, op="put", key=effective)
+                    resp = await self._call(_single_put)
                     return StoredObject(
                         effective, size, ctype, hex_digest, _strip_etag(resp.get("ETag", ""))
                     )
@@ -384,8 +384,6 @@ class S3StorageAdapter(StorageAdapter):
                         ContentType=ctype,
                         Metadata={"sha256": hex_digest},
                     ),
-                    op="put",
-                    key=effective,
                 )
                 upload_id = create_resp["UploadId"]
                 part_size = max(threshold, _MIN_PART_SIZE)
@@ -417,9 +415,7 @@ class S3StorageAdapter(StorageAdapter):
                             )
                             return part_data, part_resp
 
-                        part_data, part_resp = await self._call(
-                            _upload_part, op="put", key=effective
-                        )
+                        part_data, part_resp = await self._call(_upload_part)
                         parts.append(
                             {
                                 "ETag": part_resp.get("ETag", ""),
@@ -437,8 +433,6 @@ class S3StorageAdapter(StorageAdapter):
                             UploadId=upload_id,
                             MultipartUpload={"Parts": parts},
                         ),
-                        op="put",
-                        key=effective,
                     )
                 except BaseException:
                     await self._abort_best_effort(effective, upload_id)
@@ -482,8 +476,6 @@ class S3StorageAdapter(StorageAdapter):
         async with self._operation("head", effective):
             resp = await self._call(
                 lambda: self.client.head_object(Bucket=self.bucket, Key=effective),
-                op="head",
-                key=effective,
                 missing_key=effective,
             )
             return self._stored_from_head(effective, resp)
@@ -503,8 +495,6 @@ class S3StorageAdapter(StorageAdapter):
         async with self._operation("delete", effective):
             await self._call(
                 lambda: self.client.delete_object(Bucket=self.bucket, Key=effective),
-                op="delete",
-                key=effective,
             )
 
     async def delete_prefix(self, prefix: str) -> int:
@@ -518,8 +508,6 @@ class S3StorageAdapter(StorageAdapter):
                     call_kwargs["ContinuationToken"] = token
                 resp = await self._call(
                     lambda call_kwargs=call_kwargs: self.client.list_objects_v2(**call_kwargs),
-                    op="delete_prefix",
-                    key=effective,
                 )
                 contents = resp.get("Contents") or []
                 keys = [c["Key"] for c in contents]
@@ -530,8 +518,6 @@ class S3StorageAdapter(StorageAdapter):
                             Bucket=self.bucket,
                             Delete={"Objects": [{"Key": k} for k in batch]},
                         ),
-                        op="delete_prefix",
-                        key=effective,
                     )
                     errors = del_resp.get("Errors") or []
                     if errors:
@@ -568,8 +554,6 @@ class S3StorageAdapter(StorageAdapter):
                 call_kwargs["StartAfter"] = cursor
             resp = await self._call(
                 lambda: self.client.list_objects_v2(**call_kwargs),
-                op="list",
-                key=effective,
             )
             contents = resp.get("Contents") or []
             has_more = len(contents) > page_size
@@ -589,8 +573,6 @@ class S3StorageAdapter(StorageAdapter):
                     CopySource={"Bucket": self.bucket, "Key": source},
                     MetadataDirective="COPY",
                 ),
-                op="copy",
-                key=destination,
                 missing_key=source,
             )
             return await self._head_effective(destination)
@@ -643,8 +625,6 @@ class _S3Iterator:
             adapter = self._adapter
             resp = await adapter._call(
                 lambda: adapter.client.get_object(Bucket=adapter.bucket, Key=self._effective),
-                op="get",
-                key=self._effective,
                 missing_key=self._effective,
             )
             self._body = resp["Body"]
