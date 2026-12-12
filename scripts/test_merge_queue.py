@@ -461,6 +461,187 @@ class RedDevRecoveryTest(unittest.TestCase):
         self.assertEqual(q.closing_issues(7), [12])
         self.assertEqual(q.closing_issues(7, want="CLOSED"), [11])
 
+    def _stubbed_queue(self, graphql="[]", body="", issue_states=None,
+                       log_subject="Add thing (#12)"):
+        q = mq.MergeQueue(repo="o/r", base="dev")
+        calls = []
+        mutated = []
+        states = issue_states or {}
+
+        def fake_read(args):
+            calls.append(list(args))
+            if args[:3] == ["gh", "pr", "view"]:
+                if isinstance(body, Exception):
+                    raise body
+                return body
+            if "graphql" in args:
+                if isinstance(graphql, Exception):
+                    raise graphql
+                return graphql
+            if args[:3] == ["gh", "issue", "view"]:
+                state = states.get(int(args[3]), "OPEN")
+                if isinstance(state, Exception):
+                    raise state
+                return state
+            if args[:2] == ["git", "log"]:
+                return log_subject
+            return ""
+
+        q._read = fake_read  # noqa: SLF001
+        q._mutate = lambda args: mutated.append(list(args))  # noqa: SLF001
+        return q, calls, mutated
+
+    def test_structured_present_none_in_state_no_fallback(self):
+        # AC-1/AC-3: structured present -> body never consulted, even when
+        # no structured reference matches the sought state.
+        nodes = '[{"number": 11, "state": "CLOSED"}, {"number": 12, "state": "CLOSED"}]'
+        q, calls, _ = self._stubbed_queue(graphql=nodes, body="Closes #99")
+        self.assertEqual(q.closing_issues(7, want="OPEN", body="Closes #99"), [])
+        self.assertEqual(q.closing_issues(7, want="OPEN"), [])
+        self.assertEqual([c for c in calls if c[:3] == ["gh", "pr", "view"]], [])
+        # Overlap: a body-named structured number appears once, from structured.
+        q, calls, _ = self._stubbed_queue(
+            graphql='[{"number": 11, "state": "OPEN"}]', body="Closes #11 Fixes #99")
+        self.assertEqual(q.closing_issues(7, body="Closes #11 Fixes #99"), [11])
+        self.assertEqual([c for c in calls if c[:3] == ["gh", "pr", "view"]], [])
+
+    def test_fallback_multiple_keywords_one_line_mixed_case(self):
+        # AC-2: structured empty -> body grammar, multiple keywords per line.
+        q, calls, _ = self._stubbed_queue(body="closes #12 FIXES #34 Resolves #56")
+        body = "closes #12 FIXES #34 Resolves #56"
+        self.assertEqual(q.closing_issues(7, body=body), [12, 34, 56])
+        self.assertEqual(calls, [c for c in calls if c[:3] != ["gh", "pr", "view"]])
+        # Without a supplied body the lookup fetches the PR body.
+        calls.clear()
+        self.assertEqual(q.closing_issues(7), [12, 34, 56])
+        self.assertTrue(any(c[:3] == ["gh", "pr", "view"] for c in calls))
+
+    def test_fallback_dedupes_preserving_first_appearance(self):
+        # AC-3
+        q, _, _ = self._stubbed_queue()
+        body = "Closes #12 Fixes #34 closes #12 Resolves #34 Fixes #12"
+        self.assertEqual(q.closing_issues(7, body=body), [12, 34])
+
+    def test_fallback_ignores_bare_and_unrecognised_mentions(self):
+        # AC-4
+        q, _, _ = self._stubbed_queue()
+        cases = [
+            ("", []),
+            ("mentions #12 in passing", []),
+            ("related PR #7", []),
+            ("Closed #12", []),
+            ("Close #12", []),
+            ("fix #12", []),
+            ("fixed #12", []),
+            ("Resolve #12", []),
+            ("resolved #12", []),
+            ("encloses #12", []),
+            ("Closes #12 and #34", [12]),
+            ("Closes #12, #34", [12]),
+        ]
+        for body, expected in cases:
+            with self.subTest(body=body):
+                self.assertEqual(q.closing_issues(7, body=body), expected)
+
+    def test_fallback_reopen_lookup_returns_body_candidates(self):
+        # AC-5: fallback candidates are returned irrespective of want.
+        q, _, _ = self._stubbed_queue(body="Closes #11")
+        self.assertEqual(q.closing_issues(12, want="CLOSED"), [11])
+        self.assertEqual(q.closing_issues(12, want="CLOSED", body="Fixes #11"), [11])
+        self.assertEqual(q.closing_issues(12, want="OPEN", body="Fixes #11"), [11])
+
+    def test_revert_fallback_reopens_currently_closed(self):
+        # AC-5: full revert path, real closing_issues/reopen_issues.
+        q, _, mutated = self._stubbed_queue(
+            graphql="[]", body="Closes #11", issue_states={11: "CLOSED"})
+        q.run_attempt = lambda run_id: 3  # noqa: SLF001
+        calls = {}
+        q.rerun_failed = lambda run_id: calls.setdefault("rerun", run_id)  # noqa: SLF001
+        q.wait_for_rerun_start = lambda run_id, **kw: True  # noqa: SLF001
+        q.wait_for_run = lambda run_id, **kw: "failure"  # noqa: SLF001
+        q.dev_head = lambda: "sha1"  # noqa: SLF001
+        q.revert_newest = lambda *a: calls.setdefault("revert", a)  # noqa: SLF001
+        run = {"databaseId": 99, "url": "https://run/9", "headSha": "sha1"}
+        self.assertEqual(q.handle_red_dev(run), "reverted")
+        self.assertIn("revert", calls)
+        self.assertEqual(mutated, [
+            ["gh", "issue", "reopen", "11", "--repo", "o/r", "--comment",
+             mq.build_reopen_comment("https://run/9")],
+            ["gh", "issue", "edit", "11", "--repo", "o/r", "--add-label", "agent:ci-fix"],
+        ])
+
+    def test_fallback_close_skips_already_closed(self):
+        # AC-6 (PC-01 companion): no closing mutation or duplicate comment.
+        q, _, mutated = self._stubbed_queue(issue_states={11: "CLOSED"})
+        numbers = q.closing_issues(7, body="Closes #11")
+        q.close_issues(numbers, "abc123")
+        self.assertEqual(mutated, [])
+
+    def test_fallback_close_closes_open_issues_with_sha_comment(self):
+        # AC-2/PC-01: positive OPEN mutation; a skip-everything guard fails this.
+        q, _, mutated = self._stubbed_queue(issue_states={11: "OPEN"})
+        numbers = q.closing_issues(7, body="Closes #11")
+        q.close_issues(numbers, "abc123")
+        self.assertEqual(mutated, [
+            ["gh", "issue", "close", "11", "--repo", "o/r", "--comment",
+             mq.build_close_comment("abc123")],
+        ])
+
+    def test_reopen_skips_still_open(self):
+        # AC-6: no reopen/comment/label for still-open issues; mixed list
+        # mutates only the closed issue.
+        q, _, mutated = self._stubbed_queue(
+            issue_states={11: "CLOSED", 12: "OPEN"})
+        q.reopen_issues([12], "https://run/9")
+        self.assertEqual(mutated, [])
+        mutated.clear()
+        q.reopen_issues([11, 12], "https://run/9")
+        self.assertEqual(mutated, [
+            ["gh", "issue", "reopen", "11", "--repo", "o/r", "--comment",
+             mq.build_reopen_comment("https://run/9")],
+            ["gh", "issue", "edit", "11", "--repo", "o/r", "--add-label", "agent:ci-fix"],
+        ])
+
+    def test_reopen_skips_issue_when_state_read_fails(self):
+        # AC-6/PC-04: a failing state read skips that issue without raising;
+        # remaining closed issues are still processed.
+        q, _, mutated = self._stubbed_queue(
+            issue_states={11: RuntimeError("boom"), 12: "CLOSED"})
+        q.reopen_issues([11, 12], "https://run/9")
+        self.assertEqual(mutated, [
+            ["gh", "issue", "reopen", "12", "--repo", "o/r", "--comment",
+             mq.build_reopen_comment("https://run/9")],
+            ["gh", "issue", "edit", "12", "--repo", "o/r", "--add-label", "agent:ci-fix"],
+        ])
+
+    def test_unreadable_structured_response_no_fallback(self):
+        # AC-7: invalid JSON, _read raising, and non-list parsed values
+        # (PC-03) all return [] with no body fallback or fetch.
+        for graphql in ("not json", RuntimeError("boom"), "null", '{"nodes": []}'):
+            with self.subTest(graphql=graphql):
+                q, calls, _ = self._stubbed_queue(graphql=graphql, body="Closes #11")
+                self.assertEqual(q.closing_issues(7, body="Closes #11"), [])
+                self.assertEqual(q.closing_issues(7, want="CLOSED"), [])
+                self.assertEqual(
+                    [c for c in calls if c[:3] == ["gh", "pr", "view"]], [])
+
+    def test_unavailable_pr_body_on_revert_still_reverts(self):
+        # AC-7: body fetch fails -> revert completes, nothing reopened.
+        q, calls, mutated = self._stubbed_queue(
+            graphql="[]", body=RuntimeError("boom"))
+        q.run_attempt = lambda run_id: 3  # noqa: SLF001
+        seen = {}
+        q.rerun_failed = lambda run_id: None  # noqa: SLF001
+        q.wait_for_rerun_start = lambda run_id, **kw: True  # noqa: SLF001
+        q.wait_for_run = lambda run_id, **kw: "failure"  # noqa: SLF001
+        q.dev_head = lambda: "sha1"  # noqa: SLF001
+        q.revert_newest = lambda *a: seen.setdefault("revert", a)  # noqa: SLF001
+        run = {"databaseId": 99, "url": "https://run/9", "headSha": "sha1"}
+        self.assertEqual(q.handle_red_dev(run), "reverted")
+        self.assertIn("revert", seen)
+        self.assertEqual(mutated, [])
+        self.assertTrue(any(c[:3] == ["gh", "pr", "view"] for c in calls))
+
     def test_handle_red_dev_reopens_closed_issues(self):
         q = mq.MergeQueue(repo="o/r", base="dev")
         calls = {}
