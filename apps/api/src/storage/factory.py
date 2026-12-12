@@ -13,10 +13,12 @@ from src.settings import settings
 from src.storage.base import StorageAdapter, StorageDriver
 from src.storage.local import LocalStorageAdapter
 from src.storage.memory import MemoryStorageAdapter
+from src.storage.s3 import S3StorageAdapter
 
 _STORAGE_DRIVERS: tuple[str, ...] = (
     StorageDriver.LOCAL.value,
     StorageDriver.MEMORY.value,
+    StorageDriver.S3.value,
 )
 
 
@@ -38,6 +40,17 @@ def build_storage() -> StorageAdapter:
         return LocalStorageAdapter(root=root, **common)
     if driver == StorageDriver.MEMORY.value:
         return MemoryStorageAdapter(**common)
+    if driver == StorageDriver.S3.value:
+        return S3StorageAdapter(
+            bucket=settings.storage_s3_bucket,
+            endpoint=settings.storage_s3_endpoint,
+            region=settings.storage_s3_region,
+            path_style=settings.storage_s3_path_style,
+            access_key_id=settings.storage_s3_access_key_id,
+            secret_access_key=settings.storage_s3_secret_access_key,
+            multipart_threshold_bytes=settings.storage_s3_multipart_threshold_bytes,
+            **common,
+        )
     raise ValueError(
         f"unsupported STORAGE_DRIVER: {driver!r} (available: {sorted(_STORAGE_DRIVERS)})"
     )

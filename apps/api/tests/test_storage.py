@@ -1,4 +1,46 @@
-"""Storage contract suite (#1846): one suite, both drivers, unchanged."""
+"""Storage contract suite (#1846/#1847): one suite, every driver.
+
+The `s3` parameter runs the same core cases against a real Garage
+S3-compatible service. Locally, start Garage with the digest-pinned
+image and a mounted config, then run the layout/key init and export
+`S3_TEST_*` (the same sequence as the CI `api-test` steps):
+
+    mkdir -p /tmp/sproutkit-s3-smoke
+    cat > /tmp/sproutkit-s3-smoke/garage.toml <<EOF
+    metadata_dir = "/tmp/garage/meta"
+    data_dir = "/tmp/garage/data"
+    db_engine = "sqlite"
+    replication_factor = 1
+    rpc_secret = "$(openssl rand -hex 32)"
+    rpc_bind_addr = "[::]:3901"
+    rpc_public_addr = "127.0.0.1:3901"
+    [s3_api]
+    api_bind_addr = "[::]:3900"
+    s3_region = "us-east-1"
+    [admin]
+    api_bind_addr = "[::]:3903"
+    admin_token = "smoke-admin-token"
+    EOF
+    docker run -d --name sproutkit-s3-smoke -p 3900:3900 -p 3903:3903 \\
+      -v /tmp/sproutkit-s3-smoke/garage.toml:/etc/garage.toml:ro \\
+      dxflrs/garage:v2.1.0@sha256:4c9b34c113e61358466e83fd6e7d66e6d18657ede14b776eb78a93ee8da7cf6a
+    NODE=$(docker exec sproutkit-s3-smoke /garage status 2>/dev/null \\
+      | awk '$NF=="v2.1.0"{print $1; exit}')
+    docker exec sproutkit-s3-smoke /garage layout assign -z dc1 -c 1G "$NODE"
+    docker exec sproutkit-s3-smoke /garage layout apply --version 1
+    KEY_OUT=$(docker exec sproutkit-s3-smoke /garage key create sproutkit-smoke)
+    KEY_ID=$(printf '%s' "$KEY_OUT" | awk -F': *' '/^Key ID:/{print $2}')
+    KEY_SECRET=$(printf '%s' "$KEY_OUT" | awk -F': *' '/^Secret key:/{print $2}')
+    docker exec sproutkit-s3-smoke /garage key allow --create-bucket "$KEY_ID"
+    for i in $(seq 1 30); do curl -fs http://localhost:3903/health && break; sleep 2; done
+    S3_TEST_ENDPOINT_URL=http://localhost:3900 S3_TEST_ACCESS_KEY_ID="$KEY_ID" \\
+      S3_TEST_SECRET_ACCESS_KEY="$KEY_SECRET" S3_TEST_REGION=us-east-1 \\
+      uv run pytest tests/test_storage.py -k s3 -q
+    docker rm -f sproutkit-s3-smoke
+
+Without `S3_TEST_*` configured the `s3` parameters skip locally; with
+`STORAGE_S3_CONTRACT_REQUIRED=1` (CI) a missing/unreachable Garage fails.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +48,7 @@ import asyncio
 import hashlib
 import os
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -14,6 +57,8 @@ import pytest
 from src.storage.base import AccessDenied, NotFound, StorageUnavailable
 from src.storage.local import LocalStorageAdapter
 from src.storage.memory import MemoryStorageAdapter
+from src.storage.s3 import S3StorageAdapter
+from tests.conftest import s3_contract_env, s3_test_client
 
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
@@ -22,12 +67,66 @@ def _make(driver: str, tmp_path, **kwargs):
     if driver == "local":
         kwargs.setdefault("public_base_url", "")
         return LocalStorageAdapter(root=tmp_path / "store", **kwargs)
+    if driver == "s3":
+        env = s3_contract_env()
+        kwargs.setdefault("public_base_url", "")
+        return _make_s3(env, bucket=kwargs.pop("bucket"), **kwargs)
     return MemoryStorageAdapter(**kwargs)
 
 
-@pytest.fixture(params=["local", "memory"])
+def _make_s3(env, *, bucket, **kwargs):
+    kwargs.setdefault("retry_base_seconds", 0.05)
+    return S3StorageAdapter(
+        bucket=bucket,
+        endpoint=env["endpoint"],
+        region=env["region"],
+        path_style=kwargs.pop("path_style", True),
+        access_key_id=env["access_key_id"],
+        secret_access_key=env["secret_access_key"],
+        **kwargs,
+    )
+
+
+def _cleanup_s3_bucket(raw, bucket: str) -> None:
+    try:
+        token = None
+        while True:
+            call = {"Bucket": bucket, "Prefix": ""}
+            if token:
+                call["ContinuationToken"] = token
+            resp = raw.list_objects_v2(**call)
+            keys = [c["Key"] for c in resp.get("Contents") or []]
+            if keys:
+                raw.delete_objects(
+                    Bucket=bucket,
+                    Delete={"Objects": [{"Key": key} for key in keys]},
+                )
+            if not resp.get("IsTruncated"):
+                break
+            token = resp.get("NextContinuationToken")
+        uploads = raw.list_multipart_uploads(Bucket=bucket).get("Uploads") or []
+        for upload in uploads:
+            raw.abort_multipart_upload(
+                Bucket=bucket, Key=upload["Key"], UploadId=upload["UploadId"]
+            )
+        raw.delete_bucket(Bucket=bucket)
+    except Exception:
+        pass
+
+
+@pytest.fixture(params=["local", "memory", "s3"])
 def storage(request, tmp_path):
-    return _make(request.param, tmp_path)
+    if request.param != "s3":
+        yield _make(request.param, tmp_path)
+        return
+    env = s3_contract_env()
+    raw = s3_test_client(env)
+    bucket = f"sproutkit-it-{uuid.uuid4().hex[:12]}"
+    raw.create_bucket(Bucket=bucket)
+    try:
+        yield _make_s3(env, bucket=bucket)
+    finally:
+        _cleanup_s3_bucket(raw, bucket)
 
 
 async def _chunk_stream(chunks):
@@ -49,7 +148,12 @@ async def test_put_bytes_roundtrip(storage):
     assert obj.size == len(data)
     assert obj.content_type == "text/plain"
     assert obj.sha256 == hashlib.sha256(data).hexdigest()
-    assert obj.etag == obj.sha256
+    if isinstance(storage, S3StorageAdapter):
+        # Documented S3 exception 1 of 2: the etag is service-provided,
+        # present and normalised (quotes stripped), not equal to sha256.
+        assert obj.etag and '"' not in obj.etag
+    else:
+        assert obj.etag == obj.sha256
     assert await _join(storage.get("docs/a.txt")) == data
     assert await storage.head("docs/a.txt") == obj
 
@@ -345,7 +449,13 @@ async def test_content_key_with_prefix(tmp_path):
 async def test_signed_and_public_url_shapes(storage):
     await storage.put("doc.pdf", b"%PDF")
     url = await storage.signed_url("doc.pdf", download_name="report.pdf")
-    assert url.startswith("/api/v1/storage/download?token=")
+    if isinstance(storage, S3StorageAdapter):
+        # Documented S3 exception 2 of 2: a service-signed presigned URL
+        # at the configured endpoint, not the app-served download path.
+        assert url.startswith(storage.endpoint)
+        assert not url.startswith("/api/v1/storage/download?token=")
+    else:
+        assert url.startswith("/api/v1/storage/download?token=")
     assert storage.public_url("doc.pdf") == "/doc.pdf"
 
 
