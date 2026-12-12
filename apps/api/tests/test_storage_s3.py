@@ -13,6 +13,7 @@ import base64
 import hashlib
 import io
 import logging
+import socket
 import tempfile
 import threading
 import time
@@ -1005,6 +1006,49 @@ async def test_failure_logs_and_exception_are_sanitised(caplog):
     assert "deadbeefsignature" not in caplog.text
     failure_lines = [r.message for r in caplog.records if "outcome=StorageUnavailable" in r.message]
     assert failure_lines, caplog.text
+
+
+def test_build_s3_client_suppresses_botocore_debug_logging(monkeypatch):
+    names = ("botocore", "botocore.auth", "botocore.awsrequest", "botocore.parsers", "urllib3")
+    for name in names:
+        monkeypatch.setattr(logging.getLogger(name), "level", logging.DEBUG)
+    build_s3_client(
+        endpoint="https://example.com",
+        region="us-east-1",
+        path_style=True,
+        access_key_id="offline-access-key",
+        secret_access_key=FAKE_SECRET,
+    )
+    for name in names:
+        assert logging.getLogger(name).getEffectiveLevel() == logging.WARNING, name
+
+
+async def test_debug_s3_put_attempt_leaks_no_signature_material(caplog, monkeypatch):
+    access_key = "AKIA-TEST-ACCESS-KEY"
+    secret = "test-secret-value-do-not-log"
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    botocore_logger = logging.getLogger("botocore")
+    monkeypatch.setattr(botocore_logger, "level", logging.DEBUG)
+    adapter = S3StorageAdapter(
+        bucket="bkt",
+        endpoint=f"http://127.0.0.1:{port}",
+        region="us-east-1",
+        path_style=True,
+        access_key_id=access_key,
+        secret_access_key=secret,
+        retry_base_seconds=0.01,
+    )
+    assert botocore_logger.level == logging.WARNING
+    with caplog.at_level(logging.DEBUG, logger="src.storage.s3"):
+        with pytest.raises(StorageUnavailable):
+            await adapter.put("k.txt", b"data")
+    assert "Authorization" not in caplog.text
+    assert "Signature=" not in caplog.text
+    assert "X-Amz-Signature" not in caplog.text
+    assert access_key not in caplog.text
+    assert secret not in caplog.text
 
 
 # AC-9: real Garage cases

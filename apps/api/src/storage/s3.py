@@ -139,6 +139,16 @@ def build_s3_client(
     import boto3
     from botocore.config import Config
 
+    # App DEBUG (root logger) must not enable botocore DEBUG, which logs
+    # signed Authorization headers (FR-015/AC-10). App loggers untouched.
+    for _name in (
+        "botocore",
+        "botocore.auth",
+        "botocore.awsrequest",
+        "botocore.parsers",
+        "urllib3",
+    ):
+        logging.getLogger(_name).setLevel(logging.WARNING)
     config = Config(
         s3={"addressing_style": "path" if path_style else "virtual"},
         signature_version="s3v4",
