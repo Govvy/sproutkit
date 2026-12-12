@@ -204,6 +204,16 @@ jobs:
       - name: source-guard self-test (stubbed gh, no network)
         run: bash scripts/source-guard.test.sh
 
+  merge-queue-test:
+    if: vars.FLEET_WORKFLOWS == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+      - name: merge-queue tests (stubbed gh, no network)
+        run: python3 scripts/test_merge_queue.py
+
   db-check-test:
     runs-on: ubuntu-latest
     steps:
