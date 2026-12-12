@@ -170,6 +170,13 @@ Used when an error is raised without a specific code.
 | `storage_not_found` | The object behind a signed storage download URL no longer exists. |
 | `storage_unavailable` | The storage backend cannot be reached or used. |
 | `storage_url_invalid` | The signed storage download URL is invalid, tampered with, or expired. |
+| `stored_file_conflict` | The storage key is already registered. |
+| `stored_file_error` | Stored file request refused (generic). |
+| `stored_file_key_invalid` | The storage key is not valid. |
+| `stored_file_not_found` | The stored file does not exist in the workspace. |
+| `stored_file_object_missing` | The stored object does not exist yet. |
+| `stored_file_owner_incomplete` | Owner type and owner identifier must be supplied together. |
+| `stored_file_workspace_not_found` | The workspace does not exist. |
 | `superuser_required` | Deployment administrator access is required. |
 | `token_invalid` | The access token or API key is invalid or expired. |
 | `two_factor_already_enabled` | Two-factor authentication is already on. |
