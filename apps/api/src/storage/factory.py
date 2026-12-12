@@ -1,8 +1,9 @@
 """Storage factory: selects the backend from `STORAGE_DRIVER` (#1846).
 
-The only place `settings.storage_*` is read (CONV-CFG-01). Unknown
-drivers raise `ValueError` naming the supported options, mirroring the
-secret-store and email factories.
+The only place the storage driver settings are read (CONV-CFG-01);
+`settings.storage_max_upload_bytes` is read by the upload service and its
+body-limit middleware instead. Unknown drivers raise `ValueError` naming
+the supported options, mirroring the secret-store and email factories.
 """
 
 from __future__ import annotations
