@@ -13,6 +13,7 @@ import base64
 import hashlib
 import io
 import logging
+import os
 import socket
 import tempfile
 import threading
@@ -933,6 +934,57 @@ async def test_spool_cleaned_after_cancellation_during_upload(spool_dir):
     client = FakeS3Client()
     adapter = make_adapter(client, multipart_threshold_bytes=1024)
     await _cancel_blocked_multipart(client, adapter, "k", b"x" * 2048)
+    assert list(spool_dir.iterdir()) == []
+
+
+async def test_spool_mkstemp_oserror_maps_to_unavailable(monkeypatch):
+    adapter = make_adapter(FakeS3Client())
+
+    def boom(*args, **kwargs):
+        raise OSError("no spool")
+
+    monkeypatch.setattr(tempfile, "mkstemp", boom)
+    with pytest.raises(StorageUnavailable):
+        await adapter.put("k", _stream([b"data"]))
+
+
+async def test_spool_mkstemp_permission_error_maps_to_access_denied(monkeypatch):
+    adapter = make_adapter(FakeS3Client())
+
+    def boom(*args, **kwargs):
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(tempfile, "mkstemp", boom)
+    with pytest.raises(AccessDenied):
+        await adapter.put("k", _stream([b"data"]))
+
+
+async def test_spool_fdopen_failure_closes_fd_and_maps_unavailable(monkeypatch, spool_dir):
+    adapter = make_adapter(FakeS3Client())
+    recorded: dict[str, int] = {}
+
+    def boom(fd, mode="r", *args, **kwargs):
+        recorded["fd"] = fd
+        raise OSError("fdopen boom")
+
+    # Record os.close calls (delegating to the real one) so the test proves
+    # the spool fd was closed; a /proc/self/fd listing alone cannot, since
+    # the listing's own fd reuses the just-closed number.
+    real_close = os.close
+    close_calls: list[int] = []
+
+    def recording_close(fd, *args, **kwargs):
+        close_calls.append(fd)
+        return real_close(fd, *args, **kwargs)
+
+    monkeypatch.setattr(os, "fdopen", boom)
+    monkeypatch.setattr(os, "close", recording_close)
+    before = set(os.listdir("/proc/self/fd"))
+    with pytest.raises(StorageUnavailable):
+        await adapter.put("k", _stream([b"data"]))
+    after = set(os.listdir("/proc/self/fd"))
+    assert recorded["fd"] in close_calls
+    assert len(after) == len(before)
     assert list(spool_dir.iterdir()) == []
 
 

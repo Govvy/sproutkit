@@ -326,21 +326,34 @@ class S3StorageAdapter(StorageAdapter):
                 else:
                     hasher = hashlib.sha256()
                     size = 0
-                    fd, spool_path = tempfile.mkstemp(prefix="sproutkit-spool-")
-                    spool_fh = os.fdopen(fd, "wb")
+                    fd: int | None = None
                     try:
+                        fd, spool_path = tempfile.mkstemp(prefix="sproutkit-spool-")
+                        try:
+                            spool_fh = os.fdopen(fd, "wb")
+                        except BaseException:
+                            # fdopen failed before taking ownership of fd.
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+                            fd = None
+                            raise
+                        fd = None
                         async for chunk in data:
                             payload = bytes(chunk)
                             hasher.update(payload)
                             size += len(payload)
                             await asyncio.to_thread(spool_fh.write, payload)
+                        digest = hasher.digest()
+                        await asyncio.to_thread(spool_fh.close)
+                        spool_fh = await asyncio.to_thread(open, spool_path, "rb")
                     except asyncio.CancelledError:
                         raise
+                    except PermissionError:
+                        raise AccessDenied("storage access denied") from None
                     except Exception:
                         raise StorageUnavailable("storage unavailable") from None
-                    digest = hasher.digest()
-                    await asyncio.to_thread(spool_fh.close)
-                    spool_fh = await asyncio.to_thread(open, spool_path, "rb")
                 log.set_size(size)
                 hex_digest = digest.hex()
                 checksum = base64.b64encode(digest).decode()
