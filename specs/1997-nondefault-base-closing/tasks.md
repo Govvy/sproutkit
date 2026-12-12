@@ -14,13 +14,13 @@ Phases: tests first, implementation, polish. Test tasks are written against the 
 
 ## Phase 2 — Implementation
 
-- [ ] T008 [AC-2] scripts/merge_queue.py — add `CLOSING_KEYWORD_RE` (`\b(?:closes|fixes|resolves)\s*#(\d+)`, case-insensitive) near `AREA_RE`/`NOTE_RE` and a pure `body_closing_numbers(body)` helper that de-duplicates preserving first-appearance order (AC-2, AC-3, AC-4)
-- [ ] T009 [AC-1] scripts/merge_queue.py — refactor `closing_issues(self, n, want="OPEN", body=None)`: `_read` failure, JSON decode error, or non-list parsed value returns `[]` with no fallback; a non-empty parsed list returns exactly the `want`-filtered numbers in reported order with the body never consulted (including when the filtered result is empty); an empty parsed list returns `body_closing_numbers(...)` irrespective of `want` (AC-1, AC-3, AC-7)
-- [ ] T010 [AC-7] scripts/merge_queue.py — add `MergeQueue.pr_body(n)` reading `gh pr view --json body` via `_read` and returning `""` on `RuntimeError`; `closing_issues` uses it only when falling back and `body is None`
-- [ ] T011 [AC-5] scripts/merge_queue.py — leave the revert call site at `handle_red_dev` passing only `want="CLOSED"` so it reaches the fallback through `pr_body`, and confirm `handle_red_dev` still returns `"reverted"` when no candidates are found
-- [ ] T012 [AC-2] scripts/merge_queue.py — pass `body=pr.get("body") or ""` at the merge call site in `run_once`, using the body already fetched by `open_queue` instead of a new read
-- [ ] T013 [AC-6] scripts/merge_queue.py — tighten `close_issues` to close only issues whose freshly read state is `OPEN`, skipping all others with no mutation
-- [ ] T014 [AC-5] scripts/merge_queue.py — add the per-issue state guard to `reopen_issues`: read current state per issue, reopen/comment/label only when `CLOSED`, skip still-open issues entirely, and skip (without raising) an issue whose state read fails so the revert outcome is unaffected
+- [x] T008 [AC-2] scripts/merge_queue.py — add `CLOSING_KEYWORD_RE` (`\b(?:closes|fixes|resolves)\s*#(\d+)`, case-insensitive) near `AREA_RE`/`NOTE_RE` and a pure `body_closing_numbers(body)` helper that de-duplicates preserving first-appearance order (AC-2, AC-3, AC-4)
+- [x] T009 [AC-1] scripts/merge_queue.py — refactor `closing_issues(self, n, want="OPEN", body=None)`: `_read` failure, JSON decode error, or non-list parsed value returns `[]` with no fallback; a non-empty parsed list returns exactly the `want`-filtered numbers in reported order with the body never consulted (including when the filtered result is empty); an empty parsed list returns `body_closing_numbers(...)` irrespective of `want` (AC-1, AC-3, AC-7)
+- [x] T010 [AC-7] scripts/merge_queue.py — add `MergeQueue.pr_body(n)` reading `gh pr view --json body` via `_read` and returning `""` on `RuntimeError`; `closing_issues` uses it only when falling back and `body is None`
+- [x] T011 [AC-5] scripts/merge_queue.py — leave the revert call site at `handle_red_dev` passing only `want="CLOSED"` so it reaches the fallback through `pr_body`, and confirm `handle_red_dev` still returns `"reverted"` when no candidates are found
+- [x] T012 [AC-2] scripts/merge_queue.py — pass `body=pr.get("body") or ""` at the merge call site in `run_once`, using the body already fetched by `open_queue` instead of a new read
+- [x] T013 [AC-6] scripts/merge_queue.py — tighten `close_issues` to close only issues whose freshly read state is `OPEN`, skipping all others with no mutation
+- [x] T014 [AC-5] scripts/merge_queue.py — add the per-issue state guard to `reopen_issues`: read current state per issue, reopen/comment/label only when `CLOSED`, skip still-open issues entirely, and skip (without raising) an issue whose state read fails so the revert outcome is unaffected
 
 ## Phase 3 — Polish
 

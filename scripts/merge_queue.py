@@ -33,6 +33,7 @@ BOT_EMAIL = "41898282+github-actions[bot]@users.noreply.github.com"
 
 AREA_RE = re.compile(r"^\s*(?:\*\*)?Area:(?:\*\*)?\s*(.+?)\s*$", re.MULTILINE)
 NOTE_RE = re.compile(r"^\s*(?:\*\*)?Release-note:(?:\*\*)?\s*(.*?)\s*$", re.MULTILINE)
+CLOSING_KEYWORD_RE = re.compile(r"\b(?:closes|fixes|resolves)\s*#(\d+)", re.IGNORECASE)
 
 # Gate number -> follow-up label on failure. Gate 1 changes no mark (the
 # next `ci` completion retries); gate 5 is advisory in Stage 1 (FR-007) so
@@ -310,6 +311,12 @@ def build_close_comment(sha):
     return "Merged as %s." % sha
 
 
+def body_closing_numbers(body):
+    if not body:
+        return []
+    return list(dict.fromkeys(int(m.group(1)) for m in CLOSING_KEYWORD_RE.finditer(body)))
+
+
 def build_reopen_comment(run_url):
     return "Reverted: dev CI failed (%s). Fix with agent:ci-fix." % run_url
 
@@ -448,23 +455,46 @@ class MergeQueue:
         ])
         return (out.strip() not in ("", "0"))
 
-    def closing_issues(self, n, want="OPEN"):
-        """Issue numbers the PR resolves (GraphQL closingIssuesReferences)."""
+    def pr_body(self, n):
+        try:
+            return self._read([
+                "gh", "pr", "view", str(n), "--repo", self.repo,
+                "--json", "body", "-q", ".body",
+            ]) or ""
+        except RuntimeError:
+            return ""
+
+    def closing_issues(self, n, want="OPEN", body=None):
+        """Issue numbers the PR resolves (GraphQL closingIssuesReferences).
+
+        Structured references win when reported, including when none match
+        `want`. Only an empty reported list falls back to body keywords;
+        an unreadable response returns [] with no fallback.
+        """
         owner, name = self.repo.split("/", 1)
         query = (
             "{repository(owner:%s,name:%s){pullRequest(number:%d)"
             "{closingIssuesReferences(first:20){nodes{number,state}}}}}"
         ) % (json.dumps(owner), json.dumps(name), n)
-        out = self._read([
-            "gh", "api", "graphql", "-f", "query=" + query,
-            "--jq", ".data.repository.pullRequest.closingIssuesReferences.nodes",
-        ])
+        try:
+            out = self._read([
+                "gh", "api", "graphql", "-f", "query=" + query,
+                "--jq", ".data.repository.pullRequest.closingIssuesReferences.nodes",
+            ])
+        except RuntimeError:
+            return []
         try:
             nodes = json.loads(out or "[]")
         except json.JSONDecodeError:
             return []
-        return [x["number"] for x in nodes
-                if x.get("state") == want and isinstance(x.get("number"), int)]
+        if not isinstance(nodes, list):
+            return []
+        if nodes:
+            return [x["number"] for x in nodes
+                    if x.get("state") == want and isinstance(x.get("number"), int)]
+        if body is None:
+            body = self.pr_body(n)
+        return body_closing_numbers(body)
 
     # -- live mutations --------------------------------------------------
 
@@ -482,7 +512,7 @@ class MergeQueue:
         for num in numbers:
             state = self._read(["gh", "issue", "view", str(num),
                                 "--repo", self.repo, "--json", "state", "-q", ".state"])
-            if state == "CLOSED":
+            if state != "OPEN":
                 continue
             self._mutate(["gh", "issue", "close", str(num), "--repo", self.repo,
                           "--comment", build_close_comment(sha)])
@@ -545,6 +575,13 @@ class MergeQueue:
 
     def reopen_issues(self, numbers, run_url):
         for num in numbers:
+            try:
+                state = self._read(["gh", "issue", "view", str(num),
+                                    "--repo", self.repo, "--json", "state", "-q", ".state"])
+            except RuntimeError:
+                continue
+            if state != "CLOSED":
+                continue
             self._mutate(["gh", "issue", "reopen", str(num), "--repo", self.repo,
                           "--comment", build_reopen_comment(run_url)])
             self._mutate(["gh", "issue", "edit", str(num), "--repo", self.repo,
@@ -658,7 +695,7 @@ class MergeQueue:
                 if self.dry_run:
                     print("  [dry-run] would close linked issues naming the squash SHA")
                     return "merged-dry-run"
-                numbers = self.closing_issues(pr["number"])
+                numbers = self.closing_issues(pr["number"], body=pr.get("body") or "")
                 new_head = self.dev_head()
                 self.close_issues(numbers, new_head)
                 return "merged"
