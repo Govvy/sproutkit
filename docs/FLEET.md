@@ -89,7 +89,7 @@ repository. The fleet workflows and fleet jobs run only when the repository vari
 
 | Workflow | What it does | Needs | Kind | Adopt on its own |
 |---|---|---|---|---|
-| `ci.yml` | Runs the jobs listed below on pushes to `dev`, `staging` and `main`, on PRs into `dev` and `main`, and when called by another workflow with a `sha` input. | Nothing. Read-only `contents` permission. | Generic, with four fleet jobs | Copy the file. Delete the `branches:` lists if your branches differ. Every checkout uses `inputs.sha \|\| github.sha`, so remove the `workflow_call` block if no workflow calls it. Delete the four fleet jobs, or keep them and set the variable. |
+| `ci.yml` | Runs the jobs listed below on pushes to `dev`, `staging` and `main`, on PRs into `dev` and `main`, and when called by another workflow with a `sha` input. | Nothing. Read-only `contents` permission. | Generic, with five fleet jobs | Copy the file. Delete the `branches:` lists if your branches differ. Every checkout uses `inputs.sha \|\| github.sha`, so remove the `workflow_call` block if no workflow calls it. Delete the five fleet jobs, or keep them and set the variable. |
 | `e2e.yml` | Runs the web Playwright suite on pushes to `main`, on PRs into `main`, on manual dispatch and when called with a `sha` input. | Nothing. | Generic | Copy the file. Change `branches: [main]` to your integration branch. |
 | `merge-queue.yml` | Squash-merges approved PRs into `dev`, one per run, and reverts a squash commit that turns `dev` CI red. Runs `scripts/merge_queue.py`. | `FLEET_TOKEN`; labels `agent:merge`, `agent:revise`, `agent:rebase`, `agent:ci-fix`, `agent:review`, `P0`; branch `dev`; a workflow named `ci` that runs on pushes to `dev`; `Area:` and `Release-note:` lines in PR bodies. | Fleet | Copy the workflow and `scripts/merge_queue.py`. Delete the job's `if:` line. Set `FLEET_TOKEN`. The script constants `INTEGRATION_BRANCH`, `MERGE_LABEL`, `P0_LABEL`, `VALID_AREAS` and `GATE_LABELS` hold the branch, labels and areas. `--base` overrides the branch. `--enforce-approval` makes the approval gate blocking. `--dry-run` prints the decisions and changes nothing. |
 | `branch-guard.yml` | Checks every push to `dev`, `staging` and `main` against the branch model and, on a violation, opens or updates one `needs-human` issue. Runs `scripts/branch-guard.sh`. | Default `GITHUB_TOKEN` with `contents: read`, `issues: write`, `actions: read`; label `needs-human`; the three branches. | Fleet | Copy the workflow and `scripts/branch-guard.sh`. Delete the job's `if:` line. The branch names are in the workflow `branches:` list and in the `case` statements of the script. |
@@ -110,6 +110,7 @@ repository. The fleet workflows and fleet jobs run only when the repository vari
 | `label-contract` | `scripts/check-label-contract.sh` (see [Consumed labels](#consumed-labels)) | Fleet | Delete the `if:` line. Copy with `docs/FLEET.md` and the `.agents/` briefs. |
 | `release-notes` | `bash scripts/release-notes.test.sh` (fixture repository) | Fleet | Delete the `if:` line. Copy with `scripts/release-notes.sh`. |
 | `source-guard-test` | `bash scripts/source-guard.test.sh` (stubbed `gh`, no network) | Fleet | Delete the `if:` line. Copy with `source-guard.yml`. |
+| `merge-queue-test` | `python3 scripts/test_merge_queue.py` (stubbed `gh`, no network) | Fleet | Delete the `if:` line. Copy with `merge-queue.yml`. |
 
 Run the checks locally as described in [CI-CD.md](architecture/CI-CD.md).
 
@@ -240,9 +241,12 @@ Release-note: $NOTE"
 ```
 
 A missing `Release-note:` line never blocks a merge: the PR title is used. After the merge the
-script closes the issues the PR resolves and comments the squash SHA. GitHub closes issues
-from `Closes #N` only when a PR merges into the default branch, and `dev` is not the default
-branch.
+script closes the issues the PR resolves and comments the squash SHA. It uses the
+host-reported closing references when at least one is reported — exactly those still open,
+even when none match — and only when none are reported falls back to `Closes`/`Fixes`/
+`Resolves` keywords in the PR body, closing only issues that are still open. GitHub closes
+issues from `Closes #N` only when a PR merges into the default branch, and `dev` is not the
+default branch.
 
 A failed gate removes `agent:merge`, adds the label from the table, posts one comment naming
 the gate and moves to the next PR.
@@ -266,7 +270,10 @@ it:
 
 1. reverts that commit on `dev` with subject `revert: <subject> — dev CI failed`, a body with
    git's `This reverts commit <sha>.` line and the failed run URL, and pushes it to `dev`;
-2. reopens the issues the PR closed, adds `agent:ci-fix` and comments the run URL.
+2. reopens the issues the PR closed that are currently closed, adds `agent:ci-fix` and
+   comments the run URL. The lookup uses reported structured references when present,
+   otherwise the same PR-body keyword fallback as the merge-close path; still-open issues
+   are left untouched.
 
 If the rerun cannot start or no new attempt appears, the script exits without a revert. The
 PR is not reopened. The fix is a new PR for the same issue.
