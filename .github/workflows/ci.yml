@@ -40,7 +40,58 @@ jobs:
           enable-cache: true
           python-version: "3.12"
       - run: cd apps/api && uv sync --extra dev
+      # Garage backs the S3 storage contract cases (#1847). MinIO is not
+      # used: the minio/minio image is unpullable as of 2026-12-12 (Hub
+      # tags API 404, pull/manifest denied). Garage needs a mounted
+      # config plus in-container CLI init, so it runs as steps, not a
+      # `services:` container. Digest pinned; never :latest.
+      - name: Write Garage config
+        run: |
+          cat > "$RUNNER_TEMP/garage.toml" <<EOF
+          metadata_dir = "/tmp/garage/meta"
+          data_dir = "/tmp/garage/data"
+          db_engine = "sqlite"
+          replication_factor = 1
+          rpc_secret = "$(openssl rand -hex 32)"
+          rpc_bind_addr = "[::]:3901"
+          rpc_public_addr = "127.0.0.1:3901"
+          [s3_api]
+          api_bind_addr = "[::]:3900"
+          s3_region = "us-east-1"
+          [admin]
+          api_bind_addr = "[::]:3903"
+          admin_token = "sproutkit-ci-admin-token"
+          EOF
+      - name: Start Garage
+        run: docker run -d --name sproutkit-s3-test -p 3900:3900 -p 3903:3903 -v "$RUNNER_TEMP/garage.toml:/etc/garage.toml:ro" dxflrs/garage:v2.1.0@sha256:4c9b34c113e61358466e83fd6e7d66e6d18657ede14b776eb78a93ee8da7cf6a
+      - name: Initialise Garage layout and key
+        run: |
+          set -euo pipefail
+          NODE=""
+          for i in $(seq 1 30); do
+            NODE=$(docker exec sproutkit-s3-test /garage status 2>/dev/null | awk '$NF=="v2.1.0"{print $1; exit}' || true)
+            test -n "$NODE" && break
+            sleep 2
+          done
+          test -n "$NODE"
+          docker exec sproutkit-s3-test /garage layout assign -z dc1 -c 1G "$NODE"
+          docker exec sproutkit-s3-test /garage layout apply --version 1
+          KEY_OUT=$(docker exec sproutkit-s3-test /garage key create sproutkit-ci)
+          KEY_ID=$(printf '%s' "$KEY_OUT" | awk -F': *' '/^Key ID:/{print $2}')
+          KEY_SECRET=$(printf '%s' "$KEY_OUT" | awk -F': *' '/^Secret key:/{print $2}')
+          test -n "$KEY_ID" && test -n "$KEY_SECRET"
+          docker exec sproutkit-s3-test /garage key allow --create-bucket "$KEY_ID"
+          { echo "S3_TEST_ACCESS_KEY_ID=$KEY_ID"; echo "S3_TEST_SECRET_ACCESS_KEY=$KEY_SECRET"; } >> "$GITHUB_ENV"
+      - name: Wait for Garage health
+        run: |
+          for i in $(seq 1 30); do curl -fs http://localhost:3903/health && exit 0; sleep 2; done
+          echo "Garage did not become healthy" >&2
+          exit 1
       - run: cd apps/api && uv run pytest -q --tb=short -p no:cacheprovider
+        env:
+          STORAGE_S3_CONTRACT_REQUIRED: "1"
+          S3_TEST_ENDPOINT_URL: http://localhost:3900
+          S3_TEST_REGION: us-east-1
 
   db-check:
     runs-on: ubuntu-latest
