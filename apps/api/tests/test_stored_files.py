@@ -1,0 +1,636 @@
+"""StoredFileService lifecycle tests (#1848): pending→ready, workspace
+isolation, deletion, internal pending-age/by-key queries, and audit.
+
+Storage is the in-memory adapter injected into the service; failure modes
+come from tiny adapter subclasses and (for the duplicate-register race) a
+session wrapper whose first commit raises IntegrityError — deterministic,
+no threads or timing.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import uuid
+from datetime import timedelta
+
+import pytest
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from src.models.stored_file import StoredFile
+from src.services.stored_files import (
+    StoredFileConflict,
+    StoredFileError,
+    StoredFileNotFound,
+    StoredFileService,
+)
+
+from src.core.dates import now_utc
+from src.db.base import MalformedUUIDError
+from src.db.session import SessionFactory
+from src.services.auth import AuthService
+from src.services.workspaces import WorkspaceService
+from src.storage.base import StorageUnavailable, StoredObject
+from src.storage.memory import MemoryStorageAdapter
+from tests.bus_doubles import RecordingBus
+
+
+@pytest.fixture
+async def bus():
+    return RecordingBus()
+
+
+@pytest.fixture
+async def storage():
+    return MemoryStorageAdapter()
+
+
+@pytest.fixture
+async def seeded(bus):
+    async with SessionFactory() as session:
+        owner = await AuthService(session, bus).register(
+            email="owner@example.com",
+            password="Password123!",
+            first_name="O",
+            last_name="W",
+        )
+        ws_a = await WorkspaceService(session, bus).create_workspace(
+            name="A", slug="ws-a", description=None, owner=owner
+        )
+        ws_b = await WorkspaceService(session, bus).create_workspace(
+            name="B", slug="ws-b", description=None, owner=owner
+        )
+    bus.events.clear()
+    return owner, ws_a.id, ws_b.id
+
+
+class FailingDeleteStorage(MemoryStorageAdapter):
+    """Delete raises StorageUnavailable for fail_keys, or on the Nth call."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_keys: set[str] = set()
+        self.fail_on_call: int | None = None
+        self.delete_calls = 0
+
+    async def delete(self, key: str) -> None:
+        self.delete_calls += 1
+        if key in self.fail_keys or self.delete_calls == self.fail_on_call:
+            raise StorageUnavailable(f"storage down for {key}")
+        await super().delete(key)
+
+
+class EmptyDigestStorage(MemoryStorageAdapter):
+    """Head mimics the S3 driver for externally-written objects: sha256=""."""
+
+    async def head(self, key: str) -> StoredObject:
+        obj = await super().head(key)
+        return StoredObject(
+            key=obj.key, size=obj.size, content_type=obj.content_type, sha256="", etag=obj.etag
+        )
+
+
+async def _svc(session, bus, storage, **kwargs):
+    return StoredFileService(session, bus, storage, **kwargs)
+
+
+async def register(bus, storage, workspace_id, key, **kwargs):
+    async with SessionFactory() as session:
+        return await (await _svc(session, bus, storage)).register_file(
+            workspace_id=workspace_id, key=key, **kwargs
+        )
+
+
+async def complete(bus, storage, workspace_id, file_id, **kwargs):
+    async with SessionFactory() as session:
+        return await (await _svc(session, bus, storage)).complete_file(
+            workspace_id=workspace_id, file_id=file_id, **kwargs
+        )
+
+
+async def get(bus, storage, workspace_id, file_id):
+    async with SessionFactory() as session:
+        return await (await _svc(session, bus, storage)).get_file(
+            workspace_id=workspace_id, file_id=file_id
+        )
+
+
+async def list_files(bus, storage, workspace_id, **kwargs):
+    async with SessionFactory() as session:
+        return await (await _svc(session, bus, storage)).list_files(
+            workspace_id=workspace_id, **kwargs
+        )
+
+
+async def delete(bus, storage, workspace_id, file_id, **kwargs):
+    async with SessionFactory() as session:
+        return await (await _svc(session, bus, storage)).delete_file(
+            workspace_id=workspace_id, file_id=file_id, **kwargs
+        )
+
+
+async def delete_by_owner(bus, storage, workspace_id, **kwargs):
+    async with SessionFactory() as session:
+        return await (await _svc(session, bus, storage)).delete_files_by_owner(
+            workspace_id=workspace_id, **kwargs
+        )
+
+
+async def by_key(bus, storage, key):
+    async with SessionFactory() as session:
+        return await (await _svc(session, bus, storage)).get_file_by_key(key=key)
+
+
+async def row_count() -> int:
+    async with SessionFactory() as session:
+        return (await session.execute(select(func.count()).select_from(StoredFile))).scalar_one()
+
+
+async def backdate(file_id: str, when) -> None:
+    async with SessionFactory() as session:
+        row = await session.get(StoredFile, file_id)
+        assert row is not None
+        row.created_at = when
+        await session.commit()
+
+
+async def ready_file(bus, storage, workspace_id, key, data=b"data", content_type="text/plain"):
+    rec = await register(bus, storage, workspace_id, key)
+    await storage.put(key, data, content_type=content_type)
+    return await complete(bus, storage, workspace_id, rec.id)
+
+
+# --------------------------------------------------------------------- AC-2
+
+
+async def test_register_creates_pending_record(bus, storage, seeded):
+    owner, ws_a, _ = seeded
+    owner_id = str(uuid.uuid4())
+    rec = await register(
+        bus,
+        storage,
+        ws_a,
+        "docs/a.txt",
+        owner_type="message",
+        owner_id=owner_id,
+        actor_user_id=owner.id,
+    )
+    assert rec.status == "pending"
+    assert rec.workspace_id == ws_a
+    assert rec.key == "docs/a.txt"
+    assert rec.size is None and rec.content_type is None and rec.sha256 is None
+    assert rec.owner_type == "message" and rec.owner_id == owner_id
+    assert rec.created_by_user_id == owner.id
+    assert rec.created_at is not None and rec.updated_at is not None
+
+
+async def test_register_without_actor_or_owner(bus, storage, seeded):
+    _, ws_a, _ = seeded
+    rec = await register(bus, storage, ws_a, "plain.bin")
+    assert rec.owner_type is None and rec.owner_id is None
+    assert rec.created_by_user_id is None
+
+
+async def test_register_rejects_nonexistent_workspace(bus, storage, seeded):
+    with pytest.raises(StoredFileNotFound) as exc:
+        await register(bus, storage, str(uuid.uuid4()), "x.bin")
+    assert exc.value.code == "stored_file_workspace_not_found"
+    assert await row_count() == 0
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    ["", "/lead.bin", "a/../b.bin", "a//b.bin", "a/./b.bin", "k" * 1025],
+    ids=["empty", "leading-slash", "dotdot", "empty-segment", "dot-segment", "too-long"],
+)
+async def test_register_rejects_invalid_keys(bus, storage, seeded, bad_key):
+    _, ws_a, _ = seeded
+    with pytest.raises(StoredFileError) as exc:
+        await register(bus, storage, ws_a, bad_key)
+    assert exc.value.code == "stored_file_key_invalid"
+    assert await row_count() == 0
+
+
+async def test_register_accepts_max_length_key(bus, storage, seeded):
+    _, ws_a, _ = seeded
+    rec = await register(bus, storage, ws_a, "k" * 1024)
+    assert rec.status == "pending"
+
+
+@pytest.mark.parametrize(
+    "owner_kwargs",
+    [
+        {"owner_type": "message"},
+        {"owner_id": "00000000-0000-0000-0000-000000000001"},
+        {"owner_type": "", "owner_id": "00000000-0000-0000-0000-000000000001"},
+        {"owner_type": "message", "owner_id": ""},
+    ],
+    ids=["type-only", "id-only", "empty-type", "empty-id"],
+)
+async def test_register_rejects_half_present_owner(bus, storage, seeded, owner_kwargs):
+    _, ws_a, _ = seeded
+    with pytest.raises(StoredFileError) as exc:
+        await register(bus, storage, ws_a, "half.bin", **owner_kwargs)
+    assert exc.value.code == "stored_file_owner_incomplete"
+    assert await row_count() == 0
+
+
+async def test_register_rejects_duplicate_key_in_both_workspaces(bus, storage, seeded):
+    _, ws_a, ws_b = seeded
+    await register(bus, storage, ws_a, "dup.bin")
+    with pytest.raises(StoredFileConflict):
+        await register(bus, storage, ws_a, "dup.bin")
+    with pytest.raises(StoredFileConflict):
+        await register(bus, storage, ws_b, "dup.bin")
+    assert await row_count() == 1
+
+
+class _CommitBoomSession:
+    """Delegates to a real session; the first commit raises IntegrityError.
+
+    Deterministic stand-in for losing the unique-key race at commit time
+    (PC-03): the pre-check passes, the insert is pending, commit fails.
+    """
+
+    def __init__(self, real) -> None:
+        self._real = real
+        self.armed = True
+        self.rollbacks = 0
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    async def commit(self) -> None:
+        if self.armed:
+            self.armed = False
+            raise IntegrityError(
+                "INSERT INTO stored_files (key) VALUES (?)",
+                {},
+                Exception("UNIQUE constraint failed: stored_files.key"),
+            )
+        await self._real.commit()
+
+    async def rollback(self) -> None:
+        self.rollbacks += 1
+        await self._real.rollback()
+
+
+async def test_register_maps_commit_integrity_error_to_conflict(bus, storage, seeded):
+    _, ws_a, _ = seeded
+    async with SessionFactory() as real:
+        proxy = _CommitBoomSession(real)
+        svc = StoredFileService(proxy, bus, storage)
+        with pytest.raises(StoredFileConflict):
+            await svc.register_file(workspace_id=ws_a, key="race.bin")
+        assert proxy.rollbacks >= 1
+        # Session still usable after the mapping rollback; nothing landed.
+        assert await svc.get_file_by_key(key="race.bin") is None
+    assert await row_count() == 0
+    assert bus.actions() == []
+
+
+# --------------------------------------------------------------------- AC-3
+
+
+async def test_complete_fills_metadata_from_adapter(bus, storage, seeded):
+    _, ws_a, _ = seeded
+    rec = await register(bus, storage, ws_a, "hello.txt")
+    await storage.put("hello.txt", b"hello", content_type="text/plain")
+    done = await complete(bus, storage, ws_a, rec.id)
+    head = await storage.head("hello.txt")
+    assert done.status == "ready"
+    assert done.size == head.size == 5
+    assert done.content_type == head.content_type == "text/plain"
+    assert done.sha256 == head.sha256 == hashlib.sha256(b"hello").hexdigest()
+    assert not hasattr(StoredFile, "etag")
+
+
+async def test_complete_zero_byte_object(bus, storage, seeded):
+    _, ws_a, _ = seeded
+    rec = await register(bus, storage, ws_a, "empty.bin")
+    await storage.put("empty.bin", b"")
+    done = await complete(bus, storage, ws_a, rec.id)
+    assert done.status == "ready"
+    assert done.size == 0
+    assert done.sha256 == hashlib.sha256(b"").hexdigest()
+
+
+async def test_complete_missing_object_stays_pending(bus, storage, seeded):
+    _, ws_a, _ = seeded
+    rec = await register(bus, storage, ws_a, "ghost.bin")
+    with pytest.raises(StoredFileError) as exc:
+        await complete(bus, storage, ws_a, rec.id)
+    assert exc.value.code == "stored_file_object_missing"
+    still = await get(bus, storage, ws_a, rec.id)
+    assert still.status == "pending"
+    assert still.size is None and still.content_type is None and still.sha256 is None
+
+
+async def test_recomplete_ready_is_unchanged(bus, storage, seeded):
+    _, ws_a, _ = seeded
+    rec = await ready_file(bus, storage, ws_a, "once.bin")
+    again = await complete(bus, storage, ws_a, rec.id)
+    assert again.status == "ready"
+    assert (again.size, again.content_type, again.sha256) == (
+        rec.size,
+        rec.content_type,
+        rec.sha256,
+    )
+    assert again.updated_at == rec.updated_at
+
+
+async def test_complete_records_current_head_after_overwrite(bus, storage, seeded):
+    _, ws_a, _ = seeded
+    rec = await register(bus, storage, ws_a, "swap.bin")
+    await storage.put("swap.bin", b"v1", content_type="text/plain")
+    await storage.put("swap.bin", b"version-two", content_type="application/json")
+    done = await complete(bus, storage, ws_a, rec.id)
+    assert done.size == len(b"version-two")
+    assert done.content_type == "application/json"
+    assert done.sha256 == hashlib.sha256(b"version-two").hexdigest()
+
+
+async def test_complete_records_empty_sha256_from_head(bus, seeded):
+    """PC-01: the plan records exactly what head returns; "" is NOT NULL, so a
+    ready row carrying an empty digest is the pinned behaviour for head
+    results from externally-written objects."""
+    _, ws_a, _ = seeded
+    storage = EmptyDigestStorage()
+    rec = await register(bus, storage, ws_a, "ext.bin")
+    await storage.put("ext.bin", b"abc", content_type="text/plain")
+    done = await complete(bus, storage, ws_a, rec.id)
+    assert done.status == "ready"
+    assert done.sha256 == ""
+    assert done.size == 3
+    assert done.content_type == "text/plain"
+    stored = await get(bus, storage, ws_a, rec.id)
+    assert stored.status == "ready" and stored.sha256 == ""
+
+
+# --------------------------------------------------------------------- AC-4
+
+
+async def test_cross_workspace_access_behaves_as_absent(bus, storage, seeded):
+    _, ws_a, ws_b = seeded
+    rec = await ready_file(bus, storage, ws_a, "a-only.txt")
+
+    assert await get(bus, storage, ws_b, rec.id) is None
+    assert await list_files(bus, storage, ws_b) == []
+    with pytest.raises(StoredFileNotFound):
+        await complete(bus, storage, ws_b, rec.id)
+    with pytest.raises(StoredFileNotFound):
+        await delete(bus, storage, ws_b, rec.id)
+
+    still = await get(bus, storage, ws_a, rec.id)
+    assert still is not None and still.status == "ready"
+    assert await storage.exists("a-only.txt")
+
+
+async def test_list_scoped_to_workspace_with_status_and_owner_filters(bus, storage, seeded):
+    _, ws_a, ws_b = seeded
+    owner_id = str(uuid.uuid4())
+    a_ready = await ready_file(bus, storage, ws_a, "a-ready.bin")
+    a_pending = await register(
+        bus, storage, ws_a, "a-pending.bin", owner_type="message", owner_id=owner_id
+    )
+    await ready_file(bus, storage, ws_b, "b-ready.bin")
+
+    a_keys = {r.key for r in await list_files(bus, storage, ws_a)}
+    assert a_keys == {"a-ready.bin", "a-pending.bin"}
+    assert {r.id for r in await list_files(bus, storage, ws_a, status="ready")} == {a_ready.id}
+    assert {r.id for r in await list_files(bus, storage, ws_a, status="pending")} == {a_pending.id}
+    owned = await list_files(
+        bus, storage, ws_a, owner_type="message", owner_id=owner_id, status="pending"
+    )
+    assert [r.id for r in owned] == [a_pending.id]
+    with pytest.raises(StoredFileError) as exc:
+        await list_files(bus, storage, ws_a, owner_type="message")
+    assert exc.value.code == "stored_file_owner_incomplete"
+
+
+# ------------------------------------------------------------------ AC-5/6
+
+
+async def test_delete_ready_removes_object_and_row(bus, storage, seeded):
+    _, ws_a, _ = seeded
+    rec = await ready_file(bus, storage, ws_a, "gone.bin", data=b"bye")
+    await delete(bus, storage, ws_a, rec.id)
+    assert await get(bus, storage, ws_a, rec.id) is None
+    assert not await storage.exists("gone.bin")
+
+
+async def test_delete_pending_never_written_succeeds(bus, storage, seeded):
+    _, ws_a, _ = seeded
+    rec = await register(bus, storage, ws_a, "never.bin")
+    await delete(bus, storage, ws_a, rec.id)
+    assert await get(bus, storage, ws_a, rec.id) is None
+
+
+async def test_delete_ready_with_object_already_absent_succeeds(bus, storage, seeded):
+    _, ws_a, _ = seeded
+    rec = await ready_file(bus, storage, ws_a, "orphan.bin")
+    await storage.delete("orphan.bin")
+    await delete(bus, storage, ws_a, rec.id)
+    assert await get(bus, storage, ws_a, rec.id) is None
+
+
+async def test_delete_storage_failure_propagates_and_row_remains(bus, seeded):
+    _, ws_a, _ = seeded
+    storage = FailingDeleteStorage()
+    rec = await ready_file(bus, storage, ws_a, "keep.bin")
+    storage.fail_keys = {"keep.bin"}
+    with pytest.raises(StorageUnavailable):
+        await delete(bus, storage, ws_a, rec.id)
+    still = await get(bus, storage, ws_a, rec.id)
+    assert still is not None and still.status == "ready"
+    storage.fail_keys = set()
+    await delete(bus, storage, ws_a, rec.id)
+    assert await get(bus, storage, ws_a, rec.id) is None
+    assert not await storage.exists("keep.bin")
+
+
+# --------------------------------------------------------------------- AC-7
+
+
+async def test_delete_by_owner_removes_only_that_owner_in_workspace(bus, storage, seeded):
+    _, ws_a, ws_b = seeded
+    owner1 = str(uuid.uuid4())
+    owner2 = str(uuid.uuid4())
+    t1 = await register(bus, storage, ws_a, "t1.bin", owner_type="message", owner_id=owner1)
+    await storage.put("t1.bin", b"1")
+    await complete(bus, storage, ws_a, t1.id)
+    await register(bus, storage, ws_a, "t2.bin", owner_type="message", owner_id=owner1)
+    await storage.put("t2.bin", b"2")
+    other = await ready_file(bus, storage, ws_a, "other.bin")
+    # other is unowned; add a different-owner file in A and owner1 file in B.
+    diff = await register(bus, storage, ws_a, "diff.bin", owner_type="message", owner_id=owner2)
+    await storage.put("diff.bin", b"d")
+    await complete(bus, storage, ws_a, diff.id)
+    in_b = await register(bus, storage, ws_b, "t1-in-b.bin", owner_type="message", owner_id=owner1)
+    await storage.put("t1-in-b.bin", b"b")
+    await complete(bus, storage, ws_b, in_b.id)
+    unowned_pending = await register(bus, storage, ws_a, "free-pending.bin")
+
+    removed = await delete_by_owner(bus, storage, ws_a, owner_type="message", owner_id=owner1)
+    assert removed == 2
+    for key in ("t1.bin", "t2.bin"):
+        assert await by_key(bus, storage, key) is None
+        assert not await storage.exists(key)
+    for kept in (other, diff, in_b, unowned_pending):
+        row = await by_key(bus, storage, kept.key)
+        assert row is not None and row.id == kept.id
+    assert await storage.exists("other.bin")
+    assert await storage.exists("diff.bin")
+    assert await storage.exists("t1-in-b.bin")
+
+
+async def test_delete_by_owner_partial_failure_keeps_remainder(bus, seeded):
+    _, ws_a, _ = seeded
+    storage = FailingDeleteStorage()
+    owner1 = str(uuid.uuid4())
+    made = []
+    for name in ("p1.bin", "p2.bin", "p3.bin"):
+        rec = await register(bus, storage, ws_a, name, owner_type="message", owner_id=owner1)
+        await storage.put(name, b"x")
+        made.append(await complete(bus, storage, ws_a, rec.id))
+    storage.fail_on_call = 2
+    with pytest.raises(StorageUnavailable):
+        await delete_by_owner(bus, storage, ws_a, owner_type="message", owner_id=owner1)
+    remaining = await list_files(bus, storage, ws_a)
+    assert len(remaining) == 2
+    removed_keys = {"p1.bin", "p2.bin", "p3.bin"} - {r.key for r in remaining}
+    assert len(removed_keys) == 1
+    assert not await storage.exists(removed_keys.pop())
+
+
+async def test_delete_by_owner_audit_actor_and_no_actor(bus, storage, seeded):
+    """PC-02: one stored_file.deleted per removed record with an actor; none
+    without, while both delete."""
+    owner, ws_a, _ = seeded
+    owner1 = str(uuid.uuid4())
+    for name in ("aud1.bin", "aud2.bin"):
+        rec = await register(bus, storage, ws_a, name, owner_type="message", owner_id=owner1)
+        await storage.put(name, b"x")
+        await complete(bus, storage, ws_a, rec.id)
+    bus.events.clear()
+    removed = await delete_by_owner(
+        bus, storage, ws_a, owner_type="message", owner_id=owner1, actor_user_id=owner.id
+    )
+    assert removed == 2
+    assert bus.actions() == ["stored_file.deleted", "stored_file.deleted"]
+    for payload, _, _ in bus.audit():
+        assert payload["workspace_id"] == ws_a
+        assert payload["resource_type"] == "stored_file"
+        assert payload["actor_user_id"] == owner.id
+
+    rec = await register(bus, storage, ws_a, "aud3.bin", owner_type="message", owner_id=owner1)
+    await storage.put("aud3.bin", b"x")
+    bus.events.clear()
+    removed = await delete_by_owner(bus, storage, ws_a, owner_type="message", owner_id=owner1)
+    assert removed == 1
+    assert bus.actions() == []
+    assert await by_key(bus, storage, "aud3.bin") is None
+
+
+# --------------------------------------------------------------------- AC-8
+
+
+async def test_workspace_delete_removes_rows_only(bus, storage, seeded):
+    owner, ws_a, ws_b = seeded
+    owner1 = str(uuid.uuid4())
+    await register(bus, storage, ws_a, "row-pending.bin", owner_type="message", owner_id=owner1)
+    await ready_file(bus, storage, ws_a, "row-ready.bin")
+    in_b = await ready_file(bus, storage, ws_b, "row-b.bin")
+
+    async with SessionFactory() as session:
+        await WorkspaceService(session, bus).delete_workspace(ws_a, actor=owner)
+
+    async with SessionFactory() as session:
+        left_a = (
+            await session.execute(
+                select(func.count()).select_from(StoredFile).where(StoredFile.workspace_id == ws_a)
+            )
+        ).scalar_one()
+        row_b = await by_key(bus, storage, "row-b.bin")
+    assert left_a == 0
+    assert row_b is not None and row_b.id == in_b.id
+    # Rows-only path: objects are left for the later orphan sweep.
+    assert await storage.exists("row-ready.bin")
+
+
+# --------------------------------------------------------------------- AC-9
+
+
+async def test_pending_created_before_and_by_key_internal_queries(bus, storage, seeded):
+    _, ws_a, ws_b = seeded
+    now = now_utc()
+    instant = now - timedelta(hours=1)
+    old_a = await register(bus, storage, ws_a, "old-a.bin")
+    old_b = await register(bus, storage, ws_b, "old-b.bin")
+    new_a = await register(bus, storage, ws_a, "new-a.bin")
+    at_instant = await register(bus, storage, ws_a, "edge.bin")
+    ready_old = await ready_file(bus, storage, ws_a, "old-ready.bin")
+    await backdate(old_a.id, now - timedelta(hours=2))
+    await backdate(old_b.id, now - timedelta(hours=3))
+    await backdate(at_instant.id, instant)
+    await backdate(ready_old.id, now - timedelta(hours=4))
+
+    async with SessionFactory() as session:
+        svc = await _svc(session, bus, storage)
+        found = await svc.list_pending_created_before(before=instant)
+        assert {r.id for r in found} == {old_a.id, old_b.id}
+        assert new_a.id not in {r.id for r in found}
+        hit = await svc.get_file_by_key(key="old-b.bin")
+        assert hit is not None and hit.workspace_id == ws_b
+        assert await svc.get_file_by_key(key="nope.bin") is None
+
+
+# -------------------------------------------------------------------- AC-10
+
+
+async def test_audit_actor_sequence_and_no_actor(bus, storage, seeded):
+    owner, ws_a, _ = seeded
+    rec = await register(bus, storage, ws_a, "aud.bin", actor_user_id=owner.id)
+    assert bus.actions() == ["stored_file.registered"]
+    payload = bus.audit()[0][0]
+    assert payload["workspace_id"] == ws_a
+    assert payload["resource_type"] == "stored_file"
+    assert payload["resource_id"] == rec.id
+    assert payload["actor_user_id"] == owner.id
+
+    await storage.put("aud.bin", b"hi")
+    await complete(bus, storage, ws_a, rec.id, actor_user_id=owner.id)
+    assert bus.actions() == ["stored_file.registered", "stored_file.completed"]
+
+    # Re-completing a ready record is not a mutation: no new audit entry.
+    await complete(bus, storage, ws_a, rec.id, actor_user_id=owner.id)
+    assert bus.actions() == ["stored_file.registered", "stored_file.completed"]
+
+    await delete(bus, storage, ws_a, rec.id, actor_user_id=owner.id)
+    assert bus.actions() == [
+        "stored_file.registered",
+        "stored_file.completed",
+        "stored_file.deleted",
+    ]
+
+    bus.events.clear()
+    rec2 = await register(bus, storage, ws_a, "silent.bin")
+    assert rec2.created_by_user_id is None
+    await storage.put("silent.bin", b"hi")
+    await complete(bus, storage, ws_a, rec2.id)
+    await delete(bus, storage, ws_a, rec2.id)
+    assert bus.actions() == []
+
+
+async def test_malformed_workspace_id_rejected_without_row(bus, storage, seeded):
+    with pytest.raises(MalformedUUIDError):
+        await register(bus, storage, "not-a-uuid", "bad-ws.bin")
+    assert await row_count() == 0
+
+
+async def test_complete_after_delete_fails_as_absent(bus, storage, seeded):
+    _, ws_a, _ = seeded
+    rec = await ready_file(bus, storage, ws_a, "dead.bin")
+    await delete(bus, storage, ws_a, rec.id)
+    with pytest.raises(StoredFileNotFound):
+        await complete(bus, storage, ws_a, rec.id)
+    assert await by_key(bus, storage, "dead.bin") is None
