@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 
 from src.api.errors import register_error_handlers
 from src.api.routes import (
@@ -41,6 +41,7 @@ from src.jobs.capture import install_run_capture, uninstall_run_capture
 from src.jobs.scheduler import JobScheduler
 from src.services.jobs import JobService
 from src.services.oauth import untrusted_emails_urls
+from src.services.stored_files import GENERIC_UPLOAD_MAX_BYTES
 from src.services.webhook_dispatcher import WebhookDispatcher
 from src.settings import settings
 from src.workflows import build_workflows
@@ -118,6 +119,42 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+MULTIPART_OVERHEAD_ALLOWANCE_BYTES = 1024 * 1024
+
+
+class UploadBodyLimitMiddleware(BaseHTTPMiddleware):
+    """Pre-parse Content-Length guard for the upload route (#1849).
+
+    FastAPI parses the multipart body before dependencies run, so only a
+    header check here can reject before spooling. Bodies without a usable
+    Content-Length pass through; the deployer requirement for those is
+    documented beside STORAGE_MAX_UPLOAD_BYTES (F1). The 413 envelope is
+    built as a direct JSONResponse: user middleware sits outside the
+    exception handlers, so raising would surface as a plain 500 (F4).
+    """
+
+    async def dispatch(self, request: Request, call_next):
+        if request.method == "POST" and request.url.path == "/api/v1/storage/files":
+            raw = request.headers.get("content-length")
+            if raw is not None:
+                try:
+                    length = int(raw)
+                except ValueError:
+                    length = None
+                if length is not None:
+                    limit = (
+                        min(GENERIC_UPLOAD_MAX_BYTES, settings.storage_max_upload_bytes)
+                        + MULTIPART_OVERHEAD_ALLOWANCE_BYTES
+                    )
+                    if length > limit:
+                        return JSONResponse(
+                            status_code=413,
+                            content={"detail": "file too large", "code": "file_too_large"},
+                        )
+        return await call_next(request)
+
+
+app.add_middleware(UploadBodyLimitMiddleware)
 app.add_middleware(RequestIdMiddleware)
 API_VERSION = "v1"
 API_VERSION_HEADER = "X-API-Version"

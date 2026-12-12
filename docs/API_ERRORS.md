@@ -89,6 +89,8 @@ Used when an error is raised without a specific code.
 | `email_taken` | An account with this email already exists. |
 | `export_format_unknown` | The export format is not `csv` or `json`. |
 | `export_resource_unknown` | The export resource is not recognised. |
+| `file_too_large` | The uploaded file exceeds the effective maximum size (HTTP 413). |
+| `file_type_not_allowed` | The uploaded file type is undetectable, disallowed, or contradicts the declared type (HTTP 415). |
 | `first_name_required` | Registration needs a first name. |
 | `invalid_query` | The list query is invalid (generic). |
 | `invitation_already_pending` | A pending invitation for this email exists. |
@@ -176,6 +178,7 @@ Used when an error is raised without a specific code.
 | `stored_file_not_found` | The stored file does not exist in the workspace. |
 | `stored_file_object_missing` | The stored object does not exist yet. |
 | `stored_file_owner_incomplete` | Owner type and owner identifier must be supplied together. |
+| `stored_file_policy_invalid` | The server-side upload policy is invalid (no HTTP status of its own; over HTTP a non-positive ceiling maps to 503 `storage_unavailable`). |
 | `stored_file_workspace_not_found` | The workspace does not exist. |
 | `superuser_required` | Deployment administrator access is required. |
 | `token_invalid` | The access token or API key is invalid or expired. |
