@@ -23,6 +23,7 @@ from src.api.routes import (
     oauth,
     profiles,
     roles,
+    storage,
     webhooks,
     workspaces,
     ws,
@@ -194,6 +195,7 @@ app.include_router(notifications.router, prefix=API)
 app.include_router(conversations.router, prefix=API)
 app.include_router(profiles.router, prefix=API)
 app.include_router(audit.router, prefix=API)
+app.include_router(storage.router, prefix=API)
 app.include_router(ws.router, prefix=API)
 
 # Project extensions (update-path seam, see src/extensions.py): routers serve

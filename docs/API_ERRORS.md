@@ -167,6 +167,9 @@ Used when an error is raised without a specific code.
 | `session_not_found` | The session does not exist. |
 | `session_revoked` | The session was signed out. |
 | `session_self_not_allowed` | Manage your own sessions from the account page. |
+| `storage_not_found` | The object behind a signed storage download URL no longer exists. |
+| `storage_unavailable` | The storage backend cannot be reached or used. |
+| `storage_url_invalid` | The signed storage download URL is invalid, tampered with, or expired. |
 | `superuser_required` | Deployment administrator access is required. |
 | `token_invalid` | The access token or API key is invalid or expired. |
 | `two_factor_already_enabled` | Two-factor authentication is already on. |

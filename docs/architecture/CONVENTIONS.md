@@ -332,9 +332,10 @@ Source: `apps/api/src/settings.py`, `apps/api/.env.example`, `docs/FEATURE_FLAGS
   | event bus | `EVENT_BUS_DRIVER` | `build_event_bus` in `apps/api/src/events/factory.py` | `inprocess` |
   | secret store | `SECRET_STORE_DRIVER` | `apps/api/src/secrets/factory.py` | `db` |
   | email | `EMAIL_DRIVER` | `apps/api/src/email/factory.py` | `console` |
+  | storage | `STORAGE_DRIVER` | `build_storage` in `apps/api/src/storage/factory.py` | `local` |
 
   Why: adopters who do not need a backend run without it (ADMISSION.md Gate 3).
-  Check: `grep -rnE "settings\.(event_bus_driver|secret_store_driver|email_driver)" apps/api/src | grep -v "factory.py"` returns nothing.
+  Check: `grep -rnE "settings\.(event_bus_driver|secret_store_driver|email_driver|storage_driver)" apps/api/src | grep -v "factory.py"` returns nothing.
 - **CONV-CFG-02** A new setting is a field in `apps/api/src/settings.py` and an entry in
   `apps/api/.env.example` with a comment. Secrets are not committed.
   Why: the template file is the list of what an operator can set.

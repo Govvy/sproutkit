@@ -84,6 +84,15 @@ class Settings(BaseSettings):
     smtp_use_tls: bool = True
     smtp_timeout_s: float = 10.0
 
+    # Storage: local (files under storage_dir) | memory (in-process, dev/test).
+    # Read only by src/storage/factory.py (CONV-CFG-01).
+    storage_driver: str = "local"
+    storage_dir: str = ""
+    storage_prefix: str = ""
+    storage_public_base_url: str = ""
+    storage_max_key_length: int = 1024
+    storage_signed_url_ttl_seconds: int = 900
+
     # CORS / frontend. cors_origins is comma-separated; an entry containing `*`
     # is a pattern, where `*` stands for any run of origin characters and the
     # scheme is optional (`*.example.com`, `http://localhost:*`). frontend_url
