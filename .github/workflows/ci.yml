@@ -63,7 +63,7 @@ jobs:
           admin_token = "sproutkit-ci-admin-token"
           EOF
       - name: Start Garage
-        run: docker run -d --name sproutkit-s3-test -p 3900:3900 -p 3903:3903 -v "$RUNNER_TEMP/garage.toml:/etc/garage.toml:ro" dxflrs/garage:v2.1.0@sha256:4c9b34c113e61358466e83fd6e7d66e6d18657ede14b776eb78a93ee8da7cf6a
+        run: docker run -d --name sproutkit-s3-test -p 127.0.0.1:3900:3900 -p 127.0.0.1:3903:3903 -v "$RUNNER_TEMP/garage.toml:/etc/garage.toml:ro" dxflrs/garage:v2.1.0@sha256:4c9b34c113e61358466e83fd6e7d66e6d18657ede14b776eb78a93ee8da7cf6a
       - name: Initialise Garage layout and key
         run: |
           set -euo pipefail
