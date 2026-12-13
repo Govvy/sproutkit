@@ -17,6 +17,7 @@ import base64
 import hashlib
 import json
 import logging
+import re
 import secrets
 from dataclasses import dataclass
 from typing import Any
@@ -83,6 +84,12 @@ class ProviderConfig:
     userinfo_url: str | None = None
     emails_url: str | None = None
     jwks_uri: str | None = None
+    allowed_email_domains: tuple[str, ...] = ()
+    allowed_hd: tuple[str, ...] = ()
+    allowed_tids: tuple[str, ...] = ()
+    allowed_github_orgs: tuple[str, ...] = ()
+    orgs_url: str | None = None
+    allow_signup: bool | None = None
 
     @property
     def label(self) -> str:
@@ -103,8 +110,60 @@ def _provider_from(raw: dict[str, Any], provider_id: str) -> ProviderConfig:
         token_url=str(raw.get("token_url") or "") or None,
         userinfo_url=str(raw.get("userinfo_url") or "") or None,
         emails_url=str(raw.get("emails_url") or "").strip() or None,
+        orgs_url=str(raw.get("orgs_url") or "").strip() or None,
         jwks_uri=str(raw.get("jwks_uri") or "") or None,
     )
+
+
+def _apply_policy_keys(
+    raw: dict[str, Any], provider: ProviderConfig, provider_id: str, index: int
+) -> str | None:
+    """Parse the per-provider policy keys onto `provider`; rejection or None.
+
+    Only called from `validated_oauth_providers`, never from
+    `untrusted_emails_urls`, so a wrongly shaped value rejects the entry
+    instead of crashing boot. Rejections name the key only, never a value.
+    Normalization: strip and lowercase; domain and hd entries also drop a
+    leading `@`, domain entries a trailing `.`; duplicates keep first order.
+    """
+    prefix = f"oauth provider '{provider_id}' (entry {index}) rejected: "
+    normalized: dict[str, tuple[str, ...]] = {}
+    for key in (
+        "allowed_email_domains",
+        "allowed_hd",
+        "allowed_tids",
+        "allowed_github_orgs",
+    ):
+        if key not in raw:
+            normalized[key] = ()
+            continue
+        value = raw[key]
+        if not isinstance(value, list) or any(
+            not isinstance(item, str) or not item.strip() for item in value
+        ):
+            return f"{prefix}{key} must be a list of strings"
+        entries: list[str] = []
+        for item in value:
+            cleaned = item.strip().lower()
+            if key in ("allowed_email_domains", "allowed_hd"):
+                cleaned = cleaned.removeprefix("@")
+            if key == "allowed_email_domains":
+                cleaned = cleaned.rstrip(".")
+            if cleaned and cleaned not in entries:
+                entries.append(cleaned)
+        normalized[key] = tuple(entries)
+    if "allow_signup" in raw and type(raw["allow_signup"]) is not bool:
+        return f"{prefix}allow_signup must be a boolean"
+    if normalized["allowed_github_orgs"] and not provider.orgs_url:
+        return f"{prefix}allowed_github_orgs requires orgs_url"
+    if provider.orgs_url and not _origin_ok(provider.orgs_url):
+        return f"{prefix}orgs_url must be https on an allowed origin"
+    provider.allowed_email_domains = normalized["allowed_email_domains"]
+    provider.allowed_hd = normalized["allowed_hd"]
+    provider.allowed_tids = normalized["allowed_tids"]
+    provider.allowed_github_orgs = normalized["allowed_github_orgs"]
+    provider.allow_signup = raw.get("allow_signup") if "allow_signup" in raw else None
+    return None
 
 
 def validated_oauth_providers() -> tuple[list[ProviderConfig], list[str]]:
@@ -152,6 +211,7 @@ def validated_oauth_providers() -> tuple[list[ProviderConfig], list[str]]:
             "token_url",
             "userinfo_url",
             "emails_url",
+            "orgs_url",
             "jwks_uri",
         ):
             value = getattr(provider, field)
@@ -172,6 +232,10 @@ def validated_oauth_providers() -> tuple[list[ProviderConfig], list[str]]:
                 "no usable endpoints (need discovery_url or issuer, "
                 "or both authorize_url and token_url)"
             )
+            continue
+        rejection = _apply_policy_keys(raw, provider, provider_id, index)
+        if rejection is not None:
+            rejections.append(rejection)
             continue
         if provider_id in seen:
             rejections.append(
@@ -478,7 +542,11 @@ async def claims_from_id_token(
     # refused. That is a consistency check, not a standalone pin: the document
     # still names the verifying keys via `jwks_uri`, so a document under
     # hostile control still controls the keys. A disagreement is a hard login
-    # failure, not a fallback.
+    # failure, not a fallback. Entra `common`/`organizations` multi-tenant
+    # endpoints are deliberately not supported: their tokens' `iss` varies
+    # per tenant, so the exact pin would become a pattern and could admit
+    # personal accounts. Configure one entry per tenant with that tenant's
+    # issuer pinned instead; `allowed_tids` adds defence in depth.
     doc_issuer = doc.get("issuer")
     if doc_issuer is not None and not isinstance(doc_issuer, str):
         # Malformed input, not a disagreement: log it as such, so a triage of a
@@ -712,6 +780,137 @@ async def fetch_userinfo(
         return data
 
 
+_MAX_ORG_PAGES = 10
+
+_LINK_NEXT_RE = re.compile(r"<([^>]+)>\s*;\s*rel=\"?next\"?")
+
+
+def _next_link(headers: Any) -> str | None:
+    """The `rel="next"` URL from a Link header, or None."""
+    if not headers:
+        return None
+    try:
+        value = headers.get("Link") or headers.get("link") or ""
+    except AttributeError:
+        return None
+    match = _LINK_NEXT_RE.search(value)
+    return match.group(1).strip() or None if match else None
+
+
+async def fetch_org_logins(
+    provider: ProviderConfig, doc: dict[str, Any], access_token: str
+) -> tuple[str, ...]:
+    """Organization logins for the account, from the configured orgs endpoint.
+
+    GitHub's GET /user/orgs returns a list of organization objects, each with
+    a `login`, and paginates with Link headers; it requires at least the
+    user or read:org scope on the access token. The scope is operator
+    supplied through the provider's `scopes` entry; no code appends it, so a
+    token without it gets a 403 here and fails closed. Every hop must pass
+    the same origin guard as the token-bearing endpoints, a repeated next
+    URL or more than _MAX_ORG_PAGES pages fails closed, and any other
+    failure raises instead of returning a partial list.
+    """
+    if not provider.orgs_url:
+        raise OAuthError(
+            f"orgs_url for '{provider.id}' is not configured",
+            code="oauth_provider_misconfigured",
+        )
+    headers = {"Authorization": f"Bearer {access_token}"}
+    seen: set[str] = set()
+    logins: list[str] = []
+    url: str | None = provider.orgs_url
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        for _page in range(_MAX_ORG_PAGES):
+            if url is None:
+                break
+            if url in seen:
+                raise OAuthError(
+                    f"organization list for '{provider.id}' repeats a pagination URL",
+                    code="oauth_provider_invalid_response",
+                )
+            seen.add(url)
+            if not _endpoint_trusted(provider, doc, url):
+                raise OAuthError(
+                    f"orgs endpoint for '{provider.id}' is not https on a host the provider names",
+                    code="oauth_provider_misconfigured",
+                )
+            try:
+                resp = await client.get(url, headers=headers)
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception as exc:
+                raise OAuthError(
+                    f"could not fetch organizations for '{provider.id}' from {url}: "
+                    f"{_failure_detail(exc)}",
+                    code="oauth_provider_unreachable",
+                ) from exc
+            if not isinstance(data, list):
+                raise OAuthError(
+                    f"organization list for '{provider.id}' is not a list",
+                    code="oauth_provider_invalid_response",
+                )
+            for entry in data:
+                login = entry.get("login") if isinstance(entry, dict) else None
+                if isinstance(login, str) and login.strip():
+                    cleaned = login.strip().lower()
+                    if cleaned not in logins:
+                        logins.append(cleaned)
+            url = _next_link(getattr(resp, "headers", None))
+            if url is None:
+                return tuple(logins)
+    raise OAuthError(
+        f"organization list for '{provider.id}' exceeds the page limit",
+        code="oauth_provider_invalid_response",
+    )
+
+
+# Pinned org_logins contract for provider_restriction_failure: the default
+# sentinel means the org check has not run yet (skip it, the callback's
+# local phase); None means a check was required but no logins were obtained
+# (fail closed as "org"); any other value is the fetched login collection.
+_ORG_UNCHECKED = object()
+
+
+def _claim_str(value: Any) -> str | None:
+    return value.strip().lower() if isinstance(value, str) and value.strip() else None
+
+
+def provider_restriction_failure(
+    provider: ProviderConfig, identity: dict[str, Any], org_logins: Any = _ORG_UNCHECKED
+) -> str | None:
+    """First failing restriction category (domain/hd/tid/org), or None.
+
+    Evaluation order is domain, then hd, then tid, then org, so the
+    organization fetch happens only after the cheaper local checks pass.
+    The org category follows the pinned sentinel contract above: unchecked
+    skips, None or an empty/non-matching collection fails, and no
+    configured allowed_github_orgs means no org check at all.
+    """
+    if provider.allowed_email_domains:
+        email = str(identity.get("email") or "")
+        domain = email.rsplit("@", 1)[-1].lower() if "@" in email else ""
+        if domain not in provider.allowed_email_domains:
+            return "domain"
+    if provider.allowed_hd:
+        if _claim_str(identity.get("hd")) not in provider.allowed_hd:
+            return "hd"
+    if provider.allowed_tids:
+        if _claim_str(identity.get("tid")) not in provider.allowed_tids:
+            return "tid"
+    if provider.allowed_github_orgs and org_logins is not _ORG_UNCHECKED:
+        if org_logins is None:
+            return "org"
+        fetched = {
+            login.strip().lower()
+            for login in org_logins
+            if isinstance(login, str) and login.strip()
+        }
+        if not fetched.intersection(provider.allowed_github_orgs):
+            return "org"
+    return None
+
+
 def normalize_identity(
     *, provider_id: str, claims: dict[str, Any] | None, userinfo: dict[str, Any]
 ) -> dict[str, Any]:
@@ -721,11 +920,29 @@ def normalize_identity(
     the bearer-token userinfo response. GitHub (no OIDC) arrives
     claims-less: sub falls back to userinfo id/login.
     """
-    merged = {**(userinfo or {}), **(claims or {})}
+    claims_dict = claims if isinstance(claims, dict) else {}
+    userinfo_dict = userinfo if isinstance(userinfo, dict) else {}
+    merged = {**userinfo_dict, **claims_dict}
     subject = str(merged.get("sub") or merged.get("id") or merged.get("login") or "")
     email = _clean_email(merged.get("email"))
+    if not email:
+        # Entra single-tenant responses may carry no email claim: fall back
+        # to preferred_username, then upn, first email-shaped string only.
+        for key in ("preferred_username", "upn"):
+            candidate = merged.get(key)
+            if isinstance(candidate, str) and candidate.strip() and "@" in candidate.strip():
+                email = candidate.strip()
+                break
     if not subject or not email:
         raise OAuthError("provider did not return an email address", code="oauth_email_missing")
+    # hd: a signed-claims hd governs, including a present-but-non-string one
+    # (None, no fallback, fail closed under a restriction); the profile hd
+    # is used only when the signed claims carry no hd key. tid: signed only.
+    if "hd" in claims_dict:
+        hd = _claim_str(claims_dict.get("hd"))
+    else:
+        hd = _claim_str(userinfo_dict.get("hd"))
+    tid = _claim_str(claims_dict.get("tid"))
     name = merged.get("name") or ""
     given = merged.get("given_name")
     family = merged.get("family_name")
@@ -739,4 +956,6 @@ def normalize_identity(
         "display_name": str(name) if name else None,
         "first_name": str(given) if given else None,
         "last_name": str(family) if family else None,
+        "hd": hd,
+        "tid": tid,
     }

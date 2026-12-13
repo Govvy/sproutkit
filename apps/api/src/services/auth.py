@@ -159,14 +159,17 @@ class AuthService:
         display_name: str | None = None,
         first_name: str | None = None,
         last_name: str | None = None,
+        allow_signup: bool | None = None,
     ) -> User:
         """Find or create a user for an OAuth identity.
 
         Links by (provider, subject) first so identity survives email changes;
         falls back to the provider's unverified email claim on first connect,
         so multiple providers sharing an email link to the same user. New
-        users are rejected when AUTH_ALLOW_REGISTRATION is off — before
-        any insert."""
+        users are rejected when registration is off for this provider —
+        the `allow_signup` argument when given, else the global
+        AUTH_ALLOW_REGISTRATION — before any insert. Existing accounts are
+        not affected by either value."""
         from src.models.oauth import OAuthAccount
 
         stmt = select(OAuthAccount).where(
@@ -198,7 +201,10 @@ class AuthService:
         )
         user = await self.get_by_email(email)
         if user is None:
-            if not settings.auth_allow_registration:
+            effective_allow_signup = (
+                settings.auth_allow_registration if allow_signup is None else allow_signup
+            )
+            if not effective_allow_signup:
                 raise AuthError("registration is disabled", code="registration_disabled")
             email = email.lower()
             user = User(
