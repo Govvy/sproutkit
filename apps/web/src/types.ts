@@ -171,6 +171,12 @@ export type Member = {
   joined_at?: string;
 };
 
+export type SupportUser = {
+  id: string;
+  display_name: string;
+  avatar_url?: string | null;
+};
+
 export type InvitationStatus =
   | "pending"
   | "declined"
