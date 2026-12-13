@@ -825,6 +825,14 @@ async def test_oauth_callback_2fa_park_leaves_budget_unchanged(app_client, oauth
         headers=auth_headers(sso),
     )
     assert enabled.status_code == 200, enabled.text
+    # The verified provider assertion may link only a locally verified
+    # password account; mark this one verified so the callback reaches the park.
+    from src.core.dates import now_utc
+
+    async with SessionFactory() as s:
+        account = (await s.execute(select(User).where(User.email == SSO_EMAIL))).scalar_one()
+        account.email_verified_at = now_utc()
+        await s.commit()
 
     _mock_oauth(monkeypatch, email=SSO_EMAIL)
     first = await _bogus_callback(app_client)
@@ -1064,6 +1072,17 @@ async def test_oauth_unverified_with_registration_disabled_is_generic(
     assert resp.headers["location"] == _GENERIC
     assert "registration" not in resp.headers["location"]
     assert await _user_count() == before
+
+
+async def test_oauth_unverified_refusal_charges_budget(app_client, oauth_on, monkeypatch):
+    monkeypatch.setattr(settings, "auth_rate_limit_max_attempts", 1)
+    _mock_oauth(monkeypatch, email="charged-unverified@example.com", email_verified=False)
+
+    async def attempt():
+        _, resp = await _callback(app_client, monkeypatch)
+        return resp
+
+    await _assert_failure_charged(attempt)
 
 
 async def test_oauth_verified_cannot_claim_unverified_password_account(

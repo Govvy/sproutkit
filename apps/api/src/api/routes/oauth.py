@@ -207,7 +207,8 @@ async def oauth_callback(
             _single_line(provider_id),
             _single_line(exc),
         )
-        return _error_redirect("sign-in failed")
+        limiter.fail(key)
+        return _cleared(_error_redirect("sign-in failed"))
     except AuthError as exc:
         logger.info(
             "oauth signup rejected provider=%s: %s",
