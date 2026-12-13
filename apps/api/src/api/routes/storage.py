@@ -10,6 +10,7 @@ the unchanged token download route and the S3 driver presigns a GET.
 
 from __future__ import annotations
 
+import uuid
 from typing import NoReturn
 
 import jwt
@@ -28,6 +29,7 @@ from src.core.dates import iso_or_none
 from src.core.permissions import FILE_CREATE, FILE_READ
 from src.db.session import get_db
 from src.schemas.api import MintDownloadUrlRequest
+from src.services.conversations import ConversationService
 from src.services.serializers import stored_file_to_dict
 from src.services.stored_files import (
     GENERIC_UPLOAD_MAX_BYTES,
@@ -125,15 +127,27 @@ async def mint_download_url(
     file_id: str,
     body: MintDownloadUrlRequest | None = Body(default=None),
     workspace_id: str = Depends(get_current_workspace_id),
+    principal=Depends(resolve_auth_principal),
     _=Depends(require_permission(FILE_READ)),
     db: AsyncSession = Depends(get_db),
     container=Depends(get_container),
 ):
     service = _stored_file_service(db, container)
     try:
+        try:
+            normalized_id = str(uuid.UUID(file_id))
+        except (ValueError, AttributeError, TypeError):
+            raise StoredFileNotFound("stored file not found") from None
+        record = await service.get_file(workspace_id=workspace_id, file_id=normalized_id)
+        if record is not None and record.owner_type == "message" and record.owner_id:
+            await ConversationService(db, container.bus).require_message_participant(
+                workspace_id=workspace_id,
+                message_id=record.owner_id,
+                user_id=principal.user.id,
+            )
         url, expires_at, effective_ttl = await service.mint_download_url(
             workspace_id=workspace_id,
-            file_id=file_id,
+            file_id=normalized_id,
             expires_in_seconds=body.expires_in_seconds if body is not None else None,
             download_name=body.download_name if body is not None else None,
         )
