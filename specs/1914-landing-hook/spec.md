@@ -63,13 +63,13 @@ A broken hook must never break sign-in or strand the user, and a signed-in user 
 - **AC-4**: With a hook and a valid recorded destination, sign-in lands on that destination and consumes it, and the hook is not consulted (covers FR-003, FR-004).
 - **AC-5**: With a hook and a recorded destination that only looks relative (for example a protocol-relative spelling), sign-in drops that destination and lands on the hook's path (covers FR-005).
 - **AC-6**: With a hook that throws or rejects, each sign-in flow still succeeds and lands on `/`, and the failure is logged (covers FR-006).
-- **AC-7**: With a hook returning nothing, an empty string, the home path, or a value that is not a plain same-origin path, sign-in lands on `/` (covers FR-007, FR-010).
-- **AC-8**: With a hook returning `/things`, a signed-in visit to `/` ends on `/things`; with no hook, a hook returning `/`, or a failing hook, a signed-in visit to `/` shows the default home page at `/` (covers FR-008).
+- **AC-7**: With a hook returning nothing, an empty string, the home path (including a root path with only a query or fragment, such as `/?x=1` or `/#y` — review R1 fold), or a value that is not a plain same-origin path, sign-in lands on `/` (covers FR-007, FR-010).
+- **AC-8**: With a hook returning `/things`, a signed-in visit to `/` ends on `/things`; with no hook, a hook returning `/` or a root query/fragment variant, or a failing hook, a signed-in visit to `/` shows the default home page at `/` (covers FR-008).
 - **AC-9**: A signed-in user with no workspace who visits `/` (directly or via the workspace guard's redirect to `/`) reaches the default home page and its no-workspace guidance, with no redirect loop (covers FR-009).
 
 ## Edge Cases
 
-- The hook returns the home path itself: treated as the default (AC-7, AC-8), never a self-redirect.
+- The hook returns the home path itself, or a root path with only a query or fragment (`/?x=1`, `/#y`): treated as the default (AC-7, AC-8), never a self-redirect. A recorded destination of `/?x=1` is not a hook result: it is kept as recorded (AC-4), and the home route then applies this same default for a hook root variant.
 - The hook returns a path with a query string or fragment: handled like any other same-origin path.
 - The hook's path points at a workspace-scoped page for a user with no workspace: AC-9 governs the home route; for a post-sign-in landing the existing workspace guard still applies after landing.
 - The hook never settles: no timeout behaviour is specified here; sign-in navigation waits for the hook, and a hook that fails fast falls back per FR-006.

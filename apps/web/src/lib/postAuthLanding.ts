@@ -13,7 +13,10 @@ export async function resolvePostAuthLanding(
   try {
     const raw = await hook();
     if (!raw) return "/";
-    return sameOriginPath(raw) ?? "/";
+    const path = sameOriginPath(raw);
+    // Root with query/fragment is the home page itself: default, not self-navigation.
+    if (!path || path === "/" || path.startsWith("/?") || path.startsWith("/#")) return "/";
+    return path;
   } catch (error) {
     console.error("[postAuthLanding] landing hook failed; using /", error);
     return "/";
