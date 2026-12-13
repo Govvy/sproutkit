@@ -142,9 +142,15 @@ workflows/*.py         subscribers orchestrated by a small WorkflowRegistry
 
 - Domain events (e.g. `WorkspaceMemberInvited`, `NotificationCreated`) are
   published with a `CorrelationId`.
-- The **notification workflow** subscribes to `notifications.*`, persists a
-  `Notification` row for the target user, then pushes a realtime event over
-  WebSockets. Notifications persist until the user acknowledges them
+- Domain services notify users only through `notifications.requested`
+  (durable). Producers publish a request with the publisher helper
+  (`request_notification`) after their own work commits; the single
+  `notifications.requested` delivery handler resolves each recipient's
+  channel preference, persists a `Notification` row (idempotent per
+  recipient by originating `source_event_id`), and sends the immediate
+  email where the channel is `email`. The stored row is then fanned out
+  over the distinct transient `notifications.created` subject for realtime
+  WebSocket push. Notifications persist until the user acknowledges them
   (`PATCH /notifications/{id}` → `acknowledged_at`).
 - **Job subjects** (`jobs.*`): `jobs.execute` (durable) — published when a
   scheduled job should run; consumed by the framework-level job scheduler.
@@ -154,7 +160,8 @@ workflows/*.py         subscribers orchestrated by a small WorkflowRegistry
   backoff retry. See `docs/WEBHOOKS.md`.
 - `NatsEventBus` uses JetStream:
   - One stream (`SPROUTKIT`, limits retention) with subjects `workspaces.>`,
-    `apikeys.>`, `audit.>`, `jobs.>`, `conversations.>` plus every durable
+    `apikeys.>`, `audit.>`, `jobs.>`, `conversations.>`, `notifications.>`
+    plus every durable
     subject a workflow registers (for example an adopter's `demo.ping`). The
     subject set is reconciled on every start: stored subjects are kept, so
     replicas that register different subjects do not remove each other's.
@@ -187,10 +194,11 @@ Durable subjects (persisted; each handler receives every event once, load-balanc
 
 | Subject | Workflow |
 | --- | --- |
-| `workspaces.member.invited` | persist a Notification row for the invitee |
-| `workspaces.member.joined` | notify the inviter + other active members |
-| `workspaces.member.role_changed` | notify the member whose role changed; an ownership transfer emits one event per user whose role actually changed (new owner promotion + previous owner demotion), against a single `workspace.ownership_transferred` audit record (see `docs/WEBHOOKS.md`) |
-| `workspaces.member.removed` | notify the removed member |
+| `workspaces.member.invited` | publish `notifications.requested` for the invitee |
+| `workspaces.member.joined` | publish `notifications.requested` for the inviter + other active members |
+| `workspaces.member.role_changed` | publish `notifications.requested` for the member whose role changed; an ownership transfer emits one event per user whose role actually changed (new owner promotion + previous owner demotion), against a single `workspace.ownership_transferred` audit record (see `docs/WEBHOOKS.md`) |
+| `workspaces.member.removed` | publish `notifications.requested` for the removed member |
+| `notifications.requested` | deliver the request per recipient (channel preference, row, immediate email); distinct from the transient `notifications.created` fan-out below |
 | `workspaces.invitation.created` | email unregistered invitees; a failed send is audited (`invitation.email_failed`) |
 | `workspaces.created` | provisioning/analytics hook (TODO) |
 | `audit.entry.created` | persist an AuditLogEntry row |
