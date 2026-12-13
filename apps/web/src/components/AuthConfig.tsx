@@ -123,7 +123,7 @@ export function OAuthCallbackPage() {
     }
     consumedCode = { code, session: tokenStore.getAccess() };
     exchangeOAuthCode(code)
-      .then((res) => {
+      .then(async (res) => {
         if (res.twoFactor) {
           window.location.assign(`/login?challenge=${encodeURIComponent(res.twoFactor)}`);
           return;
@@ -136,7 +136,7 @@ export function OAuthCallbackPage() {
         // hard load would drop it and force a /auth/refresh round trip.
         // replace: this URL carries the now-consumed code — Back must not
         // return to it and re-fire the exchange.
-        navigate(afterAuthRedirect(), { replace: true });
+        navigate(await afterAuthRedirect(), { replace: true });
       })
       .catch(() => {
         // Failed exchange: the latch is stale, so drop it and let a repeat visit retry.

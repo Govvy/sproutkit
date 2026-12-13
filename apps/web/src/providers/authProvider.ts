@@ -12,7 +12,8 @@ import {
 } from "../utils/storage";
 import { postCredentials } from "../utils/credentialPost";
 import { clearAllCaches, queryClient } from "./queryClient";
-import { sameOriginPath } from "../lib/sameOriginPath.ts";
+import { resolveAfterAuthRedirect } from "../lib/postAuthLanding.ts";
+import { projectLandingPath } from "../project/landing";
 import type { Identity } from "../types";
 
 const post = async (path: string, body: unknown) => {
@@ -57,9 +58,10 @@ export async function seedWorkspace(identity: Identity): Promise<void> {
 /**
  * Where a freshly authenticated user lands: the pending invitation accept
  * page when they arrived from an invite link, the destination the auth guard
- * recorded when it denied them, the dashboard otherwise.
+ * recorded when it denied them, the project landing hook otherwise, the
+ * dashboard last.
  */
-export const afterAuthRedirect = () => {
+export const afterAuthRedirect = async (): Promise<string> => {
   // A pending invitation outranks the recorded destination: the invite is an
   // explicit, expiring, one-shot action, and skipping it would leave its token
   // stored to hijack the next sign-in.
@@ -68,12 +70,15 @@ export const afterAuthRedirect = () => {
     // The destination is not being honoured, so drop it — a later sign-in must
     // not land on a page this session never reached.
     returnToStore.clear();
-    return `/invitations/accept?token=${encodeURIComponent(token)}`;
   }
   // take() consumes the destination, so one this guard rejects cannot be
   // replayed by a later sign-in either.
-  const dest = returnToStore.take();
-  return (dest && sameOriginPath(dest)) || "/";
+  const recordedDest = token ? null : returnToStore.take();
+  return resolveAfterAuthRedirect({
+    invitationToken: token,
+    recordedDest,
+    hook: projectLandingPath,
+  });
 };
 
 export const authProvider: AuthProvider = {
@@ -120,7 +125,7 @@ export const authProvider: AuthProvider = {
       } catch {
         identityStore.clear();
       }
-      return { success: true, redirectTo: afterAuthRedirect() };
+      return { success: true, redirectTo: await afterAuthRedirect() };
     } catch (error) {
       return { success: false, error: error as Error };
     }
@@ -155,7 +160,7 @@ export const authProvider: AuthProvider = {
       } catch {
         identityStore.clear();
       }
-      return { success: true, redirectTo: afterAuthRedirect() };
+      return { success: true, redirectTo: await afterAuthRedirect() };
     } catch (error) {
       return { success: false, error: error as Error };
     }

@@ -24,13 +24,13 @@ Why not `projectHomeElement` (the issue's alternative): two seam values for one 
 
 ## Files to change
 
-- NEW `apps/web/src/lib/postAuthLanding.ts` — `ProjectLandingHook` type, `resolvePostAuthLanding`, `resolveAfterAuthRedirect` (AC-2–AC-7).
-- NEW `apps/web/src/lib/postAuthLanding.test.ts` — `node --test` coverage of every branch above, written first (AC-1–AC-7).
-- NEW `apps/web/src/project/landing.ts` — project-owned stub: `export const projectLandingPath = null` with doc comment (AC-1 default; the file adopters edit).
+- NEW `apps/web/src/lib/postAuthLanding.ts` — `ProjectLandingHook` type, `resolvePostAuthLanding`, `resolveAfterAuthRedirect`, `resolveHomeRoute` (the pure home-route decision: zero workspaces → dashboard, usable hook path → navigate, otherwise dashboard) (AC-2–AC-9).
+- NEW `apps/web/src/lib/postAuthLanding.test.ts` — `node --test` coverage of every branch above, written first (AC-1–AC-9).
+- NEW `apps/web/src/project/landing.ts` — project-owned stub: `export const projectLandingPath: ProjectLandingHook | null = null` with doc comment (AC-1 default; the file adopters edit).
 - `apps/web/src/providers/authProvider.ts` — async `afterAuthRedirect` delegating to the lib module; `await` in `login`/`register` `redirectTo` (AC-1, AC-2, AC-6).
 - `apps/web/src/pages/LoginPage.tsx` — `await` in the 2FA branch only (AC-2).
 - `apps/web/src/components/AuthConfig.tsx` — `await` in `OAuthCallbackPage`'s `.then` navigation (AC-2).
-- `apps/web/src/App.tsx` — local home-route component at the index route (zero-workspace → `DashboardPage`; resolved hook path → `<Navigate replace>`; otherwise `DashboardPage`) (AC-8, AC-9).
+- `apps/web/src/App.tsx` — local home-route component at the index route, delegating the decision to `resolveHomeRoute` (zero-workspace → `DashboardPage`; resolved hook path → `<Navigate replace>`; otherwise `DashboardPage`) (AC-8, AC-9).
 - `docs/UPGRADING.md` — §4 stable-surface paragraph for `projectLandingPath` (polish).
 
 Unchanged, deliberately: `pages/RegisterPage.tsx` (provider `redirectTo` path), `components/oauth-callback.ts`, `lib/sameOriginPath.ts` (reused), `types.ts`, and every existing file under `src/project/` (including `project/index.ts`).
