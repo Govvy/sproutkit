@@ -1,0 +1,15 @@
+# Checklist — #2012 plan quality
+
+- [x] CHK001 Is every AC-1..AC-17 from the Clarified spec present and measurable in the plan's test plan? (AC-1 parity assertions; AC-2 capture/no-ops; AC-3 defaults/workspace; AC-4 parametrized rejects; AC-5/6 channel outcomes; AC-7 three audit reasons; AC-8 redelivery counts; AC-9 concurrent gather counts; AC-10 collapse/isolation; AC-11..14 payload capture + e2e; AC-15 guard test; AC-16 docs edit; AC-17 existing suites)
+- [x] CHK002 Does every AC appear in at least one task, and every task name an AC or polish purpose? (T001–T020 traced in tasks.md)
+- [x] CHK003 Are all named files, functions and line numbers confirmed with ls/grep/read at 2115898? (plan "Files confirmed" section; subjects/publisher/nats/factory/workflows/services/tests all read)
+- [x] CHK004 Is the delivery placement decided with evidence, not left open? (NotificationService method after `create_many` :193; dedicated-module alternative rejected because `_find_by_source_event` is private; #2013 sections disjoint)
+- [x] CHK005 Is the AC-9 concurrency mechanism decided and testable deterministically? (128 striped asyncio locks keyed by the FR-012 tuple, held across check→create→email; gather test; cross-replica residual flagged in Risks)
+- [x] CHK006 Does the plan avoid a schema change as FR-008 requires, and say what happens if implementation finds one necessary? (no migration; stop-and-escalate instruction in Data and contract)
+- [x] CHK007 Is AC-15's helper-removal scope resolved against the conversation handler? (confirmed by grep/read: conversation handler uses `create_many`, never `_create_notification`; full deletion in this child, no wrapper, no #2014 dependency)
+- [x] CHK008 Are the four member-handler migrations specified per handler (recipients, publish placement, content preserved)? (invited no-session; joined selection-before-publish with two grouped requests; role-changed branches untouched; removed single-recipient)
+- [x] CHK009 Does the test plan cover the mandated behaviour change (no second email attempt on redelivery) and update the test that pins today's behaviour? (T008; `test_failed_notification_email_is_audited` second-call expectations)
+- [x] CHK010 Are gate commands named with their sources (Makefile targets, ci.yml jobs, area checks)? (plan Test plan: `make api-lint`/`make api-test`/`make db-check`, ci.yml api-lint/api-test/db-check, `.agents/areas/api-events.md` checks; smoke = wiring test + app_client e2e)
+- [x] CHK011 Is rollback concrete (revert, subject deregistration atomicity, in-flight stream messages)? (plan Rollback section)
+- [x] CHK012 Are spec tensions recorded rather than silently resolved? (AC-9 cross-replica vs FR-008 in Risks with chosen interpretation; AC-15 presumed tension disproved by evidence)
+- [x] CHK013 Does the plan stay inside `specs/2012-*/` for planning artifacts and change no spec requirements? (plan/tasks/checklist only; implementation tasks listed, not executed)

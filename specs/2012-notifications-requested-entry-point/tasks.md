@@ -1,0 +1,30 @@
+# Tasks — #2012 notifications.requested entry point
+
+## Phase 1 — Setup and tests (red)
+
+- [ ] T001 [AC-1] apps/api/tests/test_events.py — wiring test expects `notifications.requested`, asserts in `ALL`/not transient/stream-covered/exactly one handler
+- [ ] T002 [AC-2] apps/api/tests/test_notifications_requested.py — publisher tests: bus-None no-op, missing `source_event_id` publishes nothing, exact payload + correlation capture, failure propagates
+- [ ] T003 [AC-3,AC-4,AC-5,AC-6] apps/api/tests/test_notifications_requested.py — delivery through published event: top-level workspace authoritative, defaults, validation rejects, `off`/`in-app`/no-pref/`email` channels
+- [ ] T004 [AC-7,AC-8,AC-9,AC-10] apps/api/tests/test_notifications_requested.py — audit reasons with row kept, redelivery (row/fan-out/email/audit counts), concurrent `asyncio.gather` duplicates, multi-recipient duplicates/empties/isolation
+- [ ] T005 [AC-11,AC-12,AC-13,AC-14] apps/api/tests/test_notifications_requested.py — capture `notifications.requested` payloads per member handler: invited defaults+url, joined two variants + selection-before-publish, every role-changed branch, removed
+- [ ] T006 [AC-15] apps/api/tests/test_notifications_requested.py — import-guard test: no `_create_notification` references, delivery privates not accessed outside `services/notifications.py`, member handlers don't create/resolve/send
+- [ ] T007 [AC-15,AC-17] apps/api/tests/test_audit_workflow.py — retarget AST pin from `_create_notification` to `request_notification` (every call carries `source_event_id=`)
+- [ ] T008 [AC-17] apps/api/tests/test_notification_preferences.py — rewrite 6 `_create_notification` call sites to delivery/published-event path; failed-send test second call same `source_event_id` expects one row (AC-8)
+
+## Phase 2 — Implementation
+
+- [ ] T009 [P] [AC-1] apps/api/src/events/subjects.py — add `NOTIFICATIONS_REQUESTED` constant and `ALL` entry, keep out of `TRANSIENT_SUBJECTS`
+- [ ] T010 [P] [AC-1] apps/api/src/events/nats.py — add `notifications.>` to `STREAM_SUBJECTS`
+- [ ] T011 [P] [AC-2] apps/api/src/events/publisher.py — add `request_notification` keyword helper (bus-None and missing-key no-ops, returns after publish, no session)
+- [ ] T012 [AC-3,AC-4,AC-5,AC-6,AC-7,AC-8,AC-9,AC-10] apps/api/src/services/notifications.py — `deliver_requested` after `create_many`: validation, dedupe collapse, stripe-locked per-recipient check/create/email, moved `_audit_email_failure`
+- [ ] T013 [AC-1,AC-3] apps/api/src/workflows/__init__.py — thin `on_notification_requested` handler (own session, calls service), plain registration at list end (no `_hooked`), docstring line
+- [ ] T014 [AC-11] apps/api/src/workflows/__init__.py — `on_member_invited` publishes via `request_notification`, drops session, content/metadata (incl. url) unchanged
+- [ ] T015 [AC-12] apps/api/src/workflows/__init__.py — `on_member_joined` reads recipients first, then publishes inviter-group and members-group requests
+- [ ] T016 [AC-13] apps/api/src/workflows/__init__.py — `on_member_role_changed` publishes via helper, all body branches unchanged, drops session
+- [ ] T017 [AC-14] apps/api/src/workflows/__init__.py — `on_member_removed` publishes via helper, content unchanged, drops session
+- [ ] T018 [AC-15] apps/api/src/workflows/__init__.py — delete `_create_notification` and `_audit_email_failure`, no wrapper left, imports cleaned
+
+## Phase 3 — Polish
+
+- [ ] T019 [P] [AC-16] docs/ARCHITECTURE.md — §6: services notify only via `notifications.requested`; event contract lists it durable distinct from transient `notifications.created`; stream subjects + member rows updated
+- [ ] T020 [AC-17] Makefile gate — `make api-lint`, targeted pytest (`test_events`, `test_notifications_requested`, `test_member_event_workflows`, `test_notification_preferences`, `test_audit_workflow`), `make api-test`, `make db-check` (no migration), smoke via `test_workflow_registry_wiring`; optional `make api-test-nats` if docker available
