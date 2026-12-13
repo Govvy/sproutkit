@@ -183,3 +183,4 @@ class WorkspaceMember(Base, TimestampMixin):
     status: Mapped[str] = mapped_column(
         String(20), default="active", nullable=False
     )  # active | invited | suspended
+    is_support_user: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

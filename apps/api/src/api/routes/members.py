@@ -15,10 +15,10 @@ from src.api.deps import (
 )
 from src.api.errors import api_error
 from src.core.dates import iso_or_none
-from src.core.permissions import MEMBER_DELETE, MEMBER_READ, MEMBER_UPDATE
+from src.core.permissions import MEMBER_DELETE, MEMBER_READ, MEMBER_UPDATE, MESSAGE_CREATE
 from src.db.session import get_db
 from src.models.user_profile import UserProfile
-from src.models.workspace import Role, User, WorkspaceMember
+from src.models.workspace import ACTIVE_MEMBERSHIP_STATUSES, Role, User, WorkspaceMember
 from src.schemas.api import MemberRoleUpdate
 from src.services.profile_helpers import format_display_name
 from src.services.serializers import user_to_dict
@@ -62,6 +62,7 @@ def _member_dict(
             "role_id": role.id,
             "role": role.name,
             "status": member.status,
+            "is_support_user": bool(member.is_support_user),
             "joined_at": iso_or_none(member.created_at),
         }
     )
@@ -98,6 +99,34 @@ async def list_members(
     rows = await db.execute(stmt)
     response.headers["X-Total-Count"] = str(total)
     return [_member_dict(m, u, r, p) for m, u, r, p in rows.all()]
+
+
+@router.get("/support-users")
+async def list_support_users(
+    response: Response,
+    workspace_id: str = Depends(get_current_workspace_id),
+    _=Depends(require_permission(MESSAGE_CREATE)),
+    db: AsyncSession = Depends(get_db),
+):
+    stmt = (
+        select(WorkspaceMember, User, Role, UserProfile)
+        .join(User, User.id == WorkspaceMember.user_id)
+        .join(Role, Role.id == WorkspaceMember.role_id)
+        .outerjoin(UserProfile, UserProfile.user_id == User.id)
+        .where(
+            WorkspaceMember.workspace_id == workspace_id,
+            WorkspaceMember.is_support_user.is_(True),
+            WorkspaceMember.status.in_(ACTIVE_MEMBERSHIP_STATUSES),
+        )
+    )
+    rows = await db.execute(stmt)
+    entries = [
+        {key: data[key] for key in ("id", "display_name", "avatar_url")}
+        for data in (_member_dict(m, u, r, p) for m, u, r, p in rows.all())
+    ]
+    entries.sort(key=lambda e: (e["display_name"] or "", e["id"]))
+    response.headers["X-Total-Count"] = str(len(entries))
+    return entries
 
 
 @router.patch("/{membership_id}")
@@ -178,6 +207,60 @@ async def reactivate_member(
     except WorkspaceError as exc:
         raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
     return {"id": member.id, "status": member.status}
+
+
+@router.post("/{membership_id}/designate-support", status_code=200)
+async def designate_support(
+    membership_id: str,
+    request: Request,
+    workspace_id: str = Depends(get_current_workspace_id),
+    user=Depends(get_current_user),
+    _=Depends(require_permission(MEMBER_UPDATE)),
+    db: AsyncSession = Depends(get_db),
+    container=Depends(get_container),
+):
+    try:
+        member = await WorkspaceService(db, container.bus).set_support_designation(
+            workspace_id,
+            membership_id,
+            True,
+            actor=user,
+            ip_address=request.client.host if request.client else None,
+        )
+    except WorkspaceForbidden as exc:
+        raise api_error(status.HTTP_403_FORBIDDEN, exc) from None
+    except WorkspaceConflict as exc:
+        raise api_error(status.HTTP_409_CONFLICT, exc) from None
+    except WorkspaceError as exc:
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
+    return {"id": member.id, "is_support_user": bool(member.is_support_user)}
+
+
+@router.post("/{membership_id}/undesignate-support", status_code=200)
+async def undesignate_support(
+    membership_id: str,
+    request: Request,
+    workspace_id: str = Depends(get_current_workspace_id),
+    user=Depends(get_current_user),
+    _=Depends(require_permission(MEMBER_UPDATE)),
+    db: AsyncSession = Depends(get_db),
+    container=Depends(get_container),
+):
+    try:
+        member = await WorkspaceService(db, container.bus).set_support_designation(
+            workspace_id,
+            membership_id,
+            False,
+            actor=user,
+            ip_address=request.client.host if request.client else None,
+        )
+    except WorkspaceForbidden as exc:
+        raise api_error(status.HTTP_403_FORBIDDEN, exc) from None
+    except WorkspaceConflict as exc:
+        raise api_error(status.HTTP_409_CONFLICT, exc) from None
+    except WorkspaceError as exc:
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
+    return {"id": member.id, "is_support_user": bool(member.is_support_user)}
 
 
 @router.delete("/{membership_id}", status_code=204)
