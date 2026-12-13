@@ -219,6 +219,20 @@ test("resolveBadge() clears password when password is disabled, and garbage valu
   assert.equal(lastSigninStore.get(), null, "unknown stored value is removed");
 });
 
+test("resolveBadge() on a config-load failure badges nothing and retains the key (#2029 R1)", () => {
+  clearLastSignin();
+  lastSigninStore.set("google");
+  // Transient /auth/config failure: loaded=false must not be read as a
+  // legitimately empty config, so the still-valid key survives.
+  assert.equal(
+    lastSigninStore.resolveBadge({ passwordEnabled: false, providerIds: [], configLoaded: false }),
+    null,
+  );
+  assert.equal(lastSigninStore.get(), "google", "stored method is retained on load failure");
+  // A later successful load resolves the retained key normally.
+  assert.equal(lastSigninStore.resolveBadge(bothProviders), "google");
+});
+
 test("logout/session resets do not clear the last-used method (AC-8)", () => {
   clearLastSignin();
   lastSigninStore.set("google");

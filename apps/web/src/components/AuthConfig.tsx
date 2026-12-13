@@ -21,15 +21,28 @@ export type AuthConfig = {
 
 let cached: AuthConfig | null = null;
 
-export async function fetchAuthConfig(): Promise<AuthConfig> {
-  if (cached) return cached;
+/**
+ * Load `/auth/config` with its outcome: `loaded: false` means the fetch
+ * failed and `config` is the empty fallback, which callers must not read as a
+ * legitimately unconfigured response. Failures are not cached, so the next
+ * call retries.
+ */
+export async function fetchAuthConfigResult(): Promise<{ config: AuthConfig; loaded: boolean }> {
+  if (cached) return { config: cached, loaded: true };
   try {
     const { data } = await httpClient.get<AuthConfig>(`${API_URL}/auth/config`);
     cached = data;
+    return { config: cached, loaded: true };
   } catch {
-    cached = { registration_enabled: false, password_enabled: false, oauth_enabled: false, providers: [] };
+    return {
+      config: { registration_enabled: false, password_enabled: false, oauth_enabled: false, providers: [] },
+      loaded: false,
+    };
   }
-  return cached;
+}
+
+export async function fetchAuthConfig(): Promise<AuthConfig> {
+  return (await fetchAuthConfigResult()).config;
 }
 
 export function useAuthConfig(): AuthConfig | null {

@@ -274,12 +274,16 @@ export const lastSigninStore = {
   /**
    * The method to badge against the current `/auth/config`, or null. A
    * stored value that no longer resolves (unlisted provider, password while
-   * disabled, garbage) is removed so it cannot badge a later visit.
+   * disabled, garbage) is removed so it cannot badge a later visit. When the
+   * config failed to load (`configLoaded: false`) nothing resolves and the
+   * stored value is retained: a transient failure is not an empty config.
    */
   resolveBadge: (available: {
     passwordEnabled: boolean;
     providerIds: readonly string[];
+    configLoaded?: boolean;
   }): string | null => {
+    if (available.configLoaded === false) return null;
     const method = storage.get(LAST_SIGNIN_METHOD_KEY);
     if (!method) return null;
     const valid =
