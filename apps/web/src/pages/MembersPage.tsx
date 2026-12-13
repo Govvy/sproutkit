@@ -3,6 +3,7 @@ import { useCan, useCreate, useCustomMutation, useGetIdentity, useGo, useInvalid
 import { Link } from "react-router";
 import { useWorkspaceList } from "../hooks/useWorkspaceQuery";
 
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -31,7 +32,12 @@ import { UserProfileDialog } from "@/components/UserProfileDialog";
 import { IDENTITY_QUERY_OPTIONS, useWorkspace } from "../contexts/WorkspaceContext";
 import { canResendInvitation, canRevokeInvitation, invitationStatus } from "./invitation-actions";
 import { resolveInviteRole } from "./invite-role";
-import { canReactivateMember, canSuspendMember } from "./member-actions";
+import {
+  canDesignateSupportUser,
+  canReactivateMember,
+  canSuspendMember,
+  canUndesignateSupportUser,
+} from "./member-actions";
 import { assignableRoles, rolePickerCapNotice } from "./role-picker-cap";
 import { isWorkspaceAdmin } from "./settings/workspace/WorkspaceSettingsLayout";
 import { isManagerRoleName, isOwnerRoleName } from "./role-name";
@@ -161,6 +167,23 @@ export function MembersPage() {
     );
   };
 
+  const setSupportDesignation = (m: Member, designated: boolean) => {
+    memberAction(
+      {
+        url: `members/${m.membership_id}/${designated ? "designate-support" : "undesignate-support"}`,
+        method: "post",
+        values: {},
+        successNotification: {
+          message: designated
+            ? "Member designated as support user"
+            : "Support designation removed",
+          type: "success",
+        },
+      },
+      { onSuccess: () => invalidate({ resource: "members", invalidates: ["list"] }) },
+    );
+  };
+
   const roleName = (roleId: string) => roleOptions.find((r) => r.id === roleId)?.name;
   // Resolved against the picker's own list: an id the picker no longer offers
   // leaves the submit blocked rather than sending a role the server dropped,
@@ -264,6 +287,11 @@ export function MembersPage() {
                 </TableCell>
                 <TableCell>
                   <StatusBadge status={m.status} />
+                  {m.is_support_user && (
+                    <Badge variant="secondary" className="ml-2">
+                      Support user
+                    </Badge>
+                  )}
                 </TableCell>
                 <TableCell className="text-muted-foreground">{formatDate(m.joined_at)}</TableCell>
                 <TableCell className="text-right">
@@ -288,6 +316,24 @@ export function MembersPage() {
                     {canManageRoles && canReactivateMember(m) && (
                       <Button variant="ghost" size="sm" onClick={() => suspend(m, false)}>
                         Reactivate
+                      </Button>
+                    )}
+                    {canManageRoles && canDesignateSupportUser(m) && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => setSupportDesignation(m, true)}
+                      >
+                        Designate support user
+                      </Button>
+                    )}
+                    {canManageRoles && canUndesignateSupportUser(m) && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => setSupportDesignation(m, false)}
+                      >
+                        Remove support user
                       </Button>
                     )}
                     {canDelete?.can && !isOwnerRoleName(m.role) && (
