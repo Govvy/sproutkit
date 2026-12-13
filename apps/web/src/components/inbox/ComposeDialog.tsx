@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { useCreate, useGetIdentity } from "@refinedev/core";
 import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
 import { useWorkspaceCustom, useWorkspaceList } from "../../hooks/useWorkspaceQuery";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -38,12 +39,12 @@ import { UserAvatar } from "@/components/ui/user-avatar";
 import { useWorkspace, IDENTITY_QUERY_OPTIONS } from "@/contexts/WorkspaceContext";
 import { cn } from "@/lib/utils";
 
-const makeSchema = (mode: "members" | "support") =>
+const makeSchema = (mode: "members" | "support", t: TFunction) =>
   z.object({
     title: z.string().max(300, "Subject must be at most 300 characters").optional(),
     participantIds:
       mode === "support"
-        ? z.array(z.string()).min(1, "Select at least one participant").max(1, "Select exactly one support user")
+        ? z.array(z.string()).min(1, "Select at least one participant").max(1, t("common.inbox.support_compose_exactly_one_recipient"))
         : z.array(z.string()).min(1, "Select at least one participant").max(19, "Max 19 other participants"),
     initialMessage: z.string().min(1, "Message is required").max(5000, "Message must be at most 5000 characters"),
   });
@@ -116,7 +117,7 @@ export function ComposeDialog({ open, onOpenChange, onCreated, mode = "members" 
   const isPending = (mutation as unknown as { isPending?: boolean })?.isPending ?? false;
 
   const form = useForm<FormData>({
-    resolver: zodResolver(makeSchema(mode)),
+    resolver: zodResolver(makeSchema(mode, t)),
     defaultValues: { title: "", participantIds: [], initialMessage: "" },
   });
 

@@ -12,6 +12,7 @@
     "support_no_archived_conversations": "No archived support conversations.",
     "support_compose_description": "Start a conversation with a support user. Markdown supported.",
     "support_compose_recipient_hint": "Select exactly one support user.",
+    "support_compose_exactly_one_recipient": "Select exactly one support user",
     "support_compose_no_recipients": "No support users available."
   }
 }
