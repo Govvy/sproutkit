@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import logging
 import secrets
 from dataclasses import dataclass
@@ -106,17 +107,85 @@ def _provider_from(raw: dict[str, Any], provider_id: str) -> ProviderConfig:
     )
 
 
-def get_provider(provider_id: str) -> ProviderConfig:
-    for raw in settings.oauth_provider_list:
+def validated_oauth_providers() -> tuple[list[ProviderConfig], list[str]]:
+    """Valid providers plus one secret-free rejection reason per bad entry.
+
+    Parses the raw ``settings.oauth_providers`` string, not the lossy
+    ``oauth_provider_list`` property, so blank config (valid, no providers)
+    stays distinguishable from malformed or non-list JSON (one rejection).
+    Rejection strings name an entry by index and usable id only; they never
+    carry the raw config text or any other field value.
+    """
+    raw_text = settings.oauth_providers or ""
+    if not raw_text.strip():
+        return [], []
+    try:
+        parsed = json.loads(raw_text)
+    except ValueError:
+        return [], ["OAUTH_PROVIDERS is not valid JSON"]
+    if not isinstance(parsed, list):
+        return [], ["OAUTH_PROVIDERS is not a list"]
+
+    valid: list[ProviderConfig] = []
+    rejections: list[str] = []
+    seen: set[str] = set()
+    for index, raw in enumerate(parsed):
         if not isinstance(raw, dict):
+            rejections.append(f"oauth provider entry {index} rejected: not an object")
             continue
-        if raw.get("id") == provider_id:
-            provider = _provider_from(raw, provider_id)
-            if not provider.client_id or not provider.client_secret:
-                raise OAuthError(
-                    f"oauth provider '{provider_id}' is missing client credentials",
-                    code="oauth_provider_misconfigured",
-                )
+        raw_id = raw.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            rejections.append(f"oauth provider entry {index} rejected: missing or invalid id")
+            continue
+        provider_id = raw_id.strip()
+        provider = _provider_from(raw, provider_id)
+        # Strip-check, i.e. whitespace-only counts as missing, and store the
+        # stripped values so login never sends a whitespace credential/URL.
+        provider.display_name = provider.display_name.strip()
+        provider.client_id = provider.client_id.strip()
+        provider.client_secret = provider.client_secret.strip()
+        for field in (
+            "discovery_url",
+            "issuer",
+            "authorize_url",
+            "token_url",
+            "userinfo_url",
+            "emails_url",
+            "jwks_uri",
+        ):
+            value = getattr(provider, field)
+            setattr(provider, field, value.strip() or None if value else None)
+        if not provider.client_id or not provider.client_secret:
+            rejections.append(
+                f"oauth provider '{provider_id}' (entry {index}) rejected: "
+                "missing client credentials"
+            )
+            continue
+        if not (
+            provider.discovery_url
+            or provider.issuer
+            or (provider.authorize_url and provider.token_url)
+        ):
+            rejections.append(
+                f"oauth provider '{provider_id}' (entry {index}) rejected: "
+                "no usable endpoints (need discovery_url or issuer, "
+                "or both authorize_url and token_url)"
+            )
+            continue
+        if provider_id in seen:
+            rejections.append(
+                f"oauth provider '{provider_id}' (entry {index}) rejected: duplicate id"
+            )
+            continue
+        seen.add(provider_id)
+        valid.append(provider)
+    return valid, rejections
+
+
+def get_provider(provider_id: str) -> ProviderConfig:
+    valid, _rejections = validated_oauth_providers()
+    for provider in valid:
+        if provider.id == provider_id:
             return provider
     raise OAuthError(f"unknown oauth provider '{provider_id}'", code="oauth_provider_unknown")
 

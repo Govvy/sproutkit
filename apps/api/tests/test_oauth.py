@@ -177,6 +177,151 @@ async def test_config_reflects_flags(app_client, oauth_on, monkeypatch):
     }
 
 
+_SENTINEL = "sentinel-secret-do-not-log"
+
+
+def _valid_entry(provider_id, **overrides):
+    entry = {
+        "id": provider_id,
+        "authorize_url": "https://idp.example/authorize",
+        "token_url": "https://idp.example/token",
+        "client_id": "cid",
+        "client_secret": _SENTINEL,
+    }
+    entry.update(overrides)
+    return entry
+
+
+def test_validated_providers_distinguishes_blank_malformed_and_non_list(monkeypatch):
+    # T001 / M1: the helper parses the raw string, so empty is not an error
+    # but malformed and non-list JSON each produce exactly one rejection,
+    # and neither rejection carries the raw text (which may hold a secret).
+    for blank in ("", "   \n\t  "):
+        monkeypatch.setattr(settings, "oauth_providers", blank)
+        valid, rejections = oauth_svc.validated_oauth_providers()
+        assert valid == []
+        assert rejections == []
+
+    monkeypatch.setattr(
+        settings, "oauth_providers", '{"client_secret": "' + _SENTINEL + '" not json'
+    )
+    valid, rejections = oauth_svc.validated_oauth_providers()
+    assert valid == []
+    assert len(rejections) == 1
+    assert "not valid json" in rejections[0].lower()
+    assert _SENTINEL not in rejections[0]
+
+    monkeypatch.setattr(settings, "oauth_providers", '{"id": "x"}')
+    valid, rejections = oauth_svc.validated_oauth_providers()
+    assert valid == []
+    assert len(rejections) == 1
+    assert "not a list" in rejections[0].lower()
+
+
+def test_validated_providers_mixed_entries_first_valid_wins(monkeypatch):
+    # T002 / PC2-M1: one rejection per bad entry with the reason named,
+    # whitespace-only id/credentials/endpoints count as missing, duplicate
+    # ids keep the first valid entry, and no secret reaches a rejection.
+    good = _valid_entry("good", display_name="Good")
+    entries = [
+        good,
+        _valid_entry("no-secret", client_secret=""),
+        {k: v for k, v in _valid_entry("no-client").items() if k != "client_id"},
+        {k: v for k, v in _valid_entry("x").items() if k != "id"},
+        _valid_entry(""),
+        _valid_entry("   "),
+        _valid_entry(123),
+        "not-a-dict",
+        _valid_entry("good"),
+        _valid_entry("late-valid", client_secret=""),
+        _valid_entry("late-valid"),
+        _valid_entry("no-endpoints", authorize_url="", token_url=""),
+        _valid_entry("auth-only", token_url=""),
+        {
+            "id": "disc",
+            "discovery_url": "https://idp.example/.well-known/openid-configuration",
+            "client_id": "cid",
+            "client_secret": _SENTINEL,
+        },
+        {
+            "id": "issuer-only",
+            "issuer": "https://idp.example",
+            "client_id": "cid",
+            "client_secret": _SENTINEL,
+        },
+        _valid_entry("ws-client", client_id="  "),
+        _valid_entry("ws-secret", client_secret="   "),
+        _valid_entry(
+            "ws-endpoints", discovery_url=" ", issuer=" ", authorize_url=" ", token_url="  "
+        ),
+    ]
+    monkeypatch.setattr(settings, "oauth_providers", json.dumps(entries))
+    valid, rejections = oauth_svc.validated_oauth_providers()
+
+    assert [p.id for p in valid] == ["good", "late-valid", "disc", "issuer-only"]
+    assert len(rejections) == len(entries) - 4
+    joined = "\n".join(rejections)
+    assert _SENTINEL not in joined
+    assert "missing client credentials" in joined
+    assert joined.count("missing client credentials") == 5
+    assert "duplicate" in joined and "'good'" in joined
+    assert joined.count("no usable endpoints") == 3
+    assert "not an object" in joined
+
+    assert oauth_svc.get_provider("good").label == "Good"
+    assert oauth_svc.get_provider("late-valid").id == "late-valid"
+    for rejected_id in ("no-secret", "no-endpoints", "ws-client", "disc-unknown"):
+        with pytest.raises(oauth_svc.OAuthError) as excinfo:
+            oauth_svc.get_provider(rejected_id)
+        assert excinfo.value.code == "oauth_provider_unknown"
+
+
+async def test_auth_config_advertises_only_valid_providers(app_client, monkeypatch):
+    # T002: a non-dict entry previously crashed this route; invalid,
+    # duplicate and endpoint-less entries are excluded, secrets never served.
+    entries = [
+        _valid_entry("good", display_name="Good"),
+        _valid_entry("no-secret", client_secret=""),
+        "not-a-dict",
+        _valid_entry("good"),
+        {
+            "id": "issuer-only",
+            "issuer": "https://idp.example",
+            "client_id": "cid",
+            "client_secret": _SENTINEL,
+        },
+    ]
+    monkeypatch.setattr(settings, "oauth_providers", json.dumps(entries))
+    resp = await app_client.get("/api/v1/auth/config")
+    assert resp.status_code == 200
+    assert _SENTINEL not in resp.text
+    body = resp.json()
+    assert body["oauth_enabled"] is True
+    assert body["providers"] == [
+        {"id": "good", "display_name": "Good"},
+        {"id": "issuer-only", "display_name": "issuer-only"},
+    ]
+
+    monkeypatch.setattr(
+        settings,
+        "oauth_providers",
+        json.dumps([_valid_entry("no-secret", client_secret=""), "not-a-dict"]),
+    )
+    resp = await app_client.get("/api/v1/auth/config")
+    assert resp.status_code == 200
+    assert _SENTINEL not in resp.text
+    body = resp.json()
+    assert body["oauth_enabled"] is False
+    assert body["providers"] == []
+
+    monkeypatch.setattr(settings, "oauth_providers", "")
+    resp = await app_client.get("/api/v1/auth/config")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["oauth_enabled"] is False
+    assert body["providers"] == []
+
+
 async def test_authorize_redirects_with_state(app_client, oauth_on):
     resp = await app_client.get("/api/v1/auth/oauth/testidp/authorize", follow_redirects=False)
     assert resp.status_code == 302
