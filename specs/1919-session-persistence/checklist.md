@@ -5,7 +5,7 @@
 - [x] CHK003 Is AC-3 measurable — future-`exp` sent as-is vs past-`exp` refreshed before use, with the skew tolerance stated in the test?
 - [x] CHK004 Is AC-4 measurable — boot with no marker / cleared local storage but a valid cookie sends exactly one refresh (network count) and authenticates; boot with no live cookie sends exactly one refresh, rejected, and shows sign-in?
 - [x] CHK005 Is AC-5 measurable — 3+ simultaneous boot callers produce exactly one refresh network request?
-- [x] CHK006 Is AC-6 measurable — dead cookie session redirects to sign-in exactly once (single navigation) with no further refresh attempts?
+- [x] CHK006 Is AC-6 measurable — dead cookie session redirects to sign-in exactly once (single navigation) with no further refresh attempts in that boot?
 - [x] CHK007 Is AC-7 measurable — after sign-out completes revocation, boot does not restore the session (single rejected refresh, stays on sign-in), and a failed revocation is not silently treated as completed sign-out?
 - [x] CHK008 Is AC-8 measurable — stalled refresh settles boot within the documented bound (timeout value named in code/test)?
 - [x] CHK009 Does every FR (FR-001..FR-008) map to at least one AC and one task (no orphan requirement)?

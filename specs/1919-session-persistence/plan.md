@@ -69,9 +69,10 @@ reading and failing tests before changing behavior):
    (the `capturedAccess` guard). Also confirm sign-out reliability (FR-007):
    `logout()` currently fires `post("/auth/logout")` without awaiting it, so
    once the marker is gone a failed revocation would let the next boot
-   restore the cookie session — make revocation complete (or its failure
-   surfaced/retried) before sign-out counts as completed, with a failing
-   test for the failed-revocation case.
+   restore the cookie session — pin one observable (PC2-02): await the
+   revocation; on failure return `{success: false}` with no
+   `clearForUser`/redirect and no retry, with a failing test for the
+   failed-revocation case.
 
 Why this design: it keeps the smallest complete change — one restore path,
 one shared refresh promise, no local marker — and fixes the root cause in
@@ -83,9 +84,10 @@ for.
 
 - `apps/web/src/providers/authProvider.ts` — `check()` silent-restore trigger
   and `getIdentity()` boot behavior (ensure session before returning `null`);
-  `logout()` reliability: await/confirm the `/auth/logout` revocation before
-  `clearForUser` and the redirect, instead of the current fire-and-forget
-  post; `onError()` cache clearing stays consistent (no marker to clear).
+  `logout()` reliability (PC2-02 pinned): await the `/auth/logout`
+  revocation; on failure return `{success: false}` without `clearForUser`
+  or redirect, on success clear and redirect, instead of the current
+  fire-and-forget post; `onError()` cache clearing stays consistent.
 - `apps/web/src/providers/dataProvider.ts` — `ensureSession()` always calls
   `tryRefresh()` (remove the `sessionHint` gate and import); request
   interceptor (`isAccessTokenExpired` refresh-before-send), `tryRefresh()`
@@ -159,7 +161,8 @@ stdlib only; `cd apps/web && npm run build` runs `tsc --noEmit` + Vite):
   no further refresh attempts in that boot.
 - AC-7 (signed out): after sign-out completes (revocation done), boot does
   not restore the session — its single refresh is rejected and sign-in
-  stays; a failed revocation is surfaced/retried, not silently completed.
+  stays; a failed revocation returns `{success: false}` with no local
+  clear or redirect (PC2-02).
 - AC-8 (stalled refresh): blocked refresh POST still settles boot to
   authenticated-or-sign-in within the documented bound (fake timers).
 - E2E (mocked session): `e2e/signin-return-to.spec.ts` passes with no marker

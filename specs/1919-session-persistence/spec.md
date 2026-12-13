@@ -86,12 +86,14 @@ Clarifications).
   sharing the result among them.
 - **FR-006**: The app MUST transition to signed-out exactly once when the
   silent refresh fails, redirecting to the sign-in page without retry loops.
-- **FR-007**: Sign-out MUST be reliable: the server-side revocation and
-  cookie clearing MUST complete (or failure MUST be surfaced/retried so the
-  sign-out does not silently succeed) before the local state (in-memory
-  token, cached identity) is treated as ended. After a completed sign-out, a
-  later boot MUST NOT restore the ended session; its single refresh attempt
-  is rejected by the server and the user stays on the sign-in page.
+- **FR-007**: Sign-out MUST be reliable (pinned per plan-check PC2-02): the
+  logout action MUST await the `POST /auth/logout` server revocation. On
+  failure it MUST return `{success: false}` and MUST NOT clear the local
+  session state (`clearForUser`) or redirect to sign-in (no retry in the
+  logout action). On success it clears the local state and redirects as
+  before. After a completed sign-out, a later boot MUST NOT restore the
+  ended session; its single refresh attempt is rejected by the server and
+  the user stays on the sign-in page.
 - **FR-008**: The silent refresh MUST resolve within a bounded time so boot
   always settles to either authenticated or sign-in, never an indefinite
   loading state.
@@ -117,11 +119,12 @@ Clarifications).
   (covers FR-005).
 - **AC-6**: Boot with a server-rejected cookie session redirects to the
   sign-in page exactly once, with no repeated refresh requests afterward
-  (covers FR-006).
+  in that boot (covers FR-006).
 - **AC-7**: After explicit sign-out completes (server revocation done), a
   subsequent boot does not restore the ended session: its single refresh
-  attempt is rejected and the user stays on the sign-in page (covers
-  FR-007).
+  attempt is rejected and the user stays on the sign-in page. If the
+  revocation POST fails, sign-out returns `{success: false}` without
+  clearing local session state or redirecting (covers FR-007).
 - **AC-8**: A stalled refresh network request still settles boot to either
   authenticated or sign-in within the documented bound (covers FR-008).
 
@@ -148,8 +151,9 @@ Clarifications).
   resurrect the ended session.
 - Sign-out request fails: without a local marker to hide it, a failed server
   revocation leaves a live cookie that the next boot would restore, silently
-  undoing the sign-out. Sign-out must therefore complete the revocation (or
-  surface/retry the failure) before it counts as completed (FR-007).
+  undoing the sign-out. Sign-out therefore awaits the revocation and, on
+  failure, returns `{success: false}` without clearing local state or
+  redirecting (FR-007).
 - Multiple tabs refreshing at once: only one exchange wins; losing tabs must
   not be misread as a token-theft attack by this fix (grace-period behavior
   for sibling tabs stays out of scope).
