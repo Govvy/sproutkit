@@ -480,6 +480,72 @@ test.describe("support section in inbox", () => {
     await expect(targetButton).toHaveCount(0);
   });
 
+  test("R1 opening a page-2-slice row clears unread without reload; live message updates it", async ({ page }) => {
+    const target = conv("conv-target", "Support page2 target", [viewer, sally], { unread_count: 2 });
+    const rows: Array<ReturnType<typeof conv>> = [
+      ...Array.from({ length: 20 }, (_, i) =>
+        conv(`conv-f1-${i + 1}`, `Filler one ${i + 1}`, [viewer, olga]),
+      ),
+      target,
+      ...Array.from({ length: 19 }, (_, i) =>
+        conv(`conv-f2-${i + 1}`, `Filler two ${i + 1}`, [viewer, olga]),
+      ),
+      ...Array.from({ length: 5 }, (_, i) =>
+        conv(`conv-f3-${i + 1}`, `Filler three ${i + 1}`, [viewer, olga]),
+      ),
+    ];
+    await mockApi(page, { signedIn: true });
+    await mockSupportUsers(page, () => [SUPPORT_USERS[0]]);
+    const { starts } = await mockConversationsRoute(page, rows);
+    await page.route(/\/api\/v1\/conversations\/conv-target\/messages\?/, (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: "[]" }),
+    );
+    let reads = 0;
+    await page.route(/\/api\/v1\/conversations\/conv-target\/read$/, async (route) => {
+      reads += 1;
+      await route.fulfill({ status: 200, contentType: "application/json", body: "{}" });
+    });
+    let sendLive: ((bodyPreview: string) => void) | undefined;
+    await page.routeWebSocket(/.*\/api\/v1\/ws.*/, (ws) => {
+      sendLive = (bodyPreview: string) =>
+        ws.send(
+          JSON.stringify({
+            event: "message.created",
+            data: {
+              workspace_id: "ws-1",
+              conversation_id: "conv-target",
+              message_id: "msg-live-r1",
+              sender_id: "user-support",
+              sender_type: "user",
+              sender_name: "Sally Support",
+              body: bodyPreview,
+              body_preview: bodyPreview,
+              created_at: "2026-01-03T10:00:00Z",
+            },
+          }),
+        );
+      ws.onMessage(() => {});
+    });
+
+    await page.goto("/inbox?tab=support");
+    const targetButton = rowButton(page, "Support page2 target");
+    await expect(targetButton).toBeVisible();
+    // The scan must be past the target's slice (page 3 in flight) so the
+    // active page differs from the slice holding the target row.
+    await expect.poll(() => starts).toContain(40);
+    await expect(targetButton.getByText("2", { exact: true })).toBeVisible();
+
+    await targetButton.click();
+    await expect(page.getByRole("heading", { name: "Support page2 target" })).toBeVisible();
+    await expect.poll(() => reads).toBeGreaterThan(0);
+    await expect(targetButton.getByText("2", { exact: true })).toHaveCount(0);
+
+    await expect.poll(() => sendLive).toBeDefined();
+    sendLive!("live preview from Sally");
+    await expect(targetButton.getByText("live preview from Sally")).toBeVisible();
+    await expect(targetButton.getByText("1", { exact: true })).toBeVisible();
+  });
+
   test("AC-10 designation flips move the DM between sections on reload", async ({ page }) => {
     let designated: unknown[] = [SUPPORT_USERS[0]];
     await mockApi(page, { signedIn: true, lists: { conversations: [supportDM] } });

@@ -27,6 +27,7 @@ import { useWorkspace } from "../contexts/WorkspaceContext";
 import {
   classifyConversation,
   isSupportConversation,
+  patchConversationInSlices,
   partitionConversations,
   shouldFetchNextPage,
 } from "../lib/support-conversation";
@@ -40,6 +41,7 @@ import {
   applyMessageCreated,
   invalidateUnreadCounts,
   removeThreadMessage,
+  subscribeConversationPatches,
   upsertThreadMessage,
 } from "../providers/liveCache";
 
@@ -265,6 +267,17 @@ export function InboxPage() {
     const rows = (convResult.data ?? []) as Conversation[];
     setPageSlices((prev) => (prev[convPage] === rows ? prev : { ...prev, [convPage]: rows }));
   }, [convResult, convPage, convSignature, accumulationResetGen, isConversationTab]);
+
+  // Cache patches (mark-read, own send, live incoming) only rewrite the
+  // active page slice above, so mirror the patched row into every slice
+  // holding it; otherwise earlier slices keep stale unread/preview (R1).
+  useEffect(
+    () =>
+      subscribeConversationPatches((updated) => {
+        setPageSlices((prev) => patchConversationInSlices(prev, updated));
+      }),
+    [],
+  );
 
   const accumulatedConversations = useMemo(() => {
     const byId = new Map<string, Conversation>();

@@ -4,6 +4,7 @@ import { test } from "node:test";
 import {
   classifyConversation,
   isSupportConversation,
+  patchConversationInSlices,
   partitionConversations,
   shouldFetchNextPage,
 } from "./support-conversation.ts";
@@ -105,6 +106,39 @@ test("a pending named conversation keeps fetching past 20 matches until found or
     shouldFetchNextPage({ sectionMatches: 0, fetchedCount: 20, total: 100, namedPending: true, namedFound: true }),
     true,
   );
+});
+
+test("a patched conversation mirrors into the earlier slice holding it (R1)", () => {
+  const row = (id: string, at: string, unread: number) => ({
+    ...conv(id, dm(ORDINARY)),
+    last_message_at: at,
+    last_message_preview: `preview ${id}`,
+    unread_count: unread,
+  });
+  const page1 = [row("a", "2026-01-03T10:00:00Z", 0)];
+  const page2 = [row("b", "2026-01-02T10:00:00Z", 2), row("c", "2026-01-01T10:00:00Z", 0)];
+  const slices = { 1: page1, 2: page2 };
+
+  // Mark-read patch: unread clears on the page-2 slice, page 1 untouched.
+  const read = patchConversationInSlices(slices, { ...page2[0]!, unread_count: 0 });
+  assert.notEqual(read, slices);
+  assert.equal(read[1], page1);
+  assert.equal(read[2]![0]!.unread_count, 0);
+
+  // Live-message patch shape: preview/timestamp bump re-sorts within the slice.
+  const bumped = patchConversationInSlices(slices, {
+    ...page2[1]!,
+    last_message_at: "2026-01-04T10:00:00Z",
+    last_message_preview: "fresh preview",
+    unread_count: 1,
+  });
+  assert.deepEqual(bumped[2]!.map((r) => r.id), ["c", "b"]);
+  assert.equal(bumped[2]![0]!.last_message_preview, "fresh preview");
+  assert.equal(bumped[2]![0]!.unread_count, 1);
+
+  // Unknown id and already-identical row keep the same reference.
+  assert.equal(patchConversationInSlices(slices, row("missing", "2026-01-05T10:00:00Z", 1)), slices);
+  assert.equal(patchConversationInSlices(slices, page2[0]!), slices);
 });
 
 test("a named conversation on a later page returns its classification; exhaustion returns none", () => {
