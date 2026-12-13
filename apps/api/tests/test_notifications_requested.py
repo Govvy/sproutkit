@@ -7,6 +7,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import inspect
+import logging
 import uuid
 from pathlib import Path
 
@@ -15,12 +16,13 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
 import src.email.factory as factory
-from src.db.session import SessionFactory
+from src.db.session import SessionFactory, engine
 from src.events.bus import EventMetadata
 from src.events.publisher import request_notification
 from src.events.subjects import Subjects
 from src.models.audit import AuditLogEntry
 from src.models.core import Notification
+from src.models.workspace import User
 from src.services.notifications import NotificationService
 from tests.bus_doubles import RecordingBus, ReplayBus
 from tests.conftest import register_user
@@ -428,6 +430,53 @@ async def test_concurrent_duplicates_one_row_at_most_one_email(app_client, monke
     assert await _count(me["id"]) == 1
     assert len(sent) == 1
     assert len(bus.by_subject(Subjects.NOTIFICATIONS_CREATED)) == 1
+
+
+def test_concurrent_duplicates_across_two_event_loops(monkeypatch, caplog):
+    # R1: stripe locks created on one loop must not be reused on a later loop
+    # in the same process. Two sequential asyncio.run() executions deliver the
+    # same payload concurrently (gather); the second loop must find the
+    # existing row and skip as a duplicate, not skip via the delivery-failed
+    # except (asserted via caplog, since deliver_requested returns None).
+    sent: list = []
+
+    async def _send(msg):
+        sent.append(msg)
+        await asyncio.sleep(0)  # yield while delivery holds the stripe
+        return True
+
+    monkeypatch.setattr(factory, "send_email", _send)
+    user_id = str(uuid.uuid4())
+    payload = _payload(user_ids=[user_id])
+    bus = RecordingBus()
+
+    async def _run_once(seed_user: bool) -> int:
+        # Pooled aiosqlite connections belong to the loop that opened them;
+        # start each run from an empty pool and leave it empty for the next.
+        await engine.dispose()
+        if seed_user:
+            async with SessionFactory() as session:
+                session.add(User(id=user_id, email=f"{user_id}@example.com", display_name="T"))
+                await session.commit()
+            await _set_channel(user_id, "email")
+
+        async def run():
+            async with SessionFactory() as session:
+                await NotificationService(session, bus).deliver_requested(payload)
+
+        await asyncio.gather(run(), run())
+        count = await _count(user_id)
+        await engine.dispose()
+        return count
+
+    with caplog.at_level(logging.DEBUG, logger="src.services.notifications"):
+        assert asyncio.run(_run_once(seed_user=True)) == 1
+        assert len(sent) == 1
+        assert asyncio.run(_run_once(seed_user=False)) == 1
+    assert len(sent) == 1
+    assert len(bus.by_subject(Subjects.NOTIFICATIONS_CREATED)) == 1
+    assert "delivery failed" not in caplog.text
+    assert "different event loop" not in caplog.text
 
 
 # --- AC-10 multi-recipient + isolation (T004) ---------------------------------

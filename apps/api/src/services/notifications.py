@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import weakref
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, TypedDict
@@ -61,8 +62,22 @@ class NotificationSpec(TypedDict):
 
 # Striped in-process locks for concurrent duplicate delivery (single-process
 # scope): same idempotency key always maps to the same stripe, held across
-# existence-check -> create -> email send per recipient.
-_DELIVERY_STRIPES = [asyncio.Lock() for _ in range(128)]
+# existence-check -> create -> email send per recipient. Stripes are keyed by
+# running loop (an asyncio.Lock binds to the loop of its first contended use,
+# so a second loop in the same process must not reuse another loop's locks);
+# the weak keys let a finished loop's stripes be collected.
+_DELIVERY_STRIPES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, list[asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _stripe_for(key: tuple[str, str, str, str]) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    stripes = _DELIVERY_STRIPES.get(loop)
+    if stripes is None:
+        stripes = [asyncio.Lock() for _ in range(128)]
+        _DELIVERY_STRIPES[loop] = stripes
+    return stripes[hash(key) % len(stripes)]
 
 
 class NotificationService:
@@ -255,9 +270,7 @@ class NotificationService:
         body = payload.get("body")
         metadata = payload.get("metadata")
         for user_id in user_ids:
-            stripe = _DELIVERY_STRIPES[
-                hash((source_event_id, user_id, workspace_id, n_type)) % len(_DELIVERY_STRIPES)
-            ]
+            stripe = _stripe_for((source_event_id, user_id, workspace_id, n_type))
             try:
                 async with stripe:
                     await self._deliver_one(
