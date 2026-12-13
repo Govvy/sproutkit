@@ -28,7 +28,13 @@ from src.api.routes.auth import (
     _join_single_workspace_best_effort,
     _user_agent,
 )
-from src.core.security.cookies import browser_flow, set_refresh_cookie
+from src.core.security.cookies import (
+    OAUTH_STATE_COOKIE_NAME,
+    browser_flow,
+    clear_oauth_state_cookie,
+    set_oauth_state_cookie,
+    set_refresh_cookie,
+)
 from src.core.security.ratelimit import get_auth_limiter
 from src.db.session import get_db
 from src.events.publisher import publish_audit
@@ -132,6 +138,11 @@ async def _audit_oauth_exit(
         )
 
 
+def _cleared(response: Response) -> Response:
+    clear_oauth_state_cookie(response)
+    return response
+
+
 @router.get("/{provider_id}/authorize")
 async def oauth_authorize(provider_id: str, request: Request):
     from src.services.oauth import _discovery
@@ -144,12 +155,14 @@ async def oauth_authorize(provider_id: str, request: Request):
         raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
     try:
         doc = await _discovery(provider, container.cache)
-        url = build_authorize_url(
+        url, browser_token = build_authorize_url(
             provider, doc, container.cache, _redirect_uri(request, provider_id)
         )
     except OAuthError as exc:
         raise api_error(status.HTTP_502_BAD_GATEWAY, exc) from None
-    return RedirectResponse(url, status_code=302)
+    response = RedirectResponse(url, status_code=302)
+    set_oauth_state_cookie(response, browser_token, request=request)
+    return response
 
 
 @router.get("/{provider_id}/callback")
@@ -168,15 +181,21 @@ async def oauth_callback(
     state = request.query_params.get("state")
     if not code or not state:
         limiter.fail(key)
-        return _error_redirect("missing code or state")
+        return _cleared(_error_redirect("missing code or state"))
     try:
         saved = consume_state(container.cache, state)
     except OAuthError:
         limiter.fail(key)
-        return _error_redirect("invalid or expired state")
+        return _cleared(_error_redirect("invalid or expired state"))
     if saved.get("provider") != provider_id:
         limiter.fail(key)
-        return _error_redirect("invalid or expired state")
+        return _cleared(_error_redirect("invalid or expired state"))
+    supplied = request.cookies.get(OAUTH_STATE_COOKIE_NAME)
+    if not supplied or not secrets.compare_digest(
+        supplied.encode(), saved["browser_token"].encode()
+    ):
+        limiter.fail(key)
+        return _cleared(_error_redirect("invalid or expired state"))
     redirect_uri = saved.get("redirect_uri") or _redirect_uri(request, provider_id)
     identity: dict | None = None
     restriction_reason: str | None = None
@@ -194,7 +213,13 @@ async def oauth_callback(
         )
         claims = None
         if tokens.get("id_token"):
-            claims = await claims_from_id_token(provider, doc, tokens["id_token"], container.cache)
+            claims = await claims_from_id_token(
+                provider,
+                doc,
+                tokens["id_token"],
+                container.cache,
+                expected_nonce=saved["nonce"],
+            )
             # A provider that sent an id_token and whose token was refused has
             # failed the issuer pin; the userinfo response is not a fallback for
             # it. Providers with no id_token (GitHub) never reach this.
@@ -249,7 +274,7 @@ async def oauth_callback(
                 identity=identity,
             )
         limiter.fail(key)
-        return _error_redirect("sign-in failed")
+        return _cleared(_error_redirect("sign-in failed"))
     service = AuthService(db, container.bus)
     try:
         user = await service.upsert_oauth_user(
@@ -286,7 +311,7 @@ async def oauth_callback(
                 identity=identity,
             )
         limiter.fail(key)
-        return _error_redirect("registration is disabled")
+        return _cleared(_error_redirect("registration is disabled"))
     # Capture the id before the join: a failed join rolls back and expires
     # every loaded instance, so reading user.id afterwards would lazy-load.
     known_user_id = str(user.id)
@@ -310,7 +335,7 @@ async def oauth_callback(
             user_id=known_user_id,
         )
         limiter.fail(key)
-        return _error_redirect("sign-in failed")
+        return _cleared(_error_redirect("sign-in failed"))
     if user.totp_enabled:
         # Passwordless SSO still honors 2FA: park the user id behind the
         # one-time code and let the frontend complete the challenge.
@@ -319,7 +344,7 @@ async def oauth_callback(
             CODE_TTL_HINT + one_time,
             {"type": "2fa", "user_id": user.id},
         )
-        return RedirectResponse(_frontend_callback(one_time), status_code=302)
+        return _cleared(RedirectResponse(_frontend_callback(one_time), status_code=302))
     try:
         pair = await service.issue_tokens(
             user, ip_address=_client_ip(request), user_agent=_user_agent(request)
@@ -336,13 +361,13 @@ async def oauth_callback(
             user_id=known_user_id,
         )
         limiter.fail(key)
-        return _error_redirect("sign-in failed")
+        return _cleared(_error_redirect("sign-in failed"))
     one_time = secrets.token_urlsafe(32)
     container.cache.set(
         CODE_TTL_HINT + one_time,
         {"type": "tokens", "access_token": pair.access_token, "refresh_token": pair.refresh_token},
     )
-    return RedirectResponse(_frontend_callback(one_time), status_code=302)
+    return _cleared(RedirectResponse(_frontend_callback(one_time), status_code=302))
 
 
 @router.post("/token")

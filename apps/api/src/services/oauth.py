@@ -332,7 +332,7 @@ def _pkce_pair() -> tuple[str, str]:
 
 def build_authorize_url(
     provider: ProviderConfig, doc: dict[str, Any], cache: TtlCache, redirect_uri: str
-) -> str:
+) -> tuple[str, str]:
     endpoint = doc.get("authorization_endpoint") or provider.authorize_url
     if not endpoint:
         raise OAuthError(
@@ -341,9 +341,17 @@ def build_authorize_url(
         )
     state = secrets.token_urlsafe(32)
     verifier, challenge = _pkce_pair()
+    nonce = secrets.token_urlsafe(32)
+    browser_token = secrets.token_urlsafe(32)
     cache.set(
         STATE_TTL_HINT + state,
-        {"provider": provider.id, "redirect_uri": redirect_uri, "code_verifier": verifier},
+        {
+            "provider": provider.id,
+            "redirect_uri": redirect_uri,
+            "code_verifier": verifier,
+            "nonce": nonce,
+            "browser_token": browser_token,
+        },
     )
     params = httpx.QueryParams(
         {
@@ -354,9 +362,10 @@ def build_authorize_url(
             "state": state,
             "code_challenge": challenge,
             "code_challenge_method": "S256",
+            "nonce": nonce,
         }
     )
-    return f"{endpoint}?{params}"
+    return f"{endpoint}?{params}", browser_token
 
 
 def consume_state(cache: TtlCache, state: str) -> dict[str, Any]:
@@ -365,7 +374,13 @@ def consume_state(cache: TtlCache, state: str) -> dict[str, Any]:
         raise OAuthError("invalid or expired state", code="oauth_state_invalid")
     # Single-use: drop so a replayed callback cannot mint another code.
     cache.delete(STATE_TTL_HINT + state)
-    if not isinstance(entry, dict) or not entry.get("provider") or not entry.get("code_verifier"):
+    if (
+        not isinstance(entry, dict)
+        or not entry.get("provider")
+        or not entry.get("code_verifier")
+        or not entry.get("nonce")
+        or not entry.get("browser_token")
+    ):
         raise OAuthError("invalid or expired state", code="oauth_state_invalid")
     return entry
 
@@ -534,7 +549,12 @@ def _signing_key(jwks_doc: dict[str, Any], id_token: str) -> jwt.PyJWK | None:
 
 
 async def claims_from_id_token(
-    provider: ProviderConfig, doc: dict[str, Any], id_token: str, cache: TtlCache
+    provider: ProviderConfig,
+    doc: dict[str, Any],
+    id_token: str,
+    cache: TtlCache,
+    *,
+    expected_nonce: str | None = None,
 ) -> dict[str, Any] | None:
     """Verify the id_token signature via JWKS; None when unverifiable."""
     # The operator's configured issuer is the pin; the discovery document only
@@ -603,6 +623,9 @@ async def claims_from_id_token(
         )
         if issuer and _norm_issuer(claims["iss"]) != issuer:
             raise jwt.InvalidIssuerError("Issuer does not match")
+        if expected_nonce is not None and claims.get("nonce") != expected_nonce:
+            logger.warning("id_token nonce mismatch for provider %s", provider.id)
+            return None
         return claims
 
     except (OAuthError, jwt.PyJWTError) as exc:
