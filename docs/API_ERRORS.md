@@ -116,6 +116,7 @@ Used when an error is raised without a specific code.
 | `member_cannot_remove_self` | A member cannot remove themselves. |
 | `member_cannot_suspend_self` | A member cannot suspend themselves. |
 | `member_not_found` | The member does not exist in this workspace. |
+| `member_not_designatable` | The member cannot be designated a support user in their current state (HTTP 409). |
 | `member_not_suspendable` | The member cannot be suspended in their current state. |
 | `member_not_suspended` | The member is not suspended. |
 | `message_attachments_too_many` | The message references more than 10 attachments (HTTP 422). |

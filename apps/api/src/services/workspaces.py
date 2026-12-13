@@ -772,6 +772,40 @@ class WorkspaceService:
         )
         return member
 
+    async def set_support_designation(
+        self,
+        workspace_id: str,
+        member_id: str,
+        designated: bool,
+        *,
+        actor: User,
+        ip_address: str | None = None,
+    ) -> WorkspaceMember:
+        await self._require_active_member(workspace_id, actor)
+        member = await self._session.get(WorkspaceMember, member_id)
+        if member is None or member.workspace_id != workspace_id:
+            raise WorkspaceError("member not found in workspace", code="member_not_found")
+        if designated and member.status not in ACTIVE_MEMBERSHIP_STATUSES:
+            raise WorkspaceConflict(
+                "only an active member can be designated a support user",
+                code="member_not_designatable",
+            )
+        if bool(member.is_support_user) == designated:
+            return member
+        member.is_support_user = designated
+        await self._session.commit()
+        await publish_audit(
+            self._bus,
+            workspace_id=workspace_id,
+            resource_type="member",
+            resource_id=member.id,
+            action="member.support_designated" if designated else "member.support_undesignated",
+            actor_user_id=actor.id,
+            details={"user_id": member.user_id, "is_support_user": designated},
+            ip_address=ip_address,
+        )
+        return member
+
     async def transfer_ownership(
         self,
         workspace_id: str,
