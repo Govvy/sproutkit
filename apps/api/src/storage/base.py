@@ -31,6 +31,7 @@ DOWNLOAD_PATH = "/api/v1/storage/download"
 class StorageDriver(StrEnum):
     LOCAL = "local"
     MEMORY = "memory"
+    S3 = "s3"
 
 
 class StorageError(Exception):
@@ -234,6 +235,13 @@ class StorageAdapter(ABC):
     @abstractmethod
     async def copy(self, source_key: str, destination_key: str) -> StoredObject:
         """Copy an object, replacing the destination when present."""
+
+    async def ready(self) -> bool:
+        """Whether the backend is usable; drivers that can fail at
+        runtime (service-backed ones) override this. Incomplete
+        configuration fails at build time instead, so no adapter exists
+        to ask."""
+        return True
 
     async def _head_effective(self, effective_key: str) -> StoredObject:
         """Metadata for an already-prefixed key (signed-download route only).

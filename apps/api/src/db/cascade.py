@@ -25,6 +25,7 @@ from src.models.conversation import (
 from src.models.core import Invitation, Notification
 from src.models.jobs import JobDefinition, JobLogEntry, JobRun
 from src.models.secret import StoredSecret
+from src.models.stored_file import StoredFile
 from src.models.webhook import WebhookDelivery, WebhookSubscription
 from src.models.workspace import Role, WorkspaceMember
 
@@ -32,6 +33,7 @@ WORKSPACE_CASCADE = (
     ApiKey,
     Invitation,
     StoredSecret,
+    StoredFile,
     Notification,
     WebhookDelivery,
     WebhookSubscription,

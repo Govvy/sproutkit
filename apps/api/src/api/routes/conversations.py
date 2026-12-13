@@ -30,6 +30,13 @@ from src.services.conversations import (
     ConversationForbidden,
     ConversationNotFound,
     ConversationService,
+    MessageAttachmentsTooMany,
+)
+from src.services.stored_files import (
+    StoredFileConflict,
+    StoredFileNotFound,
+    StoredFileTooLarge,
+    StoredFileTypeNotAllowed,
 )
 
 logger = logging.getLogger(__name__)
@@ -396,8 +403,19 @@ async def send_message(
             sender=user,
             body=body.body,
             mentioned_user_ids=body.mentioned_user_ids,
+            attachment_file_ids=body.attachment_file_ids,
             ip_address=request.client.host if request.client else None,
         )
+    except MessageAttachmentsTooMany as exc:
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
+    except StoredFileNotFound as exc:
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
+    except StoredFileConflict as exc:
+        raise api_error(status.HTTP_409_CONFLICT, exc) from None
+    except StoredFileTypeNotAllowed as exc:
+        raise api_error(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, exc) from None
+    except StoredFileTooLarge as exc:
+        raise api_error(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, exc) from None
     except ConversationForbidden as exc:
         raise api_error(status.HTTP_403_FORBIDDEN, exc) from None
     except ConversationNotFound as exc:

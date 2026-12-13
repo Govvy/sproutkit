@@ -220,10 +220,13 @@ export function InboxPage() {
   }, [identity]);
 
   // Mentionable people, read straight from the active workspace's members.
-  // This array is the container the `@` picker iterates.
+  // This array is the container the `@` picker iterates. A caller without
+  // `member:read` still gets the 403 server-side, but the picker just stays
+  // empty, so the query raises no toast (#2004).
   const { result: membersResult } = useWorkspaceList<Member>({
     resource: "members",
     pagination: { pageSize: 100 },
+    errorNotification: false,
     queryOptions: { enabled: tab === "messages" && !!selectedConvId },
   });
   const mentionTargets: MentionTarget[] = useMemo(
