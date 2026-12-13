@@ -22,16 +22,14 @@ const signIn = async (page: Page) => {
 
 test.describe("sign-in return-to", () => {
   test("a deep link denied by the guard is recorded and replayed after sign-in", async ({ page }) => {
-    const api = await mockApi(page, { signedIn: false });
+    await mockApi(page, { signedIn: false });
     await page.goto("/api-keys?page=2");
 
     await path(page).toBe("/login");
     expect(await returnTo(page)).toBe("/api-keys?page=2");
 
-    // The sign-in round trip starts signed out and ends signed in, so flip the
-    // mock before submitting or the follow-up /auth/me answers 401 and the
-    // interceptor bounces back to /login.
-    api.signIn();
+    // mockApi establishes the session on POST /auth/login, so the follow-up
+    // /auth/me is authenticated without flipping the mock before submitting.
     await signIn(page);
 
     await page.waitForURL(/\/api-keys/);
@@ -43,12 +41,11 @@ test.describe("sign-in return-to", () => {
   });
 
   test("a pending invitation outranks a recorded destination", async ({ page }) => {
-    const api = await mockApi(page, { signedIn: false });
+    await mockApi(page, { signedIn: false });
     await page.goto("/api-keys?page=2");
     await path(page).toBe("/login");
     await page.evaluate(() => window.localStorage.setItem("tf_pending_invitation", "inv-token"));
 
-    api.signIn();
     await signIn(page);
 
     await page.waitForURL(/\/invitations\/accept/);
@@ -70,13 +67,12 @@ test.describe("sign-in return-to", () => {
     "/\revil.example/x",
   ]) {
     test(`a destination that only looks relative is dropped: ${JSON.stringify(dest)}`, async ({ page }) => {
-      const api = await mockApi(page, { signedIn: false });
+      await mockApi(page, { signedIn: false });
       await page.goto("/api-keys?page=2");
       await path(page).toBe("/login");
       const appOrigin = origin(page);
       await page.evaluate((d) => window.localStorage.setItem("tf_return_to", d), dest);
 
-      api.signIn();
       await signIn(page);
 
       // One assertion on the full href pins origin and pathname together.
@@ -86,7 +82,7 @@ test.describe("sign-in return-to", () => {
   }
 
   test("signing in converges on the destination instead of looping", async ({ page }) => {
-    const api = await mockApi(page, { signedIn: false });
+    await mockApi(page, { signedIn: false });
     const navs: string[] = [];
     page.on("framenavigated", (frame) => {
       if (frame === page.mainFrame()) navs.push(frame.url());
@@ -94,7 +90,6 @@ test.describe("sign-in return-to", () => {
 
     await page.goto("/api-keys?page=2");
     await path(page).toBe("/login");
-    api.signIn();
     await signIn(page);
     await page.waitForURL(/\/api-keys/);
     const settled = page.url();
@@ -120,7 +115,7 @@ test.describe("sign-in return-to", () => {
   });
 
   test("a 401 mid-session records the current page and replays it after sign-in", async ({ page }) => {
-    const api = await mockApi(page, { signedIn: true, revokeOn: ["/api-keys"] });
+    await mockApi(page, { signedIn: true, revokeOn: ["/api-keys"] });
     await page.goto("/api-keys?page=2");
 
     // The revoked session signs the user out with a hard navigation, which a
@@ -128,7 +123,8 @@ test.describe("sign-in return-to", () => {
     await path(page).toBe("/login");
     expect(await returnTo(page)).toBe("/api-keys?page=2");
 
-    api.signIn();
+    // The form submit establishes the session on POST /auth/login; flipping
+    // the mock earlier would let the /login re-check restore it first.
     await signIn(page);
 
     await page.waitForURL(/\/api-keys/);
