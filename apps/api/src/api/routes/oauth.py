@@ -21,6 +21,7 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.deps import get_container
+from src.api.errors import ApiError, api_error
 from src.api.routes.auth import (
     _client_ip,
     _join_single_workspace_best_effort,
@@ -93,14 +94,14 @@ async def oauth_authorize(provider_id: str, request: Request):
     try:
         provider = get_provider(provider_id)
     except OAuthError as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
     try:
         doc = await _discovery(provider, container.cache)
         url = build_authorize_url(
             provider, doc, container.cache, _redirect_uri(request, provider_id)
         )
     except OAuthError as exc:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from None
+        raise api_error(status.HTTP_502_BAD_GATEWAY, exc) from None
     return RedirectResponse(url, status_code=302)
 
 
@@ -221,10 +222,14 @@ async def oauth_token(
     container = get_container(request)
     entry = container.cache.get(CODE_TTL_HINT + body.code)
     if entry is None:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid or expired code")
+        raise ApiError(
+            status.HTTP_400_BAD_REQUEST, "invalid or expired code", code="oauth_code_invalid"
+        )
     container.cache.delete(CODE_TTL_HINT + body.code)
     if not isinstance(entry, dict):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid or expired code")
+        raise ApiError(
+            status.HTTP_400_BAD_REQUEST, "invalid or expired code", code="oauth_code_invalid"
+        )
     if entry.get("type") == "2fa":
         from src.services.two_factor import TwoFactorService
 

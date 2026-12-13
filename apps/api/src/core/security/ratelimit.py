@@ -35,7 +35,9 @@ import threading
 import time
 from collections import deque
 
-from fastapi import HTTPException, status
+from fastapi import status
+
+from src.api.errors import ApiError
 
 
 class SlidingWindowLimiter:
@@ -80,9 +82,10 @@ class SlidingWindowLimiter:
             locked_until = self._locked_until.get(key)
             if locked_until is not None:
                 if locked_until > now:
-                    raise HTTPException(
+                    raise ApiError(
                         status.HTTP_429_TOO_MANY_REQUESTS,
                         "too many attempts, try again later",
+                        code="rate_limited",
                         headers={"Retry-After": str(int(locked_until - now) + 1)},
                     )
                 del self._locked_until[key]
@@ -94,9 +97,10 @@ class SlidingWindowLimiter:
                     retry_after = self.lockout_seconds
                 else:
                     retry_after = int(hits[0] + self.window_seconds - now) + 1
-                raise HTTPException(
+                raise ApiError(
                     status.HTTP_429_TOO_MANY_REQUESTS,
                     "too many attempts, try again later",
+                    code="rate_limited",
                     headers={"Retry-After": str(retry_after)},
                 )
 

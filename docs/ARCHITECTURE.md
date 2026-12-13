@@ -1,8 +1,8 @@
-# SaaS Template — Architecture
+# SproutKit — Architecture
 
 ## 1. Purpose
 
-A production-oriented multi-tenant SaaS template: a FastAPI + SQLAlchemy
+SproutKit is a production-oriented multi-tenant starter: a FastAPI + SQLAlchemy
 backend and a Refine.dev (React) frontend, covering the cross-cutting concerns
 every SaaS product needs — auth, workspaces, RBAC, invitations, API keys,
 notifications, an event bus, scheduled jobs and a WebSocket realtime layer —
@@ -42,7 +42,9 @@ User ──< WorkspaceMember >── Workspace (slug, name)
 
 - **Workspace** — the tenancy boundary. Every workspace-scoped request carries
   `X-Workspace-ID`; all resources (members, roles, invitations, API keys, job
-  definitions) hang off it.
+  definitions) hang off it. `default_locale` (nullable, one of
+  `SUPPORTED_LOCALES` in `apps/api/src/core/locales.py`) is the workspace's
+  default language, set through `PATCH /workspaces/{id}` (`workspace:update`).
 - **Role / WorkspaceMember** — first-class roles hold a permission set
   (`<resource>:<action>` strings); members map users to a role in a workspace.
   Default system roles: `owner` (everything), `admin`, `editor`, `viewer`.
@@ -132,7 +134,7 @@ From that boundary on every key gets a fresh monthly budget, so a key that had
 
 ```
 events/subjects.py     subject constants (workspaces.*, apikeys.*, audit.*, notifications.*, jobs.*)
-events/bus.py          EventBus ABC: publish, subscribe, start, stop
+events/bus.py          EventBus ABC: publish, subscribe(name=), start, stop
 events/inprocess.py    InProcessEventBus  (dev: asyncio in-process)
 events/nats.py         NatsEventBus       (prod: NATS JetStream, streams + durable consumers)
 workflows/*.py         subscribers orchestrated by a small WorkflowRegistry
@@ -151,18 +153,29 @@ workflows/*.py         subscribers orchestrated by a small WorkflowRegistry
   dispatcher loop CAS-claims due rows and POSTs them HMAC-signed, with
   backoff retry. See `docs/WEBHOOKS.md`.
 - `NatsEventBus` uses JetStream:
-  - One workqueue stream (`SAAS_TEMPLATE`) with subjects `workspaces.>`,
-    `apikeys.>`, `audit.>`; durable consumers are **shared by name across
-    replicas** — the server load-balances delivery (queue-group semantics
-    without explicit bindings, which workqueue streams reject).
+  - One stream (`SPROUTKIT`, limits retention) with subjects `workspaces.>`,
+    `apikeys.>`, `audit.>`, `jobs.>`, `conversations.>` plus every durable
+    subject a workflow registers (for example an adopter's `demo.ping`). The
+    subject set is reconciled on every start: stored subjects are kept, so
+    replicas that register different subjects do not remove each other's.
+    If two replicas start at the same moment with different sets, one update
+    can be lost until that replica starts again.
+  - Messages are kept for 7 days, acked or not. There is no count or size
+    bound, so storage volume is the only other limit; operators size the
+    NATS volume for 7 days of event traffic. A handler that fails for longer
+    than 7 days loses the events that expire.
+  - Each handler is its own durable consumer, `st-<subject>--<handler name>`,
+    **shared by name across replicas** (queue-group semantics). Several
+    handlers on one subject each receive every event. A handler added to an
+    existing stream receives only events published after it was added; on a
+    stream created by the same start it receives everything from the start.
   - Handlers ack after success / nack on failure (redelivery, bounded by
     `max_deliver`). Publishes issued before the bus connects are buffered and
     flushed on start.
   - Durable subscriptions on transient subjects are rejected (a durable
     consumer there would never receive anything and would silently accumulate).
-  - Deploy upgrades can strand stale consumers (workqueue streams allow one
-    consumer per filter subject); the bus detects this and recovers by
-    removing consumers bound to the subject before retrying.
+  - A work-queue stream left from an older build makes `start()` fail with a
+    pointer to `docs/UPGRADING.md` section 6; it is not converted.
   - **Realtime fan-out** (WS push) uses core NATS pub/sub instead: every API
     replica receives the event and pushes to its local WebSocket sessions, so
     the push reaches the user regardless of which replica holds their socket.
@@ -170,7 +183,7 @@ workflows/*.py         subscribers orchestrated by a small WorkflowRegistry
 
 ### Event contract (`src/events/subjects.py`)
 
-Durable subjects (persisted, one workflow per subject, load-balanced):
+Durable subjects (persisted; each handler receives every event once, load-balanced across replicas):
 
 | Subject | Workflow |
 | --- | --- |
@@ -247,7 +260,7 @@ that pass neither `default_sort` nor a client sort still emit no `ORDER BY`.
 
 - **Dev**: docker-compose → postgres + nats; run `make api` / `make web` from terminal
 - **Container**: `infra/docker/` (multi-stage Dockerfiles)
-- **Kubernetes**: `infra/helm/saas-template` (api, web, postgres optional, nats optional, ingress, secrets)
+- **Kubernetes**: `infra/helm/sproutkit` (api, web, postgres optional, nats optional, ingress, secrets)
 - **Cloud**: `infra/terraform/` example — AWS EKS + RDS + NATS on EKS via Helm
   (same chart used for GCP GKE / Azure AKS)
 - All services 12-factor: config via env, structured logs, `/healthz` + `/readyz`

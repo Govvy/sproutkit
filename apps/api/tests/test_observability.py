@@ -155,3 +155,8 @@ async def test_retention_cleanup_job_registered_and_runs(app_client, monkeypatch
     async with SessionFactory() as session:
         remaining = (await session.execute(select(Notification.title))).scalars().all()
     assert remaining == ["old-unacked"]
+
+
+async def test_responses_carry_noindex_header(app_client):
+    resp = await app_client.get("/api/v1/healthz")
+    assert resp.headers["X-Robots-Tag"] == "noindex, nofollow"

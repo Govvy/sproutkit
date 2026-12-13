@@ -1,0 +1,18 @@
+{
+  "not_found": {
+    "title": "Page not found",
+    "description": "The page you are looking for does not exist or was moved.",
+    "back_to_dashboard": "Back to dashboard",
+    "go_back": "Go back"
+  },
+  "inbox": {
+    "support_tab": "Support",
+    "support_no_users": "No support users are available yet.",
+    "support_no_conversations": "No support conversations yet.",
+    "support_no_archived_conversations": "No archived support conversations.",
+    "support_compose_description": "Start a conversation with a support user. Markdown supported.",
+    "support_compose_recipient_hint": "Select exactly one support user.",
+    "support_compose_exactly_one_recipient": "Select exactly one support user",
+    "support_compose_no_recipients": "No support users available."
+  }
+}

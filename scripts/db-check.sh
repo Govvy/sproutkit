@@ -10,6 +10,10 @@
 #      head (`project_versions/`, branch label `project`). Anything else —
 #      one head, three or more, a missing label — fails (catches two template
 #      revisions branching off the same parent, and a lost branch label).
+#      The same check fails when a template revision names a project revision
+#      in `down_revision` or `depends_on`; a project revision may depend on a
+#      template one, never the reverse (TEMPLATE_VERSIONS_DIR and
+#      PROJECT_VERSIONS_DIR override the directories, for the self-test).
 #   2. Migrates a scratch DB to both heads, then runs
 #      `alembic revision --autogenerate` — the generated file must contain no
 #      `op.*` calls (catches "changed models, forgot migration").
@@ -49,6 +53,44 @@ if [ "$HEAD_COUNT" -ne 2 ] || [ "$TEMPLATE_HEADS" -ne 1 ] || [ "$PROJECT_HEADS" 
   echo "$HEADS"
   exit 1
 fi
+python3 - "${TEMPLATE_VERSIONS_DIR:-alembic/versions}" "${PROJECT_VERSIONS_DIR:-alembic/project_versions}" <<'PY'
+import ast
+import pathlib
+import sys
+
+
+IDENTIFIERS = {"revision", "down_revision", "depends_on"}
+
+
+def parse(directory):
+    revisions = {}
+    for path in sorted(pathlib.Path(directory).glob("*.py")):
+        fields = {}
+        for node in ast.parse(path.read_text()).body:
+            if isinstance(node, ast.AnnAssign | ast.Assign):
+                target = node.target if isinstance(node, ast.AnnAssign) else node.targets[0]
+                if isinstance(target, ast.Name) and target.id in IDENTIFIERS and node.value is not None:
+                    fields[target.id] = ast.literal_eval(node.value)
+        parents = []
+        for key in ("down_revision", "depends_on"):
+            value = fields.get(key)
+            parents += [value] if isinstance(value, str) else list(value or ())
+        revisions[fields["revision"]] = (path, parents)
+    return revisions
+
+
+template, project = parse(sys.argv[1]), parse(sys.argv[2])
+bad = [
+    f"    {path}: revision {rev} depends on project revision {parent}"
+    for rev, (path, parents) in template.items()
+    for parent in parents
+    if parent in project
+]
+if bad:
+    print("FAIL: a template revision must not depend on a project revision:")
+    print("\n".join(bad))
+    sys.exit(1)
+PY
 echo "    ok: template + project"
 
 echo "==> migrating scratch DB to both heads"
@@ -97,6 +139,11 @@ from src.db.embedded import embedded_uri
 EXPECTED = {
     "refresh_tokens": {"ck_refresh_tokens_revoke_reason"},
     "workspace_members": {"ck_workspace_members_status"},
+    "stored_files": {
+        "ck_stored_files_status",
+        "ck_stored_files_owner_ref",
+        "ck_stored_files_ready_metadata",
+    },
 }
 
 

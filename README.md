@@ -1,8 +1,21 @@
-# SaaS Template
+# SproutKit
 
-A production-oriented multi-tenant SaaS starter: FastAPI + SQLAlchemy backend
-and a Refine.dev (React) frontend, with workspaces, RBAC, invitations, API
-keys, notifications, an event bus and framework-level scheduled jobs.
+<img src="apps/web/public/sproutkit-mascot.png" alt="SproutKit mascot" width="240" />
+
+A production-ready foundation for building products: a FastAPI + SQLAlchemy
+backend and a Refine.dev (React) frontend, with workspaces, RBAC, invitations,
+API keys, notifications, an event bus and framework-level scheduled jobs.
+
+- **A solid foundation** — a tested, multi-tenant base you can adopt and grow
+  into your own product, not a barebones starter.
+- **Modular building blocks** — auth, workspaces, RBAC, invitations, API
+  keys, notifications, events and scheduled jobs, each behind a stable seam.
+- **Ready-to-use infrastructure** — embedded-Postgres dev stack, Docker
+  images, a Helm chart and Terraform for production-like deploys.
+- **Developer-focused, but approachable** — `make dev` runs the whole stack
+  from the terminal; the docs explain every subsystem.
+- **AI-agent friendly** — `AGENTS.md`, area maps and documented conventions
+  (`docs/architecture/CONVENTIONS.md`) so agents can work in the repo safely.
 
 - **apps/api** — FastAPI backend (auth, workspaces, members, roles, invitations, API keys, notifications, scheduled jobs, events, WebSocket)
 - **apps/web** — Refine.dev + Ant Design frontend
@@ -32,7 +45,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
 ## Quick start (development — all terminal, no docker)
 
 The dev stack is self-contained: the API embeds PostgreSQL (via `pgserver`,
-real Postgres 16 binaries, data in `~/.local/share/saas-template/pgdata`) and
+real Postgres 16 binaries, data in `~/.local/share/sproutkit/pgdata`) and
 consumes events asynchronously in-process. Switching to NATS JetStream is a
 single env var swap (`EVENT_BUS_DRIVER=nats`).
 

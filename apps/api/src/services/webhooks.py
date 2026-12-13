@@ -27,6 +27,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.dates import ensure_utc, iso_or_none, now_utc
+from src.core.errors import CodedError
 from src.events.bus import EventBus
 from src.events.webhook_events import webhook_event_for_subject, webhook_event_names
 from src.models.webhook import WebhookDelivery, WebhookDeliveryStatus, WebhookSubscription
@@ -83,18 +84,18 @@ def validate_url(url: str, *, allow_private: bool = False) -> str:
     from src.settings import settings
 
     if len(url) > MAX_URL_LENGTH:
-        raise WebhookError(f"url exceeds {MAX_URL_LENGTH} characters")
+        raise WebhookError(f"url exceeds {MAX_URL_LENGTH} characters", code="webhook_url_too_long")
     try:
         parsed = urllib.parse.urlparse(url)
     except ValueError as exc:
-        raise WebhookError(f"invalid url: {exc}") from None
+        raise WebhookError(f"invalid url: {exc}", code="webhook_url_invalid") from None
     if parsed.scheme not in ("http", "https"):
-        raise WebhookError("url must use http or https")
+        raise WebhookError("url must use http or https", code="webhook_url_scheme_invalid")
     if settings.environment == "production" and parsed.scheme != "https":
-        raise WebhookError("url must use https in production")
+        raise WebhookError("url must use https in production", code="webhook_url_https_required")
     host = parsed.hostname or ""
     if not host:
-        raise WebhookError("url must include a host")
+        raise WebhookError("url must include a host", code="webhook_url_host_required")
     if not allow_private:
         try:
             addr = ipaddress.ip_address(host)
@@ -103,7 +104,9 @@ def validate_url(url: str, *, allow_private: bool = False) -> str:
             lowered = host.lower()
             blocked = lowered in ("localhost",) or lowered.endswith((".local", ".internal"))
         if blocked:
-            raise WebhookError("url targets a private or loopback address")
+            raise WebhookError(
+                "url targets a private or loopback address", code="webhook_url_private_address"
+            )
     return url
 
 
@@ -111,12 +114,14 @@ def validate_events(events: list[str]) -> list[str]:
     known = set(webhook_event_names())
     unknown = [e for e in events if e not in known]
     if unknown:
-        raise WebhookError(f"unknown event types: {', '.join(unknown)}")
+        raise WebhookError(
+            f"unknown event types: {', '.join(unknown)}", code="webhook_event_unknown"
+        )
     return sorted(set(events))
 
 
-class WebhookError(Exception):
-    pass
+class WebhookError(CodedError):
+    code = "webhook_error"
 
 
 def subscription_to_dict(s: WebhookSubscription) -> dict:
@@ -164,10 +169,10 @@ class WebhookService:
         try:
             uuid.UUID(subscription_id)
         except ValueError:
-            raise WebhookError("webhook subscription not found") from None
+            raise WebhookError("webhook subscription not found", code="webhook_not_found") from None
         sub = await self._session.get(WebhookSubscription, subscription_id)
         if sub is None or sub.workspace_id != workspace_id:
-            raise WebhookError("webhook subscription not found")
+            raise WebhookError("webhook subscription not found", code="webhook_not_found")
         return sub
 
     async def list_subscriptions(self, workspace_id: str) -> list[WebhookSubscription]:
@@ -267,10 +272,12 @@ class WebhookService:
         try:
             uuid.UUID(delivery_id)
         except ValueError:
-            raise WebhookError("webhook delivery not found") from None
+            raise WebhookError(
+                "webhook delivery not found", code="webhook_delivery_not_found"
+            ) from None
         delivery = await self._session.get(WebhookDelivery, delivery_id)
         if delivery is None or delivery.workspace_id != workspace_id:
-            raise WebhookError("webhook delivery not found")
+            raise WebhookError("webhook delivery not found", code="webhook_delivery_not_found")
         return delivery
 
     async def redeliver(self, workspace_id: str, delivery_id: str) -> WebhookDelivery:

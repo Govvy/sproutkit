@@ -63,6 +63,7 @@ import { NotificationCenter } from "./NotificationCenter";
 import { PendingInvitationsBadge } from "./PendingInvitations";
 import { projectMenuItems } from "../project";
 import { cn } from "@/lib/utils";
+import { resolveAppName } from "@/lib/appName";
 import type { Identity } from "../types";
 import { getDisplayName } from "../types";
 
@@ -101,7 +102,7 @@ const SIDEBAR_GROUPS: {
     position: "primary",
     items: [
       { id: "sample-page", to: "#", label: "Sample page", icon: FileText, permission: null },
-      { id: "support", to: "#", label: "Support", icon: LifeBuoy, permission: null },
+      { id: "support", to: "/inbox?tab=support", label: "Support", icon: LifeBuoy, permission: null },
     ],
   },
   {
@@ -119,7 +120,20 @@ function SidebarNav() {
   const can = (p: string | null) =>
     p === null || permissions.includes("*") || permissions.includes(p);
   const activeKey = `/${location.pathname.split("/")[1] || ""}`;
-  const isActive = (key: string) => (key === "/" ? location.pathname === "/" : activeKey === key);
+  const isActive = (key: string) => {
+    const [toPath, toQuery] = key.split("?");
+    if (toPath === "/") return location.pathname === "/";
+    if (activeKey !== toPath) return false;
+    const actual = new URLSearchParams(location.search);
+    if (!toQuery) {
+      // The plain Inbox entry owns /inbox itself: ?tab=support belongs to
+      // the Support entry. Any other tab (notifications, or an unknown
+      // value that InboxPage rolls back to Messages) keeps Inbox active (N1).
+      if (toPath !== "/inbox") return true;
+      return actual.get("tab") !== "support";
+    }
+    return [...new URLSearchParams(toQuery)].every(([name, value]) => actual.get(name) === value);
+  };
 
   const { result: convUnreadResult } = useWorkspaceCustom<{ count: number; unread_conversations: number }>({
     url: "conversations/unread-count",
@@ -383,13 +397,13 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
         <SidebarHeader>
           <div className="flex items-center gap-2 px-2 py-1 group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:gap-0 group-data-[collapsible=icon]:px-0">
             <img
-              src="/logo.svg"
-              alt="SaaS Template"
+              src="/sproutkit-logo.svg"
+              alt={resolveAppName(import.meta.env?.VITE_APP_NAME)}
               className="mx-auto w-[70%] shrink-0 group-data-[collapsible=icon]:hidden"
             />
             <img
-              src="/favicon.svg"
-              alt="SaaS Template"
+              src="/sproutkit-icon.svg"
+              alt={resolveAppName(import.meta.env?.VITE_APP_NAME)}
               className="hidden w-auto max-w-8 shrink-0 group-data-[collapsible=icon]:block"
             />
           </div>

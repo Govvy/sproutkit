@@ -119,7 +119,7 @@ export function LoginPage() {
     <div className="bg-background flex min-h-screen items-center justify-center p-4">
       <Card className="w-full max-w-sm">
         <CardHeader className="text-center">
-          <img src="/logo.svg" alt="SaaS Template" className="mx-auto mb-2 w-48" />
+          <img src="/sproutkit-logo.svg" alt={import.meta.env.VITE_APP_NAME} className="mx-auto mb-2 w-48" />
           <CardDescription>Sign in to your account</CardDescription>
           {passwordChanged && (
             <Badge variant="success" className="mt-2 w-fit self-center bg-green-800 hover:bg-green-900">

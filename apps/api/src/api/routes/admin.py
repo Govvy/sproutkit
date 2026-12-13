@@ -14,12 +14,13 @@ from __future__ import annotations
 import logging
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.crud import CREATED_DESC, InvalidQuery, apply_query, parse_query
 from src.api.deps import get_container, require_superuser, uuid_or_404
+from src.api.errors import ApiError, api_error
 from src.core.dates import iso_or_none
 from src.db.session import get_db
 from src.events.publisher import publish_audit
@@ -80,7 +81,7 @@ async def list_users(
             default_sort=CREATED_DESC,
         )
     except InvalidQuery as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
     for term in searches:
         like = f"%{escape_like(term)}%"
         stmt = stmt.where(
@@ -105,7 +106,7 @@ async def get_user(
 ):
     user = await db.get(User, uuid_or_404(user_id, "user"))
     if user is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "user not found")
+        raise ApiError(status.HTTP_404_NOT_FOUND, "user not found", code="user_not_found")
     stmt = (
         select(Workspace, Role)
         .join(WorkspaceMember, WorkspaceMember.workspace_id == Workspace.id)
@@ -131,9 +132,13 @@ async def update_user(
 ):
     user = await db.get(User, uuid_or_404(user_id, "user"))
     if user is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "user not found")
+        raise ApiError(status.HTTP_404_NOT_FOUND, "user not found", code="user_not_found")
     if user.id == admin.id and body.is_active is False:
-        raise HTTPException(status.HTTP_409_CONFLICT, "cannot disable your own account")
+        raise ApiError(
+            status.HTTP_409_CONFLICT,
+            "cannot disable your own account",
+            code="user_cannot_disable_self",
+        )
     user.is_active = body.is_active
     await db.commit()
     action = "user.enabled" if body.is_active else "user.disabled"
@@ -169,7 +174,7 @@ async def list_all_workspaces(
             default_sort=CREATED_DESC,
         )
     except InvalidQuery as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
     count = await db.execute(select(func.count()).select_from(stmt.order_by(None).subquery()))
     total = count.scalar_one()
     stmt = stmt.offset(spec.offset).limit(spec.limit)
@@ -198,7 +203,7 @@ async def update_workspace_flags(
 ):
     workspace = await db.get(Workspace, workspace_id)
     if workspace is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "workspace not found")
+        raise ApiError(status.HTTP_404_NOT_FOUND, "workspace not found", code="workspace_not_found")
     merged = {**(workspace.flags or {}), **body.flags}
     workspace.flags = merged
     await db.commit()
@@ -265,7 +270,7 @@ async def list_all_audit_logs(
                 )
             stmt = stmt.where(or_(*clauses))
     except InvalidQuery as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
     count = await db.execute(select(func.count()).select_from(stmt.order_by(None).subquery()))
     total = count.scalar_one()
     stmt = stmt.offset(spec.offset).limit(spec.limit)

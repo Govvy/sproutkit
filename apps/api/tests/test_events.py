@@ -1,6 +1,11 @@
 import asyncio
+import functools
+import uuid
+
+import pytest
 
 from src.events.bus import subject_matches
+from src.events.factory import WorkflowRegistry
 from src.events.inprocess import InProcessEventBus
 
 
@@ -167,7 +172,7 @@ async def test_inprocess_wait_idle_returns_when_idle():
 
 async def test_workflow_registry_wiring(app_client):
     from src.container import Container
-    from src.events.factory import WorkflowRegistry
+    from src.events.subjects import ALL, TRANSIENT_SUBJECTS
     from src.workflows import build_workflows
 
     container = Container()
@@ -190,6 +195,128 @@ async def test_workflow_registry_wiring(app_client):
         "conversations.message.live",
         "conversations.renamed",
     }
+    durable = [s for s in ALL if s not in TRANSIENT_SUBJECTS]
+    assert all(registry.handler_names(s) for s in durable)
+    assert {s for s in registry.subjects if s not in TRANSIENT_SUBJECTS} == set(durable)
     await registry.wire()
     await registry.start()
     await registry.stop()
+
+
+async def _noop(payload, metadata):
+    return None
+
+
+def test_registry_several_names_on_one_subject():
+    registry = WorkflowRegistry(InProcessEventBus())
+
+    async def first(payload, metadata): ...
+
+    async def second(payload, metadata): ...
+
+    registry.register("demo.ping", first)
+    registry.register("demo.ping", second)
+    assert registry.handler_names("demo.ping") == ["first", "second"]
+    assert registry.subjects == ["demo.ping"]
+
+
+def test_registry_duplicate_subject_and_name_raises():
+    registry = WorkflowRegistry(InProcessEventBus())
+    registry.register("demo.ping", _noop)
+    with pytest.raises(ValueError, match="demo.ping"):
+        registry.register("demo.ping", _noop)
+
+
+def test_registry_lambda_and_partial_need_a_name():
+    registry = WorkflowRegistry(InProcessEventBus())
+    with pytest.raises(ValueError, match="name="):
+        registry.register("demo.ping", lambda p, m: None)
+    with pytest.raises(ValueError, match="name="):
+        registry.register("demo.ping", functools.partial(_noop))
+    registry.register("demo.ping", functools.partial(_noop), name="partial_handler")
+    registry.register("demo.ping", lambda p, m: None, name="lambda_handler")
+    assert registry.handler_names("demo.ping") == ["partial_handler", "lambda_handler"]
+
+
+@pytest.mark.parametrize("bad", ["", "1abc", "a-b", "a.b", "a b"])
+def test_registry_rejects_invalid_explicit_name(bad):
+    registry = WorkflowRegistry(InProcessEventBus())
+    with pytest.raises(ValueError, match="name"):
+        registry.register("demo.ping", _noop, name=bad)
+
+
+async def test_inprocess_two_handlers_on_one_subject_each_run_once():
+    bus = InProcessEventBus()
+    registry = WorkflowRegistry(bus)
+    first, second = [], []
+
+    async def handler_a(payload, metadata):
+        first.append(payload)
+
+    async def handler_b(payload, metadata):
+        second.append(payload)
+
+    registry.register("demo.ping", handler_a)
+    registry.register("demo.ping", handler_b)
+    await registry.wire()
+    await registry.start()
+    await bus.publish("demo.ping", {"n": 1})
+    await bus.wait_idle()
+    await registry.stop()
+    assert first == [{"n": 1}]
+    assert second == [{"n": 1}]
+
+
+async def test_inprocess_failing_handler_does_not_affect_the_other():
+    bus = InProcessEventBus()
+    registry = WorkflowRegistry(bus)
+    ok = []
+
+    async def broken(payload, metadata):
+        raise RuntimeError("boom")
+
+    async def healthy(payload, metadata):
+        ok.append(payload)
+
+    registry.register("demo.ping", broken)
+    registry.register("demo.ping", healthy)
+    await registry.wire()
+    await registry.start()
+    await bus.publish("demo.ping", {"n": 1})
+    await bus.publish("demo.ping", {"n": 2})
+    await bus.wait_idle()
+    await registry.stop()
+    assert ok == [{"n": 1}, {"n": 2}]
+
+
+async def test_template_and_project_handler_on_workspaces_created_run_once(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from src.events.subjects import Subjects
+    from src.realtime.manager import ConnectionManager
+    from src.services.jobs import JobService
+    from src.workflows import build_workflows
+
+    sync = AsyncMock()
+    monkeypatch.setattr(JobService, "sync_definitions", sync)
+    project_calls = []
+
+    async def project_on_workspace_created(payload, metadata):
+        project_calls.append(payload)
+
+    bus = InProcessEventBus()
+    registry = WorkflowRegistry(bus)
+    build_workflows(registry, bus, ConnectionManager())
+    registry.register(Subjects.WORKSPACE_CREATED, project_on_workspace_created)
+    assert registry.handler_names(Subjects.WORKSPACE_CREATED) == [
+        "on_workspace_created",
+        "project_on_workspace_created",
+    ]
+    await registry.wire()
+    await registry.start()
+    payload = {"workspace_id": str(uuid.uuid4()), "name": "W"}
+    await bus.publish(Subjects.WORKSPACE_CREATED, payload)
+    await bus.wait_idle()
+    await registry.stop()
+    assert sync.await_count == 1
+    assert project_calls == [payload]

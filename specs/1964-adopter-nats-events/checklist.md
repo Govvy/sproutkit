@@ -1,0 +1,17 @@
+# Checklist: #1964
+
+- [x] CHK001 Is every FR covered by at least one AC? (FR-001 AC-1; FR-002 AC-2, AC-4; FR-003 AC-2, AC-3; FR-004 AC-3; FR-005 AC-4; FR-006 AC-5, AC-6; FR-007 AC-6; FR-008 AC-5, AC-9; FR-009 AC-7; FR-010 AC-8; FR-011 AC-9)
+- [x] CHK002 Does every AC appear in at least one task? (AC-1 T005/T018; AC-2 T003/T006/T019; AC-3 T002/T007/T015; AC-4 T001/T013; AC-5 T008/T009/T012/T020/T025/T029; AC-6 T010; AC-7 T011/T021; AC-8 T004/T022/T024; AC-9 T023/T026 to T028)
+- [x] CHK003 Are the NATS behaviours the plan relies on verified? (retention change refused, overlapping subjects refused within a stream and across streams, a publish before a `new` consumer exists is not delivered: run on NATS 2.10 by the plan and plan-check stages)
+- [x] CHK004 Does the plan state how an operator moves a released deployment (`SAAS_TEMPLATE`) to the new stream? (plan Approach 7 and 9; T025)
+- [x] CHK005 Is the skipped-step case defined? (work-queue stream: start fails naming the stream and UPGRADING section 6; T008)
+- [x] CHK006 Is the window between stream creation and consumer creation closed? (`deliver_policy=all` on a created stream; T010)
+- [x] CHK007 Is a covering wildcard over a stored exact subject handled, with a defined failure when the update is rejected? (plan Approach 5; T009)
+- [x] CHK008 Does the age-only bound avoid discarding unacked messages, and is the meaning documented? (plan Approach 4; T023, T025)
+- [x] CHK009 Are handler names validated (lambda, partial, invalid characters) and consumer names NATS-legal? (plan Approach 1 and 6; T001)
+- [x] CHK010 Does the in-process AC-2 test exist as a task? (T003)
+- [x] CHK011 Is the stream name consistent across spec, plan and tasks? (`SPROUTKIT` throughout)
+- [x] CHK012 Is rollback written down with its data-loss consequence? (plan Rollback)
+- [x] CHK013 Are public interface changes backward compatible and listed on the stable surface? (optional `name`; T026)
+- [x] CHK014 Are all named files confirmed to exist? (factory.py, bus.py, inprocess.py, nats.py, subjects.py, workflows/__init__.py, the four test doubles, docs files, `.agents/areas/api-events.md`)
+- [x] CHK015 Is the quality gate sourced from the repo? (Makefile `api-lint`, `api-test`, `api-test-nats`; AGENTS.md quality table)

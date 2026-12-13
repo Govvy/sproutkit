@@ -7,7 +7,7 @@ Purpose: domain event bus (in-process or NATS), subscriber workflows, scheduled 
 Entry points:
 - `src/events/factory.py`: `build_event_bus`; drivers named in `events/subjects.py`.
 - `src/events/publisher.py`: `publish_event`, `publish_audit`.
-- `src/workflows/__init__.py`: `build_workflows`, the subject-to-handler table.
+- `src/workflows/__init__.py`: `build_workflows`, the template's subject-to-handler table; projects add handlers in `src/project/workflows.py`.
 - `src/jobs/__init__.py`: job registry contract; `scheduler.py`, `executor.py`, `builtin.py`.
 - `src/services/webhooks.py`: `dispatch_due`; loop in `webhook_dispatcher.py`.
 - `src/realtime/manager.py`: per-user WebSocket sessions; route in `src/api/routes/ws.py`.
@@ -20,7 +20,8 @@ Conventions:
 
 Pitfalls:
 - Workflows and the dispatch loop may run in several replicas; claims must stay atomic.
-- Registering a workflow requires an edit in `workflows/__init__.py`.
+- A subject can have several handlers; `(subject, name)` must be unique and the name is the NATS consumer identity, so a deployed handler is not renamed.
+- `SPROUTKIT` has limits retention with a 7-day age bound; a work-queue stream from an older build makes `start()` fail (`docs/UPGRADING.md` section 6).
 
 Checks:
 - `cd apps/api && uv run pytest -q --tb=short -p no:cacheprovider`

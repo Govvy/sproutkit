@@ -14,9 +14,10 @@ class Subjects:
 
     Contract:
     - Durable subjects (default) are persisted to the JetStream stream and
-      processed by exactly one deployment via a load-balanced durable
-      consumer. Every durable subject MUST have exactly one durable
-      workflow subscribed, otherwise messages accumulate in the stream.
+      each handler registered on one is processed by exactly one replica via
+      a load-balanced durable consumer. Every durable subject MUST have at
+      least one durable workflow subscribed, otherwise messages accumulate in
+      the stream until they expire.
     - Transient subjects are published over core NATS only (no persistence).
       They exist for realtime fan-out (every replica receives the event) or
       for events that nothing consumes yet. Durable subscriptions on a

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.crud import InvalidQuery, apply_query, parse_query
@@ -28,6 +28,7 @@ from src.api.deps import (
     resolve_auth_principal,
     resolve_or_deny,
 )
+from src.api.errors import ApiError, api_error
 from src.core.permissions import JOB_READ, JOB_UPDATE
 from src.db.session import get_db
 from src.events.publisher import publish_audit
@@ -68,7 +69,7 @@ async def _admin_definition_or_404(
     """
     definition = await JobService(db).get_definition(definition_id)
     if definition is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "job not found")
+        raise ApiError(status.HTTP_404_NOT_FOUND, "job not found", code="job_not_found")
     return definition
 
 
@@ -79,7 +80,11 @@ def _validate_patch(body: JobUpdate) -> None:
         and body.enabled is None
         and body.missed_policy is None
     ):
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "no editable fields supplied")
+        raise ApiError(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "no editable fields supplied",
+            code="no_editable_fields",
+        )
 
 
 # --------------------------------------------------------------------- global
@@ -122,9 +127,9 @@ async def update_global_job(
             missed_policy=body.missed_policy,
         )
     except ValidationError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
     except JobError as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+        raise api_error(status.HTTP_409_CONFLICT, exc) from None
     await publish_audit(
         container.bus,
         workspace_id=None,
@@ -237,13 +242,19 @@ async def _require_run_access(
         if "*" in api_key.permissions or JOB_READ in api_key.permissions:
             await record_key_use(api_key, db, response)
             return
-        raise HTTPException(status.HTTP_403_FORBIDDEN, f"missing permission: {JOB_READ}") from None
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN, f"missing permission: {JOB_READ}", code="permission_missing"
+        ) from None
     membership = await WorkspaceService(db).get_membership(run.workspace_id, principal.user.id)
     if membership is None:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "you are not a member of this workspace")
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN, "you are not a member of this workspace", code="not_a_member"
+        )
     _, role = membership
     if not ("*" in role.permissions or JOB_READ in role.permissions):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, f"missing permission: {JOB_READ}")
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN, f"missing permission: {JOB_READ}", code="permission_missing"
+        )
 
 
 async def _require_job_access(
@@ -280,16 +291,22 @@ async def _require_job_access(
         if "*" in api_key.permissions or required in api_key.permissions:
             await record_key_use(api_key, db, response)
             return
-        raise HTTPException(status.HTTP_403_FORBIDDEN, f"missing permission: {required}") from None
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN, f"missing permission: {required}", code="permission_missing"
+        ) from None
     membership = await WorkspaceService(db).get_membership(
         definition.workspace_id, principal.user.id
     )
     if membership is None:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "you are not a member of this workspace")
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN, "you are not a member of this workspace", code="not_a_member"
+        )
     _, role = membership
     if "*" in role.permissions or required in role.permissions:
         return
-    raise HTTPException(status.HTTP_403_FORBIDDEN, f"missing permission: {required}") from None
+    raise ApiError(
+        status.HTTP_403_FORBIDDEN, f"missing permission: {required}", code="permission_missing"
+    ) from None
 
 
 # ------------------------------------------------------------ workspace-scoped
@@ -342,9 +359,9 @@ async def update_job(
             missed_policy=body.missed_policy,
         )
     except ValidationError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
     except JobError as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+        raise api_error(status.HTTP_409_CONFLICT, exc) from None
     await publish_audit(
         container.bus,
         workspace_id=updated.workspace_id,
@@ -408,7 +425,7 @@ async def _execute_now(
             actor_user_id=actor_user_id,
         )
     except JobError as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
     await publish_audit(
         container.bus,
         workspace_id=definition.workspace_id,
@@ -444,7 +461,7 @@ async def _list_runs(
         spec = parse_query(request)
         stmt = apply_query(stmt, JobRun, spec, sortable=_RUN_SORTABLE, filterable=_RUN_FILTERABLE)
     except InvalidQuery as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
     count = await db.execute(select(func.count()).select_from(stmt.order_by(None).subquery()))
     total = count.scalar_one()
     if not spec.sort_by:

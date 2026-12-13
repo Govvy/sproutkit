@@ -158,6 +158,32 @@ async def test_workspace_update_emits_audit_only_when_changed(bus, owner):
     assert bus.events == []  # no change → no event
 
 
+async def test_workspace_default_locale_change_is_audited(bus, owner):
+    workspace = await _create_workspace(bus, owner.id, slug="acme-loc")
+    bus.events.clear()
+    async with SessionFactory() as session:
+        await WorkspaceService(session, bus).update_workspace(
+            workspace.id, default_locale="en", actor=owner
+        )
+    assert bus.actions() == ["workspace.updated"]
+    assert bus.audit()[0][0]["details"] == {"default_locale": {"from": None, "to": "en"}}
+
+    bus.events.clear()
+    async with SessionFactory() as session:
+        service = WorkspaceService(session, bus)
+        # Not passed: unchanged, so no event.
+        await service.update_workspace(workspace.id, name="Acme Corp", actor=owner)
+        # Same value: no change, no event.
+        await service.update_workspace(workspace.id, default_locale="en", actor=owner)
+    assert bus.events == []
+
+    async with SessionFactory() as session:
+        await WorkspaceService(session, bus).update_workspace(
+            workspace.id, default_locale=None, actor=owner
+        )
+    assert bus.audit()[0][0]["details"] == {"default_locale": {"from": "en", "to": None}}
+
+
 async def test_workspace_delete_emits_audit(bus, owner):
     workspace = await _create_workspace(bus, owner.id, slug="acme-del")
     bus.events.clear()

@@ -16,9 +16,15 @@
 # `Release-note:` line is listed under `### Unlabelled` with its subject and
 # SHA — never dropped silently.
 #
+# Path-list check: when `TEMPLATE_PATHS` differs between the merge base of
+# BASE and HEAD and HEAD (comments and blank lines ignored, a missing file is an
+# empty list), every added or removed pattern must appear as a literal string in
+# a line added to `CHANGELOG.md` in the range. Otherwise the script names the
+# unmentioned patterns on stderr and exits 1 before it prints the report.
+#
 # Exit 0 when the report prints (even when the range is empty — that is review
-# input, an empty promotion). Exit non-zero only when the report cannot run:
-# missing BASE/HEAD or an unknown ref.
+# input, an empty promotion). Exit non-zero when the report cannot run (missing
+# BASE/HEAD or an unknown ref) or the path-list check fails.
 set -euo pipefail
 
 BASE="${1:-}"
@@ -34,6 +40,37 @@ fi
 if ! git -C "$ROOT" rev-parse --verify --quiet "$HEAD^{commit}" >/dev/null; then
   echo "FAIL: target ref '$HEAD' not found" >&2
   exit 1
+fi
+
+MERGE_BASE="$(git -C "$ROOT" merge-base "$BASE" "$HEAD" 2>/dev/null || echo "$BASE")"
+# `|| true`: grep exits 1 on no match, and a missing file makes git show fail.
+template_patterns() {
+  { git -C "$ROOT" show "$1:TEMPLATE_PATHS" 2>/dev/null || true; } \
+    | { grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' || true; } | LC_ALL=C sort -u
+}
+OLD_PATTERNS="$(template_patterns "$MERGE_BASE")"
+NEW_PATTERNS="$(template_patterns "$HEAD")"
+if [ "$OLD_PATTERNS" != "$NEW_PATTERNS" ]; then
+  CHANGED_PATTERNS="$(LC_ALL=C comm -3 <(printf '%s\n' "$OLD_PATTERNS") <(printf '%s\n' "$NEW_PATTERNS") \
+    | sed 's/^[[:space:]]*//' | grep -v '^$' || true)"
+  ADDED_LINES="$(git -C "$ROOT" diff "$BASE...$HEAD" -- CHANGELOG.md 2>/dev/null \
+    | { grep '^+[^+]' || true; })"
+  MISSING=""
+  while IFS= read -r pattern; do
+    [ -n "$pattern" ] || continue
+    if ! printf '%s\n' "$ADDED_LINES" | grep -qF -e "$pattern"; then
+      MISSING="$MISSING  $pattern
+"
+    fi
+  done <<< "$CHANGED_PATTERNS"
+  if [ -n "$MISSING" ]; then
+    {
+      echo "FAIL: TEMPLATE_PATHS changed between $BASE and $HEAD, but CHANGELOG.md has no added line naming:"
+      printf '%s' "$MISSING"
+      echo "Add a CHANGELOG.md line that contains each pattern (docs/UPGRADING.md section 4)."
+    } >&2
+    exit 1
+  fi
 fi
 
 # One record per commit: full sha, short sha, subject, body. %x1f separates

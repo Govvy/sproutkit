@@ -26,6 +26,7 @@ from typing import Any
 
 from croniter import croniter
 
+from src.core.errors import CodedError
 from src.events.bus import EventBus
 from src.models.jobs import MissedJobPolicy
 
@@ -37,8 +38,10 @@ PARAM_TYPES = ("int", "float", "string", "password", "date")
 PASSWORD_MASK = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022"
 
 
-class ValidationError(Exception):
+class ValidationError(CodedError):
     """Invalid cron expression or job parameters."""
+
+    code = "job_validation_error"
 
 
 class JobParamType(StrEnum):
@@ -92,13 +95,17 @@ class JobSpec:
 
 def validate_cron_schedule(expr: str) -> None:
     if not isinstance(expr, str) or not expr.strip():
-        raise ValidationError("cron schedule must be a non-empty string")
+        raise ValidationError(
+            "cron schedule must be a non-empty string", code="job_cron_schedule_invalid"
+        )
     if len(expr) > 100:
-        raise ValidationError("cron schedule is too long")
+        raise ValidationError("cron schedule is too long", code="job_cron_schedule_invalid")
     try:
         croniter(expr)
     except (ValueError, KeyError) as exc:
-        raise ValidationError(f"invalid cron schedule: {exc}") from None
+        raise ValidationError(
+            f"invalid cron schedule: {exc}", code="job_cron_schedule_invalid"
+        ) from None
 
 
 def next_cron_occurrence(expr: str, after: datetime) -> datetime:
@@ -120,14 +127,16 @@ def validate_params(schema: dict[str, dict[str, Any]], values: dict[str, Any]) -
         raw = (values or {}).get(name)
         if not supplied or raw is None:
             if "default" not in rules:
-                raise ValidationError(f"param {name!r} is required")
+                raise ValidationError(f"param {name!r} is required", code="job_param_required")
             validated[name] = rules["default"]
             continue
         validated[name] = _coerce(name, ptype, raw, rules)
 
     unknown = set(values or {}) - set(schema or {})
     if unknown:
-        raise ValidationError(f"unknown parameters: {', '.join(sorted(unknown))}")
+        raise ValidationError(
+            f"unknown parameters: {', '.join(sorted(unknown))}", code="job_param_unknown"
+        )
     return validated
 
 
@@ -137,7 +146,9 @@ def _coerce(name: str, ptype: str, raw: Any, rules: dict[str, Any]) -> Any:
             try:
                 raw = int(str(raw))
             except ValueError:
-                raise ValidationError(f"param {name!r} must be an integer") from None
+                raise ValidationError(
+                    f"param {name!r} must be an integer", code="job_param_invalid_type"
+                ) from None
         _check_range(name, raw, rules)
         return raw
     if ptype == "float":
@@ -145,27 +156,35 @@ def _coerce(name: str, ptype: str, raw: Any, rules: dict[str, Any]) -> Any:
             try:
                 raw = float(str(raw))
             except ValueError:
-                raise ValidationError(f"param {name!r} must be a number") from None
+                raise ValidationError(
+                    f"param {name!r} must be a number", code="job_param_invalid_type"
+                ) from None
         _check_range(name, float(raw), rules)
         return raw
     if ptype == "password":
         if not isinstance(raw, str):
-            raise ValidationError(f"param {name!r} must be a string")
+            raise ValidationError(f"param {name!r} must be a string", code="job_param_invalid_type")
         return raw
     if ptype == "date":
         if not isinstance(raw, str):
-            raise ValidationError(f"param {name!r} must be an ISO date (YYYY-MM-DD)")
+            raise ValidationError(
+                f"param {name!r} must be an ISO date (YYYY-MM-DD)", code="job_param_invalid_type"
+            )
         try:
             datetime.strptime(raw, "%Y-%m-%d").date()
         except ValueError:
-            raise ValidationError(f"param {name!r} must be an ISO date (YYYY-MM-DD)") from None
+            raise ValidationError(
+                f"param {name!r} must be an ISO date (YYYY-MM-DD)", code="job_param_invalid_type"
+            ) from None
         return raw
     # string
     if not isinstance(raw, str):
-        raise ValidationError(f"param {name!r} must be a string")
+        raise ValidationError(f"param {name!r} must be a string", code="job_param_invalid_type")
     max_length = rules.get("max_length")
     if max_length is not None and len(raw) > max_length:
-        raise ValidationError(f"param {name!r} exceeds {max_length} characters")
+        raise ValidationError(
+            f"param {name!r} exceeds {max_length} characters", code="job_param_too_long"
+        )
     return raw
 
 
@@ -173,9 +192,9 @@ def _check_range(name: str, value: float, rules: dict[str, Any]) -> None:
     minimum = rules.get("min")
     maximum = rules.get("max")
     if minimum is not None and value < minimum:
-        raise ValidationError(f"param {name!r} must be >= {minimum}")
+        raise ValidationError(f"param {name!r} must be >= {minimum}", code="job_param_out_of_range")
     if maximum is not None and value > maximum:
-        raise ValidationError(f"param {name!r} must be <= {maximum}")
+        raise ValidationError(f"param {name!r} must be <= {maximum}", code="job_param_out_of_range")
 
 
 def default_params(schema: dict[str, dict[str, Any]]) -> dict[str, Any]:

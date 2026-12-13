@@ -23,6 +23,9 @@ Registered subscriptions (subject → handler, fanout flag):
     conversations.message.live      → push thread update to participants
     conversations.renamed           → push title change to participants
 
+Projects add handlers in `src/project/workflows.py`; several handlers can share a
+subject, each with its own durable consumer.
+
 The durable subscriptions run once per deployment (JetStream queue group);
 the fanout subscription runs in *every* replica so the WS push reaches the
 user regardless of which replica holds their socket.
@@ -30,6 +33,7 @@ user regardless of which replica holds their socket.
 
 from __future__ import annotations
 
+import functools
 import logging
 
 from sqlalchemy import select
@@ -682,11 +686,12 @@ def build_workflows(
     def _with_webhooks(handler):
         """Chain webhook fan-out off an existing durable handler.
 
-        The registry allows one handler per subject, so deliverable domain
-        events fan out from inside the existing handlers instead of adding
-        their own subscriptions (which would double-consume or collide).
+        Webhook delivery stays in the template handler so every deliverable
+        event is fanned out once, whatever project handlers share the subject.
+        `wraps` keeps the handler name, which is the durable consumer identity.
         """
 
+        @functools.wraps(handler)
         async def wrapped(payload: dict, metadata) -> None:
             await _fan_out_webhooks(payload, metadata)
             await handler(payload, metadata)

@@ -24,7 +24,7 @@ import pytest
 from src.db.session import SessionFactory
 from src.events.bus import SubscriptionError
 from src.events.factory import WorkflowRegistry
-from src.events.nats import STREAM_NAME, STREAM_SUBJECTS, NatsEventBus
+from src.events.nats import STREAM_NAME, STREAM_SUBJECTS, NatsEventBus, consumer_name
 from src.events.subjects import Subjects
 from src.realtime.manager import ConnectionManager
 from src.services.auth import AuthService
@@ -32,6 +32,7 @@ from src.workflows import build_workflows
 
 MAX_DELIVER = 10
 ACK_WAIT_SECONDS = 30.0
+STREAM_MAX_AGE_SECONDS = 7 * 24 * 3600.0
 
 
 def _docker_host_from_env() -> str | None:
@@ -81,17 +82,34 @@ async def nats_url() -> str:
 
 @pytest.fixture
 async def clean_stream(nats_url: str) -> None:
-    """Wipe the stream and its consumers so tests see a clean slate."""
+    """Recreate the stream so tests see no leftover subjects, consumers or messages."""
     nc = await nats.connect(nats_url, connect_timeout=2.0)
     js = nc.jetstream()
     try:
-        await js.stream_info(STREAM_NAME)
+        await js.delete_stream(STREAM_NAME)
     except Exception:
-        await js.add_stream(name=STREAM_NAME, subjects=STREAM_SUBJECTS, retention="workqueue")
-    consumers = await js.consumers_info(STREAM_NAME)
-    for consumer in consumers:
-        await js.delete_consumer(STREAM_NAME, consumer.name)
-    await js.purge_stream(STREAM_NAME)
+        pass
+    await js.add_stream(
+        name=STREAM_NAME,
+        subjects=STREAM_SUBJECTS,
+        retention="limits",
+        max_age=STREAM_MAX_AGE_SECONDS,
+    )
+    await nc.close()
+
+
+async def _delete_stream(url: str, name: str = STREAM_NAME) -> None:
+    nc = await nats.connect(url, connect_timeout=2.0)
+    try:
+        await nc.jetstream().delete_stream(name)
+    except Exception:
+        pass
+    await nc.close()
+
+
+async def _add_stream(url: str, **config) -> None:
+    nc = await nats.connect(url, connect_timeout=2.0)
+    await nc.jetstream().add_stream(**config)
     await nc.close()
 
 
@@ -108,14 +126,18 @@ def _unique_subject(prefix: str = "workspaces") -> str:
 
 
 async def _collect(
-    instance: NatsEventBus, subject: str, *, fanout: bool = False, timeout_secs: float = 5.0
+    instance: NatsEventBus,
+    subject: str,
+    *,
+    fanout: bool = False,
+    name: str = "default",
 ):
     received: list[tuple[dict, object]] = []
 
     async def handler(payload, metadata):
         received.append((payload, metadata))
 
-    sub_id = await instance.subscribe(subject, handler, fanout=fanout)
+    sub_id = await instance.subscribe(subject, handler, fanout=fanout, name=name)
     return received, sub_id
 
 
@@ -139,7 +161,9 @@ async def test_stream_created_with_expected_subjects(bus: NatsEventBus):
     js = bus._require_js()
     info = await js.stream_info(STREAM_NAME)
     assert set(info.config.subjects) == set(STREAM_SUBJECTS)
-    assert info.config.retention == "workqueue"
+    assert info.config.retention == "limits"
+    assert info.config.max_age == STREAM_MAX_AGE_SECONDS
+    assert not info.config.max_msgs or info.config.max_msgs < 0
 
 
 async def test_durable_roundtrip(bus: NatsEventBus):
@@ -167,13 +191,14 @@ async def test_buffered_publish_before_start(nats_url: str, clean_stream: None):
         await instance.stop()
 
 
-async def test_durable_replay_from_persistence(bus: NatsEventBus):
-    """A durable consumer created after a publish still receives the message."""
+async def test_handler_added_later_gets_no_earlier_events(bus: NatsEventBus):
     subject = _unique_subject()
-    await bus.publish(subject, {"persisted": True})
-    received, _ = await _collect(bus, subject)
+    await bus.publish(subject, {"before": True})
+    received, _ = await _collect(bus, subject, name="late")
+    await bus.publish(subject, {"after": True})
     assert await _wait_for(lambda: len(received) == 1)
-    assert received[0][0] == {"persisted": True}
+    await asyncio.sleep(0.3)
+    assert [p for p, _ in received] == [{"after": True}]
 
 
 # ------------------------------------------------------------ transient
@@ -221,7 +246,7 @@ async def test_unsubscribe_stops_delivery(bus: NatsEventBus):
 
 async def test_durable_consumer_config(bus: NatsEventBus):
     subject = _unique_subject()
-    durable_name = f"st-{subject.replace('.', '-')}"
+    durable_name = consumer_name(subject, "default")
     received, sub_id = await _collect(bus, subject)
     await bus.publish(subject, {"cfg": True})
     assert await _wait_for(lambda: len(received) == 1)
@@ -314,3 +339,241 @@ async def test_workflow_end_to_end_over_nats(nats_url: str, clean_stream: None):
         assert notification.payload["workspace_name"] == "NATS Workspace"
     finally:
         await registry.stop()
+
+
+# --------------------------------------------- handlers, streams, subjects
+
+
+def test_consumer_name_is_injective_over_wildcards_and_separators():
+    subjects = [
+        "demo.*",
+        "demo.>",
+        "demo.s",
+        "demo.g",
+        "demo-x",
+        "demo.x",
+        "demo_x",
+        "a.b-c",
+        "a-b.c",
+    ]
+    names = {consumer_name(s, "h") for s in subjects}
+    assert len(names) == len(subjects)
+    assert consumer_name("demo.>", "h") != consumer_name("demo.*", "h")
+    assert all(c not in n for n in names for c in ".*> ")
+
+
+async def test_adopter_subject_delivered_to_project_handler(nats_url: str, clean_stream: None):
+    from src.project.workflows import DEMO_PING, received, register_workflows
+
+    received.clear()
+    instance = NatsEventBus(nats_url)
+    registry = WorkflowRegistry(instance)
+    register_workflows(registry, instance)
+    await registry.wire()
+    await registry.start()
+    try:
+        await instance.publish(DEMO_PING, {"n": 1})
+        assert await _wait_for(lambda: len(received) == 1)
+        assert received[0] == {"n": 1}
+        info = await instance._require_js().stream_info(STREAM_NAME)
+        assert DEMO_PING in info.config.subjects
+    finally:
+        await registry.stop()
+
+
+async def test_two_handlers_on_one_subject_each_receive_once(nats_url: str, clean_stream: None):
+    instance = NatsEventBus(nats_url)
+    registry = WorkflowRegistry(instance)
+    first, second = [], []
+
+    async def template_handler(payload, metadata):
+        first.append(payload)
+
+    async def project_handler(payload, metadata):
+        second.append(payload)
+
+    registry.register(Subjects.WORKSPACE_CREATED, template_handler)
+    registry.register(Subjects.WORKSPACE_CREATED, project_handler)
+    await registry.wire()
+    await registry.start()
+    try:
+        await instance.publish(Subjects.WORKSPACE_CREATED, {"workspace_id": "w1"})
+        assert await _wait_for(lambda: len(first) == 1 and len(second) == 1)
+        await asyncio.sleep(0.3)
+        assert len(first) == 1 and len(second) == 1
+    finally:
+        await registry.stop()
+
+
+async def test_two_replicas_share_a_consumer_and_handle_each_event_once(
+    nats_url: str, clean_stream: None
+):
+    handled: dict[str, list] = {"a": [], "b": []}
+    buses = []
+    for replica in handled:
+        instance = NatsEventBus(nats_url)
+        registry = WorkflowRegistry(instance)
+
+        async def on_created(payload, metadata, replica=replica):
+            handled[replica].append(payload["n"])
+
+        registry.register(Subjects.WORKSPACE_CREATED, on_created, name="on_created")
+        await registry.wire()
+        await registry.start()
+        buses.append((registry, instance))
+    try:
+        for n in range(20):
+            await buses[0][1].publish(Subjects.WORKSPACE_CREATED, {"n": n})
+        assert await _wait_for(lambda: len(handled["a"]) + len(handled["b"]) >= 20)
+        await asyncio.sleep(0.3)
+        assert sorted(handled["a"] + handled["b"]) == list(range(20))
+    finally:
+        for registry, _ in buses:
+            await registry.stop()
+
+
+async def test_failing_handler_is_redelivered_without_rerunning_the_other(
+    nats_url: str, clean_stream: None
+):
+    instance = NatsEventBus(nats_url)
+    registry = WorkflowRegistry(instance)
+    ok_calls, flaky_calls = [], []
+
+    async def healthy(payload, metadata):
+        ok_calls.append(payload)
+
+    async def flaky(payload, metadata):
+        flaky_calls.append(payload)
+        if len(flaky_calls) == 1:
+            raise RuntimeError("boom")
+
+    registry.register(Subjects.WORKSPACE_CREATED, healthy)
+    registry.register(Subjects.WORKSPACE_CREATED, flaky)
+    await registry.wire()
+    await registry.start()
+    try:
+        await instance.publish(Subjects.WORKSPACE_CREATED, {"workspace_id": "w1"})
+        assert await _wait_for(lambda: len(flaky_calls) >= 2, timeout_secs=15)
+        await asyncio.sleep(0.3)
+        assert len(ok_calls) == 1
+    finally:
+        await registry.stop()
+
+
+async def test_work_queue_stream_makes_start_raise_with_upgrade_reference(nats_url: str):
+    await _delete_stream(nats_url)
+    await _add_stream(nats_url, name=STREAM_NAME, subjects=STREAM_SUBJECTS, retention="workqueue")
+    instance = NatsEventBus(nats_url)
+    try:
+        with pytest.raises(RuntimeError, match=rf"{STREAM_NAME}.*UPGRADING\.md section 6"):
+            await instance.start()
+    finally:
+        await _delete_stream(nats_url)
+
+
+async def test_old_named_work_queue_stream_makes_start_raise_with_upgrade_reference(
+    nats_url: str,
+):
+    await _delete_stream(nats_url)
+    await _delete_stream(nats_url, "SAAS_TEMPLATE")
+    await _add_stream(
+        nats_url, name="SAAS_TEMPLATE", subjects=STREAM_SUBJECTS, retention="workqueue"
+    )
+    instance = NatsEventBus(nats_url)
+    try:
+        with pytest.raises(RuntimeError, match=r"SAAS_TEMPLATE.*UPGRADING\.md section 6"):
+            await instance.start()
+    finally:
+        await _delete_stream(nats_url, "SAAS_TEMPLATE")
+
+
+async def test_fresh_stream_is_limits_with_age_and_second_start_changes_nothing(nats_url: str):
+    await _delete_stream(nats_url)
+    first = NatsEventBus(nats_url)
+    await first.start()
+    info = await first._require_js().stream_info(STREAM_NAME)
+    await first.stop()
+    assert info.config.retention == "limits"
+    assert info.config.max_age == STREAM_MAX_AGE_SECONDS
+    assert not info.config.max_msgs or info.config.max_msgs < 0
+    second = NatsEventBus(nats_url)
+    await second.start()
+    again = await second._require_js().stream_info(STREAM_NAME)
+    await second.stop()
+    assert set(again.config.subjects) == set(info.config.subjects)
+    assert again.config == info.config
+
+
+async def test_stored_narrow_subject_is_replaced_by_needed_wildcard(nats_url: str):
+    await _delete_stream(nats_url)
+    await _add_stream(
+        nats_url,
+        name=STREAM_NAME,
+        subjects=[*STREAM_SUBJECTS, "demo.ping", "other.x"],
+        retention="limits",
+    )
+    instance = NatsEventBus(nats_url)
+    await instance.subscribe("demo.>", lambda p, m: None, name="wild")
+    await instance.start()
+    try:
+        info = await instance._require_js().stream_info(STREAM_NAME)
+        assert "demo.>" in info.config.subjects
+        assert "demo.ping" not in info.config.subjects
+        assert "other.x" in info.config.subjects
+    finally:
+        await instance.stop()
+
+
+async def test_rejected_update_raises_naming_the_subjects(nats_url: str):
+    await _delete_stream(nats_url)
+    await _delete_stream(nats_url, "OTHER_1964")
+    await _add_stream(nats_url, name="OTHER_1964", subjects=["demo.taken"], retention="limits")
+    instance = NatsEventBus(nats_url)
+    await instance.subscribe("demo.taken", lambda p, m: None, name="h")
+    try:
+        with pytest.raises(RuntimeError, match=r"demo\.taken.*UPGRADING\.md section 6"):
+            await instance.start()
+    finally:
+        await _delete_stream(nats_url, "OTHER_1964")
+        await _delete_stream(nats_url)
+
+
+async def test_publish_between_stream_creation_and_consumer_creation_is_delivered(
+    nats_url: str,
+):
+    await _delete_stream(nats_url)
+    instance = NatsEventBus(nats_url)
+    received, _ = await _collect(instance, "demo.race", name="h")
+    original = instance._apply_subscription
+
+    async def publish_then_subscribe(*args, **kwargs):
+        nc = await nats.connect(nats_url, connect_timeout=2.0)
+        await nc.jetstream().publish(
+            "demo.race", b'{"payload": {"raced": true}, "metadata": {"subject": "demo.race"}}'
+        )
+        await nc.close()
+        await original(*args, **kwargs)
+
+    instance._apply_subscription = publish_then_subscribe
+    await instance.start()
+    try:
+        assert await _wait_for(lambda: len(received) == 1)
+        assert received[0][0] == {"raced": True}
+    finally:
+        await instance.stop()
+
+
+async def test_uncoverable_subject_raises_subscription_error_naming_it(bus: NatsEventBus):
+    nc = await nats.connect(bus._url, connect_timeout=2.0)
+    js = nc.jetstream()
+    try:
+        await js.delete_stream("OTHER_1964")
+    except Exception:
+        pass
+    await js.add_stream(name="OTHER_1964", subjects=["demo.owned"], retention="limits")
+    try:
+        with pytest.raises(SubscriptionError, match=r"demo\.owned"):
+            await bus.subscribe("demo.owned", lambda p, m: None, name="h")
+    finally:
+        await js.delete_stream("OTHER_1964")
+        await nc.close()

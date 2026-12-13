@@ -26,7 +26,7 @@ def data_dir() -> Path:
     if override:
         path = Path(override)
     else:
-        path = Path.home() / ".local" / "share" / "saas-template" / "pgdata"
+        path = Path.home() / ".local" / "share" / "sproutkit" / "pgdata"
     path.mkdir(parents=True, exist_ok=True)
     return path
 

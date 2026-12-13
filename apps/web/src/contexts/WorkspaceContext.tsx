@@ -292,7 +292,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       // onboarding_enabled is a PATCH-able field too: a flag-only patch
       // changes nothing else, so without this the selected workspace would
       // keep the pre-patch value and the toggle would look like it did nothing.
-      selected.onboarding_enabled !== next.onboarding_enabled
+      selected.onboarding_enabled !== next.onboarding_enabled ||
+      // Same for default_locale: LocaleSync reads it from the selected workspace.
+      selected.default_locale !== next.default_locale
     ) {
       setSelected(next);
     }

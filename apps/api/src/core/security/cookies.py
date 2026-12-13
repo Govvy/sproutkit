@@ -11,8 +11,9 @@ from __future__ import annotations
 import re
 from urllib.parse import urlsplit
 
-from fastapi import HTTPException, Request, Response, status
+from fastapi import Request, Response, status
 
+from src.api.errors import ApiError
 from src.settings import settings
 
 CSRF_HEADER = "X-Requested-With"
@@ -138,6 +139,8 @@ def require_csrf(request: Request) -> None:
     else:
         allowed = True
     if not allowed:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "cross-origin request rejected")
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN, "cross-origin request rejected", code="csrf_rejected"
+        )
     if request.headers.get(CSRF_HEADER) != CSRF_HEADER_VALUE:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "missing CSRF header")
+        raise ApiError(status.HTTP_403_FORBIDDEN, "missing CSRF header", code="csrf_rejected")

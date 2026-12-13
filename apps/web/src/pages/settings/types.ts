@@ -73,3 +73,16 @@ export function createSettingsRegistry(initial: SettingsSection[] = []): Setting
     },
   };
 }
+
+/** True when the section exists but the user lacks its permission. Unknown keys are not denied. */
+export function isSectionDenied(
+  section: SettingsSection | undefined,
+  can: (permission?: string) => boolean,
+): boolean {
+  return !!section && !can(section.permission);
+}
+
+/** Route path and component for each section, so routing follows the registry. */
+export function settingsRoutes(sections: SettingsSection[]): { path: string; component: ComponentType }[] {
+  return sections.map((s) => ({ path: s.key, component: s.component }));
+}

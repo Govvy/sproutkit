@@ -25,6 +25,7 @@ import httpx
 import jwt
 
 from src.core.cache import SingleFlight, TtlCache
+from src.core.errors import CodedError
 from src.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -63,8 +64,8 @@ def _clean_email(value: Any) -> str:
 _inflight = SingleFlight()
 
 
-class OAuthError(Exception):
-    pass
+class OAuthError(CodedError):
+    code = "oauth_error"
 
 
 @dataclass
@@ -112,9 +113,12 @@ def get_provider(provider_id: str) -> ProviderConfig:
         if raw.get("id") == provider_id:
             provider = _provider_from(raw, provider_id)
             if not provider.client_id or not provider.client_secret:
-                raise OAuthError(f"oauth provider '{provider_id}' is missing client credentials")
+                raise OAuthError(
+                    f"oauth provider '{provider_id}' is missing client credentials",
+                    code="oauth_provider_misconfigured",
+                )
             return provider
-    raise OAuthError(f"unknown oauth provider '{provider_id}'")
+    raise OAuthError(f"unknown oauth provider '{provider_id}'", code="oauth_provider_unknown")
 
 
 def untrusted_emails_urls() -> list[str]:
@@ -152,7 +156,9 @@ async def _discovery(provider: ProviderConfig, cache: TtlCache) -> dict[str, Any
     # The document names every endpoint a secret is later sent to, so it is
     # fetched over https only: a plaintext one is an on-path attacker's to write.
     if not _origin_ok(url):
-        raise OAuthError(f"discovery_url for '{provider.id}' must be https")
+        raise OAuthError(
+            f"discovery_url for '{provider.id}' must be https", code="oauth_provider_misconfigured"
+        )
     key = f"oauth:discovery:{provider.id}"
     cached = cache.get(key)
     if cached is not None:
@@ -166,10 +172,14 @@ async def _discovery(provider: ProviderConfig, cache: TtlCache) -> dict[str, Any
                 doc = resp.json()
         except Exception as exc:
             raise OAuthError(
-                f"could not load discovery document for '{provider.id}': {_failure_detail(exc)}"
+                f"could not load discovery document for '{provider.id}': {_failure_detail(exc)}",
+                code="oauth_provider_unreachable",
             ) from exc
         if not isinstance(doc, dict):
-            raise OAuthError(f"discovery document for '{provider.id}' is not an object")
+            raise OAuthError(
+                f"discovery document for '{provider.id}' is not an object",
+                code="oauth_provider_invalid_response",
+            )
         cache.set(key, doc)
         return doc
 
@@ -191,7 +201,10 @@ def build_authorize_url(
 ) -> str:
     endpoint = doc.get("authorization_endpoint") or provider.authorize_url
     if not endpoint:
-        raise OAuthError(f"oauth provider '{provider.id}' has no authorize endpoint")
+        raise OAuthError(
+            f"oauth provider '{provider.id}' has no authorize endpoint",
+            code="oauth_provider_misconfigured",
+        )
     state = secrets.token_urlsafe(32)
     verifier, challenge = _pkce_pair()
     cache.set(
@@ -215,11 +228,11 @@ def build_authorize_url(
 def consume_state(cache: TtlCache, state: str) -> dict[str, Any]:
     entry = cache.get(STATE_TTL_HINT + state)
     if entry is None:
-        raise OAuthError("invalid or expired state")
+        raise OAuthError("invalid or expired state", code="oauth_state_invalid")
     # Single-use: drop so a replayed callback cannot mint another code.
     cache.delete(STATE_TTL_HINT + state)
     if not isinstance(entry, dict) or not entry.get("provider") or not entry.get("code_verifier"):
-        raise OAuthError("invalid or expired state")
+        raise OAuthError("invalid or expired state", code="oauth_state_invalid")
     return entry
 
 
@@ -233,12 +246,16 @@ async def exchange_code(
 ) -> dict[str, Any]:
     endpoint = doc.get("token_endpoint") or provider.token_url
     if not endpoint:
-        raise OAuthError(f"oauth provider '{provider.id}' has no token endpoint")
+        raise OAuthError(
+            f"oauth provider '{provider.id}' has no token endpoint",
+            code="oauth_provider_misconfigured",
+        )
     # client_secret is posted here, so the token endpoint gets the same origin
     # check as the bearer-bearing ones, before the client is built.
     if not _endpoint_trusted(provider, doc, endpoint):
         raise OAuthError(
-            f"token endpoint for '{provider.id}' is not https on a host the provider names"
+            f"token endpoint for '{provider.id}' is not https on a host the provider names",
+            code="oauth_provider_misconfigured",
         )
 
     try:
@@ -268,12 +285,17 @@ async def exchange_code(
                 provider.id,
                 _single_line(body),
             )
-        raise OAuthError(f"code exchange failed: {_failure_detail(exc)}") from exc
+        raise OAuthError(
+            f"code exchange failed: {_failure_detail(exc)}", code="oauth_code_exchange_failed"
+        ) from exc
     # The callback reads id_token and access_token off the result and catches
     # only OAuthError, so a list, string or null body has to fail here: its
     # AttributeError would escape as a 500.
     if not isinstance(tokens, dict):
-        raise OAuthError(f"token response for '{provider.id}' is not an object")
+        raise OAuthError(
+            f"token response for '{provider.id}' is not an object",
+            code="oauth_provider_invalid_response",
+        )
     return tokens
 
 
@@ -298,7 +320,10 @@ async def _jwks(
     # The non-string case is refused here rather than left to httpx, whose TypeError
     # does not say which provider published it.
     if not isinstance(uri, str) or not uri:
-        raise OAuthError(f"oauth provider '{provider.id}' has no usable jwks_uri")
+        raise OAuthError(
+            f"oauth provider '{provider.id}' has no usable jwks_uri",
+            code="oauth_provider_misconfigured",
+        )
     key = f"oauth:jwks:{provider.id}"
     cached = None if refresh else cache.get(key)
     if cached is not None:
@@ -320,13 +345,22 @@ async def _jwks(
             # `_failure_detail` to "HTTP <status>" or a bare type name, which is why
             # `_signing_candidates` has to stay inside the try.
             if not isinstance(keys, dict):
-                raise OAuthError(f"key set for '{provider.id}' is not an object")
+                raise OAuthError(
+                    f"key set for '{provider.id}' is not an object",
+                    code="oauth_provider_invalid_response",
+                )
             if not _signing_candidates(keys):
-                raise OAuthError(f"no key published for signing by '{provider.id}'")
+                raise OAuthError(
+                    f"no key published for signing by '{provider.id}'",
+                    code="oauth_provider_invalid_response",
+                )
         except OAuthError:
             raise
         except Exception as exc:
-            raise OAuthError(f"could not load signing keys: {_failure_detail(exc)}") from exc
+            raise OAuthError(
+                f"could not load signing keys: {_failure_detail(exc)}",
+                code="oauth_provider_unreachable",
+            ) from exc
         cache.set(key, keys)
         return keys
 
@@ -417,7 +451,7 @@ async def claims_from_id_token(
                 return None
             key = _signing_key(jwks_doc, id_token)
         if key is None:
-            raise OAuthError("no matching signing key")
+            raise OAuthError("no matching signing key", code="oauth_signing_key_missing")
         claims = jwt.decode(
             id_token,
             key,
@@ -564,11 +598,13 @@ async def fetch_userinfo(
     # below, and the access token never leaves the process.
     if not _endpoint_trusted(provider, doc, endpoint):
         raise OAuthError(
-            f"userinfo endpoint for '{provider.id}' is not https on a host the provider names"
+            f"userinfo endpoint for '{provider.id}' is not https on a host the provider names",
+            code="oauth_provider_misconfigured",
         )
     if provider.emails_url and not _endpoint_trusted(provider, doc, provider.emails_url):
         raise OAuthError(
-            f"emails_url for '{provider.id}' is not https on a host the provider names"
+            f"emails_url for '{provider.id}' is not https on a host the provider names",
+            code="oauth_provider_misconfigured",
         )
     async with httpx.AsyncClient(timeout=10.0) as client:
         headers = {"Authorization": f"Bearer {access_token}"}
@@ -579,7 +615,8 @@ async def fetch_userinfo(
         except Exception as exc:
             raise OAuthError(
                 f"could not fetch user info for '{provider.id}' from {endpoint}: "
-                f"{_failure_detail(exc)}"
+                f"{_failure_detail(exc)}",
+                code="oauth_provider_unreachable",
             ) from exc
         if not isinstance(data, dict):
             return {}
@@ -599,7 +636,8 @@ async def fetch_userinfo(
                     )
                 raise OAuthError(
                     f"could not fetch verified email for '{provider.id}' from "
-                    f"{provider.emails_url}: {detail}"
+                    f"{provider.emails_url}: {detail}",
+                    code="oauth_provider_unreachable",
                 ) from exc
         return data
 
@@ -617,7 +655,7 @@ def normalize_identity(
     subject = str(merged.get("sub") or merged.get("id") or merged.get("login") or "")
     email = _clean_email(merged.get("email"))
     if not subject or not email:
-        raise OAuthError("provider did not return an email address")
+        raise OAuthError("provider did not return an email address", code="oauth_email_missing")
     name = merged.get("name") or ""
     given = merged.get("given_name")
     family = merged.get("family_name")

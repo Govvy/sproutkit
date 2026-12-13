@@ -397,6 +397,81 @@ async def api_key_cleanup(ctx: JobContext) -> None:
 
 @job_registry.register(
     JobSpec(
+        key="storage.cleanup",
+        name="Storage cleanup",
+        description=(
+            "Removes expired pending uploads past "
+            "STORAGE_ABANDONED_UPLOAD_RETENTION_HOURS (object first, then "
+            "record), ready records whose object is definitively absent, and "
+            "orphan objects with no file record, system-wide."
+        ),
+        scope="global",
+        schedule="0 6 * * *",
+        params_schema={},
+        default_enabled=True,
+        missed_policy="single",
+        timeout_seconds=600,
+    )
+)
+async def storage_cleanup(ctx: JobContext) -> None:
+    from src.services.stored_files import (
+        StoredFileService,
+        StoredFileSweepCounts,
+        SweepDeterminationError,
+    )
+    from src.settings import settings
+    from src.storage.factory import build_storage
+
+    def _emit(counts: StoredFileSweepCounts) -> None:
+        logger.info(
+            "storage cleanup — %d expired pending upload(s) removed, "
+            "%d dangling record(s) removed, %d orphan object(s) removed, "
+            "%d skipped (%d expired, %d dangling, %d orphan)",
+            counts.expired_removed,
+            counts.dangling_removed,
+            counts.orphan_removed,
+            counts.total_skipped,
+            counts.expired_skipped,
+            counts.dangling_skipped,
+            counts.orphan_skipped,
+        )
+        print(
+            f"storage cleanup — {counts.expired_removed} expired pending upload(s) removed, "
+            f"{counts.dangling_removed} dangling record(s) removed, "
+            f"{counts.orphan_removed} orphan object(s) removed, "
+            f"{counts.total_skipped} skipped ({counts.expired_skipped} expired, "
+            f"{counts.dangling_skipped} dangling, {counts.orphan_skipped} orphan)"
+        )
+
+    try:
+        storage = build_storage()
+    except Exception:
+        _emit(StoredFileSweepCounts())
+        raise
+    try:
+        async with ctx.session() as session:
+            service = StoredFileService(session, storage=storage)
+            counts = await service.sweep_stale_files(
+                now=now_utc(),
+                retention_hours=settings.storage_abandoned_upload_retention_hours,
+            )
+    except SweepDeterminationError as exc:
+        _emit(exc.counts)
+        raise
+    except Exception:
+        _emit(StoredFileSweepCounts())
+        raise
+    _emit(counts)
+    if counts.total_skipped:
+        raise RuntimeError(
+            f"storage cleanup — {counts.total_skipped} item(s) skipped "
+            f"({counts.expired_skipped} expired, {counts.dangling_skipped} dangling, "
+            f"{counts.orphan_skipped} orphan)"
+        )
+
+
+@job_registry.register(
+    JobSpec(
         key="demo.global_daily_report",
         name="[Demo] Global Daily Report (Sample)",
         description=(

@@ -7,10 +7,12 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.dates import iso_or_none, now_utc
+from src.core.errors import CodedError
 from src.events.bus import EventBus
 from src.events.publisher import publish_audit, publish_event
 from src.events.subjects import Subjects
 from src.models.conversation import Conversation, ConversationParticipant, Message
+from src.models.stored_file import StoredFile
 from src.models.user_profile import UserProfile
 from src.models.workspace import (
     ACTIVE_MEMBERSHIP_STATUSES,
@@ -20,22 +22,32 @@ from src.models.workspace import (
 )
 from src.services.notifications import NotificationService
 from src.services.profile_helpers import escape_like, format_display_name
+from src.services.stored_files import (
+    StoredFileError,
+    StoredFileNotFound,
+    StoredFileService,
+)
+from src.storage.base import StorageAdapter
 
 logger = logging.getLogger(__name__)
 
 MAX_PARTICIPANTS = 20
 
 
-class ConversationError(Exception):
-    pass
+class ConversationError(CodedError):
+    code = "conversation_error"
 
 
 class ConversationForbidden(ConversationError):
-    pass
+    code = "conversation_forbidden"
 
 
 class ConversationNotFound(ConversationError):
-    pass
+    code = "conversation_not_found"
+
+
+class MessageAttachmentsTooMany(ConversationError):
+    code = "message_attachments_too_many"
 
 
 def _truncate(text: str | None, max_len: int) -> str | None:
@@ -90,9 +102,15 @@ def _message_event_payload(
 
 
 class ConversationService:
-    def __init__(self, session: AsyncSession, bus: EventBus | None = None) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        bus: EventBus | None = None,
+        storage: StorageAdapter | None = None,
+    ) -> None:
         self._session = session
         self._bus = bus
+        self._storage = storage
 
     # ---------------------------------------------------------------- helpers
 
@@ -105,7 +123,9 @@ class ConversationService:
             )
         )
         if result.scalar_one_or_none() is None:
-            raise ConversationForbidden("you are not a member of this workspace")
+            raise ConversationForbidden(
+                "you are not a member of this workspace", code="not_a_member"
+            )
 
     async def _get_participant(
         self, conversation_id: str, user_id: str
@@ -134,7 +154,10 @@ class ConversationService:
             )
         )
         if set(user_ids) - {row[0] for row in result.all()}:
-            raise ConversationError("one or more participants are not members of this workspace")
+            raise ConversationError(
+                "one or more participants are not members of this workspace",
+                code="conversation_participant_not_member",
+            )
 
     async def _add_user_participants(self, conv: Conversation, user_ids: list[str]) -> list[str]:
         """Join users to the conversation, skipping the ones already on it.
@@ -358,6 +381,7 @@ class ConversationService:
         sender_name: str | None = None,
         sender_avatar: str | None = None,
         sender_email: str | None = None,
+        attachments: list[dict] | None = None,
     ) -> dict:
         return {
             "id": msg.id,
@@ -369,8 +393,18 @@ class ConversationService:
             "sender_email": sender_email,
             "body": msg.body,
             "body_html": msg.body_html,
+            "attachments": attachments or [],
             "created_at": iso_or_none(msg.created_at),
             "updated_at": iso_or_none(msg.updated_at),
+        }
+
+    @staticmethod
+    def _attachment_to_dict(record: StoredFile) -> dict:
+        return {
+            "id": record.id,
+            "size": record.size,
+            "content_type": record.content_type,
+            "sha256": record.sha256,
         }
 
     # ---------------------------------------------------------------- create
@@ -383,16 +417,24 @@ class ConversationService:
         title: str | None,
         participant_user_ids: list[str],
         initial_message: str,
+        creator_has_member_read: bool,
         ip_address: str | None = None,
     ) -> tuple[dict, dict]:
         # Basic validation
         body = initial_message.strip()
         if not body:
-            raise ConversationError("initial message is required")
+            raise ConversationError(
+                "initial message is required", code="conversation_initial_message_required"
+            )
         if len(body) > 5000:
-            raise ConversationError("initial message must be at most 5000 characters")
+            raise ConversationError(
+                "initial message must be at most 5000 characters",
+                code="conversation_initial_message_too_long",
+            )
         if title is not None and len(title.strip()) > 300:
-            raise ConversationError("title must be at most 300 characters")
+            raise ConversationError(
+                "title must be at most 300 characters", code="conversation_title_too_long"
+            )
         # Deduplicate participant_user_ids, remove creator if present (will re-add)
         others = []
         seen = set()
@@ -407,13 +449,33 @@ class ConversationService:
 
         # Need at least 1 other (so total >=2)
         if len(others) < 1:
-            raise ConversationError("at least one other participant is required")
+            raise ConversationError(
+                "at least one other participant is required",
+                code="conversation_participants_required",
+            )
         if len(others) + 1 > MAX_PARTICIPANTS:
-            raise ConversationError(f"too many participants (max {MAX_PARTICIPANTS})")
+            raise ConversationError(
+                f"too many participants (max {MAX_PARTICIPANTS})",
+                code="conversation_too_many_participants",
+            )
         # Workspace membership check for creator
         await self._ensure_membership(workspace_id, creator.id)
         # Validate each other participant is active member
         await self._require_active_members(workspace_id, others)
+
+        if not creator_has_member_read:
+            designated_rows = await self._session.execute(
+                select(WorkspaceMember.user_id).where(
+                    WorkspaceMember.workspace_id == workspace_id,
+                    WorkspaceMember.user_id.in_(others),
+                    WorkspaceMember.status.in_(ACTIVE_MEMBERSHIP_STATUSES),
+                    WorkspaceMember.is_support_user.is_(True),
+                )
+            )
+            if set(others) - {row[0] for row in designated_rows.all()}:
+                raise ConversationForbidden(
+                    "missing permission: member:read", code="permission_missing"
+                )
 
         # Resolve title
         clean_title = title.strip() if title and title.strip() else None
@@ -693,7 +755,9 @@ class ConversationService:
     ) -> dict:
         clean = title.strip() if title else ""
         if not clean or len(clean) > 300:
-            raise ConversationError("title must be between 1 and 300 characters")
+            raise ConversationError(
+                "title must be between 1 and 300 characters", code="conversation_title_invalid"
+            )
         conv = await self._get_conversation(conversation_id)
         if conv is None or conv.workspace_id != workspace_id:
             raise ConversationNotFound("conversation not found")
@@ -793,9 +857,15 @@ class ConversationService:
 
         wanted = list(dict.fromkeys(uid.strip() for uid in participant_user_ids if uid.strip()))
         if actor_user_id not in wanted:
-            raise ConversationError("you cannot remove yourself from a conversation")
+            raise ConversationError(
+                "you cannot remove yourself from a conversation",
+                code="conversation_cannot_remove_self",
+            )
         if len(wanted) > MAX_PARTICIPANTS:
-            raise ConversationError(f"too many participants (max {MAX_PARTICIPANTS})")
+            raise ConversationError(
+                f"too many participants (max {MAX_PARTICIPANTS})",
+                code="conversation_too_many_participants",
+            )
         await self._require_active_members(workspace_id, wanted)
 
         for p, _user, _profile in await self._participants_with_users(conversation_id):
@@ -830,7 +900,9 @@ class ConversationService:
             # Validate message exists in conversation
             msg = await self._session.get(Message, last_read_message_id)
             if msg is None or msg.conversation_id != conversation_id:
-                raise ConversationError("message not found in this conversation")
+                raise ConversationError(
+                    "message not found in this conversation", code="message_not_found"
+                )
             part.last_read_message_id = last_read_message_id
         else:
             # Default to latest message id
@@ -950,7 +1022,7 @@ class ConversationService:
             raise ConversationForbidden("you are not a participant of this conversation")
         # Validate sort
         if sort_by not in ("created_at",):
-            raise ConversationError("invalid sort field")
+            raise ConversationError("invalid sort field", code="query_field_unknown")
         stmt = select(Message).where(Message.conversation_id == conversation_id)
         count_res = await self._session.execute(select(func.count()).select_from(stmt.subquery()))
         total = int(count_res.scalar_one())
@@ -968,6 +1040,22 @@ class ConversationService:
             urows = await self._session.execute(select(User).where(User.id.in_(sender_ids)))
             for u in urows.scalars().all():
                 user_map[u.id] = u
+        attachments_by_message: dict[str, list[dict]] = {}
+        if msgs:
+            arows = await self._session.execute(
+                select(StoredFile)
+                .where(
+                    StoredFile.workspace_id == workspace_id,
+                    StoredFile.owner_type == "message",
+                    StoredFile.owner_id.in_([m.id for m in msgs]),
+                    StoredFile.status == "ready",
+                )
+                .order_by(StoredFile.created_at.asc(), StoredFile.id.asc())
+            )
+            for rec in arows.scalars().all():
+                attachments_by_message.setdefault(rec.owner_id, []).append(
+                    self._attachment_to_dict(rec)
+                )
         result = []
         for m in msgs:
             u = user_map.get(m.sender_id) if m.sender_type == "user" else None
@@ -977,6 +1065,7 @@ class ConversationService:
                     sender_name=u.display_name if u else m.sender_id,
                     sender_avatar=u.avatar_url if u else None,
                     sender_email=u.email if u else None,
+                    attachments=attachments_by_message.get(m.id, []),
                 )
             )
         return result, total
@@ -989,13 +1078,16 @@ class ConversationService:
         sender: User,
         body: str,
         mentioned_user_ids: list[str] | None = None,
+        attachment_file_ids: list[str] | None = None,
         ip_address: str | None = None,
     ) -> dict:
         clean = body.strip()
         if not clean:
-            raise ConversationError("message body is required")
+            raise ConversationError("message body is required", code="message_body_required")
         if len(clean) > 5000:
-            raise ConversationError("message must be at most 5000 characters")
+            raise ConversationError(
+                "message must be at most 5000 characters", code="message_too_long"
+            )
         await self._ensure_membership(workspace_id, sender.id)
         conv = await self._get_conversation(conversation_id)
         if conv is None or conv.workspace_id != workspace_id:
@@ -1003,31 +1095,68 @@ class ConversationService:
         part = await self._get_participant(conversation_id, sender.id)
         if part is None:
             raise ConversationForbidden("you are not a participant of this conversation")
+        if len(attachment_file_ids or []) > 10:
+            raise MessageAttachmentsTooMany("too many attachments")
+        deduped_ids = list(dict.fromkeys(attachment_file_ids or []))
         # A mention pulls the user into the conversation so they get the message.
         mentions = [uid.strip() for uid in (mentioned_user_ids or []) if uid.strip()]
         await self._require_active_members(workspace_id, mentions)
-        await self._add_user_participants(conv, mentions)
-        now = now_utc()
-        preview = _plain_preview(clean)
-        msg = Message(
-            conversation_id=conversation_id,
-            sender_type="user",
-            sender_id=sender.id,
-            sender_user_id=sender.id,
-            sender_agent_id=None,
-            body=clean,
-            body_html=None,
-        )
-        self._session.add(msg)
-        # Update conversation preview
-        conv.last_message_at = now
-        conv.last_message_preview = preview
-        await self._session.flush()
-        # Mark sender as read up to this message
-        part.last_read_at = now
-        part.last_read_message_id = msg.id
-        await self._session.commit()
+        bound: list[StoredFile] = []
+        try:
+            await self._add_user_participants(conv, mentions)
+            now = now_utc()
+            preview = _plain_preview(clean)
+            msg = Message(
+                conversation_id=conversation_id,
+                sender_type="user",
+                sender_id=sender.id,
+                sender_user_id=sender.id,
+                sender_agent_id=None,
+                body=clean,
+                body_html=None,
+            )
+            self._session.add(msg)
+            # Update conversation preview
+            conv.last_message_at = now
+            conv.last_message_preview = preview
+            await self._session.flush()
+            if deduped_ids:
+                file_service = StoredFileService(self._session, self._bus, storage=self._storage)
+                for file_id in deduped_ids:
+                    bound.append(
+                        await file_service.bind_file(
+                            workspace_id=workspace_id,
+                            file_id=file_id,
+                            owner_type="message",
+                            owner_id=msg.id,
+                            actor_user_id=sender.id,
+                            commit=False,
+                        )
+                    )
+            # Mark sender as read up to this message
+            part.last_read_at = now
+            part.last_read_message_id = msg.id
+            await self._session.commit()
+        except StoredFileError:
+            await self._session.rollback()
+            raise
         await self._session.refresh(msg)
+        for record in bound:
+            await self._session.refresh(record)
+            await publish_audit(
+                self._bus,
+                workspace_id=workspace_id,
+                resource_type="stored_file",
+                resource_id=record.id,
+                action="stored_file.bound",
+                actor_user_id=sender.id,
+                details={
+                    "key": record.key,
+                    "owner_type": record.owner_type,
+                    "owner_id": record.owner_id,
+                },
+            )
+        bound_sorted = sorted(bound, key=lambda r: (r.created_at, r.id))
 
         workspace_name = await self._workspace_name(workspace_id)
         # Get all participant user ids
@@ -1044,6 +1173,7 @@ class ConversationService:
             sender_name=sender.display_name,
             sender_avatar=sender.avatar_url,
             sender_email=sender.email,
+            attachments=[self._attachment_to_dict(r) for r in bound_sorted],
         )
 
         # Durable event for notification pointers + transient fan-out for the
@@ -1072,6 +1202,49 @@ class ConversationService:
             ip_address=ip_address,
         )
         return msg_dict
+
+    async def require_message_participant(
+        self, *, workspace_id: str, message_id: str, user_id: str
+    ) -> Message:
+        """Gate for minting a message-bound file (#1850): every miss is absent."""
+        msg = await self._session.get(Message, message_id)
+        if msg is None:
+            raise StoredFileNotFound("stored file not found")
+        conv = await self._session.get(Conversation, msg.conversation_id)
+        if conv is None or conv.workspace_id != workspace_id:
+            raise StoredFileNotFound("stored file not found")
+        if await self._get_participant(conv.id, user_id) is None:
+            raise StoredFileNotFound("stored file not found")
+        return msg
+
+    async def delete_message(
+        self,
+        *,
+        workspace_id: str,
+        message_id: str,
+        actor_user_id: str | None = None,
+    ) -> None:
+        """Delete a message row first, then its bound files (#1850, FR-013).
+
+        Storage failures propagate from ``delete_files_by_owner``; records
+        not yet removed stay bound to the deleted message and retryable.
+        """
+        msg = await self._session.get(Message, message_id)
+        if msg is None:
+            raise ConversationNotFound("message not found")
+        conv = await self._session.get(Conversation, msg.conversation_id)
+        if conv is None or conv.workspace_id != workspace_id:
+            raise ConversationNotFound("message not found")
+        await self._session.delete(msg)
+        await self._session.commit()
+        await StoredFileService(
+            self._session, self._bus, storage=self._storage
+        ).delete_files_by_owner(
+            workspace_id=workspace_id,
+            owner_type="message",
+            owner_id=message_id,
+            actor_user_id=actor_user_id,
+        )
 
     # ---------------------------------------------------------------- unread count
 

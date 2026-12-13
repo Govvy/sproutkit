@@ -38,7 +38,9 @@ class RecordingBus(EventBus):
     ) -> None:
         self.events.append((subject, payload, correlation_id, transient))
 
-    async def subscribe(self, subject: str, handler, *, fanout: bool = False) -> str:
+    async def subscribe(
+        self, subject: str, handler, *, fanout: bool = False, name: str = "default"
+    ) -> str:
         self.subscribed.append((subject, fanout))
         return f"{subject}:sub"
 
@@ -105,7 +107,9 @@ class ReplayBus(EventBus):
                 for handler in list(handlers):
                     await handler(envelope.payload, envelope.metadata)
 
-    async def subscribe(self, subject: str, handler, *, fanout: bool = False) -> str:
+    async def subscribe(
+        self, subject: str, handler, *, fanout: bool = False, name: str = "default"
+    ) -> str:
         subscription_id = f"{subject}:sub{len(self._subjects_by_id)}"
         self._subjects_by_id[subscription_id] = subject
         self._handlers.setdefault(subject, []).append(handler)

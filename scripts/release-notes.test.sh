@@ -22,7 +22,20 @@ cd "$TMP"
 git init -q
 git config user.email "test@example.com"
 git config user.name "test"
-git commit -qm init --allow-empty
+cat > TEMPLATE_PATHS <<'PATHS'
+# fixture manifest
+apps/*/src/project/**
+docs/project/**
+PATHS
+cat > CHANGELOG.md <<'LOG'
+# Changelog
+
+## [Unreleased]
+
+- An old entry that already names `docs/stale/**`.
+LOG
+git add TEMPLATE_PATHS CHANGELOG.md
+git commit -qm init
 echo "out-of-range pair target" > oor-target.txt
 git add oor-target.txt
 git commit -qm "feat(db): out-of-range pair target (#105)"
@@ -114,4 +127,125 @@ if bash scripts/release-notes.sh >/dev/null 2>&1; then
   fail "missing args exited 0 instead of failing loudly"
 fi
 
-echo "TEST PASS: grouped by area, pair dropped, chain restored, out-of-range pair hidden, lone revert and unlabelled listed, bad refs fail"
+
+# Path-list check: TEMPLATE_PATHS changes need a CHANGELOG line added in range.
+ERR="$(mktemp "$TMP/err-XXXXXX")"
+run() {  # $1=base, $2=head; sets RC, STDOUT, STDERR
+  RC=0
+  STDOUT="$(bash scripts/release-notes.sh "$1" "$2" 2>"$ERR")" || RC=$?
+  STDERR="$(cat "$ERR")"
+}
+case_commit() {  # $1=tag, $2=subject; commits the working tree changes
+  git add -A -- TEMPLATE_PATHS CHANGELOG.md
+  git commit -qm "$2"
+  git tag "$1"
+}
+expect_fail() {  # $1=label; run() must have been called
+  [ "$RC" -ne 0 ] || fail "$1: exited 0"
+  [ -z "$STDOUT" ] || fail "$1: printed a report despite failing"
+}
+
+# AC-5: unchanged path list, existing range: clean stdout, empty stderr.
+run base head
+[ "$RC" -eq 0 ] || fail "unchanged path list: exit $RC"
+[ -z "$STDERR" ] || fail "unchanged path list: stderr not empty: $STDERR"
+[ "$(printf '%s\n' "$STDOUT" | head -n1)" = "## Slices" ] \
+  || fail "unchanged path list: stdout does not start with '## Slices'"
+
+# AC-2: added pattern, no CHANGELOG line.
+git checkout -q -b br-added head
+echo 'apps/api/tests/project/**' >> TEMPLATE_PATHS
+case_commit added "chore: add a project path (#201)"
+run head added
+expect_fail "added pattern"
+echo "$STDERR" | grep -qF 'apps/api/tests/project/**' || fail "added pattern not named: $STDERR"
+
+# AC-3: removed pattern, no CHANGELOG line.
+git checkout -q -b br-removed head
+grep -vxF 'docs/project/**' TEMPLATE_PATHS > TEMPLATE_PATHS.new
+mv TEMPLATE_PATHS.new TEMPLATE_PATHS
+case_commit removed "chore: drop a project path (#202)"
+run head removed
+expect_fail "removed pattern"
+echo "$STDERR" | grep -qF 'docs/project/**' || fail "removed pattern not named: $STDERR"
+
+# AC-4: all changed patterns (including glob characters and a leading dash)
+# are mentioned in added CHANGELOG lines.
+git checkout -q -b br-mentioned head
+printf '%s\n' 'apps/api/tests/project/**' '-dash/**' >> TEMPLATE_PATHS
+grep -vxF 'docs/project/**' TEMPLATE_PATHS > TEMPLATE_PATHS.new
+mv TEMPLATE_PATHS.new TEMPLATE_PATHS
+printf '%s\n' '- Project paths `apps/api/tests/project/**` and `-dash/**` added, `docs/project/**` removed.' >> CHANGELOG.md
+case_commit mentioned "chore: change project paths (#203)"
+run head mentioned
+[ "$RC" -eq 0 ] || fail "all mentioned: exit $RC: $STDERR"
+[ -z "$STDERR" ] || fail "all mentioned: stderr not empty: $STDERR"
+[ "$(printf '%s\n' "$STDOUT" | head -n1)" = "## Slices" ] \
+  || fail "all mentioned: stdout does not start with '## Slices'"
+
+# Comment-only edit is not a path-list change.
+git checkout -q -b br-commented head
+echo '# a new comment' >> TEMPLATE_PATHS
+case_commit commented "docs: comment the manifest (#204)"
+run head commented
+[ "$RC" -eq 0 ] || fail "comment-only edit: exit $RC: $STDERR"
+
+# A mention that exists at BASE does not count.
+git checkout -q -b br-stale head
+echo 'docs/stale/**' >> TEMPLATE_PATHS
+case_commit stale "chore: add a path mentioned long ago (#205)"
+run head stale
+expect_fail "mention only at BASE"
+echo "$STDERR" | grep -qF 'docs/stale/**' || fail "stale pattern not named: $STDERR"
+
+# Partial mention: only the unmentioned pattern is named.
+git checkout -q -b br-partial head
+printf '%s\n' 'one/**' 'two/**' >> TEMPLATE_PATHS
+echo '- Added `one/**`.' >> CHANGELOG.md
+case_commit partial "chore: add two paths (#206)"
+run head partial
+expect_fail "partial mention"
+echo "$STDERR" | grep -qF 'two/**' || fail "unmentioned pattern not named: $STDERR"
+echo "$STDERR" | grep -qF 'one/**' && fail "mentioned pattern named as missing: $STDERR"
+
+# Glob characters match literally: a concrete path does not mention a glob.
+git checkout -q -b br-globbed head
+echo 'apps/*/x/**' >> TEMPLATE_PATHS
+echo '- Added `apps/api/x/**`.' >> CHANGELOG.md
+case_commit globbed "chore: add a glob path (#207)"
+run head globbed
+expect_fail "glob matched a concrete path"
+
+# Missing TEMPLATE_PATHS at HEAD: every BASE pattern counts as removed.
+git checkout -q -b br-nopaths head
+git rm -q TEMPLATE_PATHS
+git commit -qm "chore: delete the manifest (#208)"
+git tag nopaths
+run head nopaths
+expect_fail "HEAD without TEMPLATE_PATHS"
+echo "$STDERR" | grep -qF 'apps/*/src/project/**' || fail "HEAD missing: pattern not named: $STDERR"
+echo "$STDERR" | grep -qF 'docs/project/**' || fail "HEAD missing: pattern not named: $STDERR"
+
+# Missing TEMPLATE_PATHS at BASE: every HEAD pattern counts as added.
+git checkout -q -b br-restored nopaths
+git checkout -q head -- TEMPLATE_PATHS
+git commit -qm "chore: restore the manifest (#209)"
+git tag restored
+run nopaths restored
+expect_fail "BASE without TEMPLATE_PATHS"
+echo "$STDERR" | grep -qF 'apps/*/src/project/**' || fail "BASE missing: pattern not named: $STDERR"
+echo "$STDERR" | grep -qF 'docs/project/**' || fail "BASE missing: pattern not named: $STDERR"
+
+# A comment-only TEMPLATE_PATHS is an empty list and does not abort the script.
+git checkout -q -b br-onlycomments head
+echo '# nothing owned' > TEMPLATE_PATHS
+case_commit onlycomments "chore: empty the manifest (#210)"
+run onlycomments onlycomments
+[ "$RC" -eq 0 ] || fail "comment-only manifest: exit $RC: $STDERR"
+
+# HEAD behind BASE: the range removed nothing, so patterns only at BASE are
+# not reported as removed.
+run added head
+[ "$RC" -eq 0 ] || fail "HEAD behind BASE: exit $RC: $STDERR"
+
+echo "TEST PASS: grouped by area, pair dropped, chain restored, out-of-range pair hidden, lone revert and unlabelled listed, bad refs fail, path-list changes need a CHANGELOG mention"

@@ -45,6 +45,9 @@ WEBHOOK_DELETE = "webhook:delete"  # unsubscribe
 
 AUDIT_READ = "audit:read"
 
+FILE_CREATE = "file:create"
+FILE_READ = "file:read"
+
 # 403 detail for a caller that lacks deployment-wide superuser power. deps.py's
 # `require_deployment_admin` gate and `ProfileService.delete_account_superuser`
 # both reject a session without the flag and both answer with this one string, so
@@ -87,6 +90,8 @@ PERMISSION_DEFINITIONS: dict[str, dict[str, str]] = {
     WEBHOOK_UPDATE: {"resource": "webhook", "action": "update"},
     WEBHOOK_DELETE: {"resource": "webhook", "action": "delete"},
     AUDIT_READ: {"resource": "audit", "action": "read"},
+    FILE_CREATE: {"resource": "file", "action": "create"},
+    FILE_READ: {"resource": "file", "action": "read"},
 }
 
 # Assignable through roles / the permission-catalog endpoint. Notification
@@ -161,6 +166,8 @@ def permissions_for_role(role_name: str) -> list[str]:
                 MESSAGE_READ,
                 MESSAGE_CREATE,
                 MESSAGE_UPDATE,
+                FILE_CREATE,
+                FILE_READ,
             ]
         case "viewer":
             return [
@@ -172,6 +179,8 @@ def permissions_for_role(role_name: str) -> list[str]:
                 APIKEY_DELETE,
                 MESSAGE_READ,
                 MESSAGE_CREATE,
+                FILE_CREATE,
+                FILE_READ,
             ]
         case _:
             raise ValueError(f"unknown role {role_name}")

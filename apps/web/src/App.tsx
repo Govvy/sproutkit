@@ -22,6 +22,7 @@ import { liveProvider } from "./providers/liveProvider";
 import { accessControlProvider } from "./providers/accessControlProvider";
 import { queryClient } from "./providers/queryClient";
 import { WorkspaceProvider, useWorkspace } from "./contexts/WorkspaceContext";
+import { LocaleSync } from "./i18n/LocaleSync";
 import { AppLayout } from "./components/AppLayout";
 import { LoginPage } from "./pages/LoginPage";
 import { RegisterPage } from "./pages/RegisterPage";
@@ -54,11 +55,8 @@ import { UserSettingsLayout } from "./pages/settings/user/UserSettingsLayout";
 import { userSettings } from "./pages/settings/user/registry";
 import { NotFoundPage } from "./pages/NotFoundPage";
 import { WorkspaceSettingsLayout } from "./pages/settings/workspace/WorkspaceSettingsLayout";
-import { GeneralSection } from "./pages/settings/workspace/sections/GeneralSection";
-import { RolesSection } from "./pages/settings/workspace/sections/RolesSection";
-import { JobsSection } from "./pages/settings/workspace/sections/JobsSection";
-import { UsersSection } from "./pages/settings/workspace/sections/UsersSection";
-import { AuditLogSection } from "./pages/settings/workspace/sections/AuditLogSection";
+import { workspaceSettings } from "./pages/settings/workspace/registry";
+import { settingsRoutes } from "./pages/settings/types";
 import { returnToStore } from "./utils/storage";
 import { projectResources, projectRoutes } from "./project";
 
@@ -184,6 +182,7 @@ export function App() {
               element={
                 <Authenticated key="app" fallback={<ToLogin />}>
                   <AppLayout>
+                    <LocaleSync />
                     <Outlet />
                   </AppLayout>
                 </Authenticated>
@@ -216,11 +215,9 @@ export function App() {
                 <Route path="jobs/:id/runs/:runId" element={<JobRunPage />} />
                 <Route path="settings/workspace" element={<WorkspaceSettingsLayout />}>
                   <Route index element={<Navigate to="general" replace />} />
-                  <Route path="general" element={<GeneralSection />} />
-                  <Route path="roles" element={<RolesSection />} />
-                  <Route path="jobs" element={<JobsSection />} />
-                  <Route path="users" element={<UsersSection />} />
-                  <Route path="audit" element={<AuditLogSection />} />
+                  {settingsRoutes(workspaceSettings.sections).map((r) => (
+                    <Route key={r.path} path={r.path} element={<r.component />} />
+                  ))}
                   <Route
                     path="*"
                     element={<Navigate to="/settings/workspace/general" replace />}

@@ -181,13 +181,13 @@ async def test_disable_then_reenrol_leaves_no_stale_state(app_client, monkeypatc
 def test_otpauth_uri_encodes_issuer_and_email():
     uri = otpauth_uri(
         secret_b32="ABC123",
-        issuer="SaaS Template API",
+        issuer="SproutKit API",
         email="user+test@example.com",
     )
 
     assert uri == (
-        "otpauth://totp/SaaS%20Template%20API:user%2Btest%40example.com"
-        "?secret=ABC123&issuer=SaaS+Template+API&algorithm=SHA1&digits=6&period=30"
+        "otpauth://totp/SproutKit%20API:user%2Btest%40example.com"
+        "?secret=ABC123&issuer=SproutKit+API&algorithm=SHA1&digits=6&period=30"
     )
 
 

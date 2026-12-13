@@ -18,20 +18,20 @@
 # rows, session rows and rate-limit keys. The default is the network pinned
 # below: the api service publishes no ports, so nginx is its only peer. Widen it
 # only for another proxy in front; docs/OPERATIONS.md has the details.
-name: saas-template
+name: sproutkit
 
 services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_USER: saas_template
+      POSTGRES_USER: sproutkit
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in infra/docker/.env}
-      POSTGRES_DB: saas_template
+      POSTGRES_DB: sproutkit
     volumes:
-      - saas_template_pg:/var/lib/postgresql/data
+      - sproutkit_pg:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U saas_template -d saas_template"]
+      test: ["CMD-SHELL", "pg_isready -U sproutkit -d sproutkit"]
       interval: 5s
       timeout: 5s
       retries: 12
@@ -39,9 +39,9 @@ services:
   nats:
     image: nats:2.10-alpine
     restart: unless-stopped
-    command: ["-js", "-sd", "/data", "-m", "8222", "--server_name", "saas-template"]
+    command: ["-js", "-sd", "/data", "-m", "8222", "--server_name", "sproutkit"]
     volumes:
-      - saas_template_nats:/data
+      - sproutkit_nats:/data
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8222/healthz >/dev/null || exit 1"]
       interval: 5s
@@ -56,7 +56,7 @@ services:
     environment:
       ENVIRONMENT: production
       DEBUG: "false"
-      DATABASE_URL: postgresql+asyncpg://saas_template:${POSTGRES_PASSWORD}@postgres:5432/saas_template
+      DATABASE_URL: postgresql+asyncpg://sproutkit:${POSTGRES_PASSWORD}@postgres:5432/sproutkit
       SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY in infra/docker/.env}
       FERNET_KEYS: ${FERNET_KEYS:?set FERNET_KEYS in infra/docker/.env}
       SECRET_ENCRYPT_VERSION: ${SECRET_ENCRYPT_VERSION:-1}
@@ -92,8 +92,8 @@ services:
         condition: service_healthy
 
 volumes:
-  saas_template_pg:
-  saas_template_nats:
+  sproutkit_pg:
+  sproutkit_nats:
 
 # Pinned so FORWARDED_ALLOW_IPS can name the api's peer exactly instead of
 # guessing whichever /24 Docker hands out next.

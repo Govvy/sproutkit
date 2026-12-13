@@ -25,7 +25,10 @@
  * to running unguarded, exactly as before.
  */
 
-const REFRESH_LOCK = "saas-template:auth-refresh";
+import { refreshLockName } from "../lib/appName.ts";
+
+// `import.meta.env` is undefined under `node --test`.
+const REFRESH_LOCK = refreshLockName(import.meta.env?.VITE_APP_NAME);
 
 export function hasRefreshLock(): boolean {
   return typeof navigator !== "undefined" && typeof navigator.locks?.request === "function";

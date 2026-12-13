@@ -7,6 +7,9 @@ export default defineConfig(({ mode }) => {
   // A literal, not a runtime call, so esbuild folds the dev-note branches away
   // and their text never reaches the production bundle.
   const showDevNotes = (env.VITE_ENVIRONMENT ?? mode).toLowerCase().startsWith("dev");
+  // Vite reads VITE_* from process.env after this config runs, so the default
+  // reaches both import.meta.env and the %VITE_APP_NAME% placeholder in index.html.
+  process.env.VITE_APP_NAME = env.VITE_APP_NAME || "SproutKit";
 
   return {
     plugins: [react()],

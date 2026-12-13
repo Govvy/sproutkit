@@ -14,6 +14,8 @@ export type Workspace = {
    * ever false when an owner or admin turned it off.
    */
   onboarding_enabled?: boolean;
+  /** Workspace default UI locale; null when the workspace has none. */
+  default_locale?: string | null;
 };
 
 export type UserProfile = {
@@ -165,7 +167,14 @@ export type Member = {
   role_id: string;
   role: string;
   status: MemberStatus;
+  is_support_user: boolean;
   joined_at?: string;
+};
+
+export type SupportUser = {
+  id: string;
+  display_name: string;
+  avatar_url?: string | null;
 };
 
 export type InvitationStatus =

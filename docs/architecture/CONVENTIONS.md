@@ -49,15 +49,17 @@ Source: ARCHITECTURE.md §6, `apps/api/src/events/`, `apps/api/src/workflows/__i
   Check: `grep -rPzl "\.publish\(\s*[bBfFrRuU]*['\"]|publish_event\(\s*[\w.]+,\s*[bBfFrRuU]*['\"]" apps/api/src --include=*.py` returns nothing;
   `grep -rnE "Subjects\.[A-Z_0-9]+ *\+" apps/api/src` prints only
   `apps/api/src/services/conversations.py` (CONV-EVT-02 in Known deviations).
-- **CONV-EVT-03** Every durable subject has exactly one workflow registered with
+- **CONV-EVT-03** Every durable subject has at least one workflow, registered with
   `registry.register(Subjects.X, handler)` in `build_workflows`
-  (`apps/api/src/workflows/__init__.py`). The set is asserted in
-  `apps/api/tests/test_events.py::test_workflow_registry_wiring`; a new registration updates it.
-  Why: a durable subject with no consumer accumulates in the JetStream stream.
-  Check: `cd apps/api && uv run --extra dev pytest tests/test_events.py::test_workflow_registry_wiring -q` passes.
-  The test asserts the registered set equals a fixed list; it does not compare against
-  `Subjects.ALL`, so a durable subject added to `ALL` with no registration still passes (#1823 in
-  CI check candidates).
+  (`apps/api/src/workflows/__init__.py`) or in a project's `register_workflows`. A subject can
+  have several handlers; `(subject, name)` is unique, `name` defaults to the function name, and a
+  lambda or `functools.partial` passes `name=`. The name is the NATS durable consumer identity, so
+  it does not change once deployed.
+  Why: a durable subject with no consumer accumulates in the JetStream stream; a duplicate or
+  unnamed handler would share or lose a consumer.
+  Check: `cd apps/api && uv run --extra dev pytest tests/test_events.py::test_workflow_registry_wiring tests/test_events.py -q` passes.
+  The wiring test asserts every durable subject in `Subjects.ALL` has a handler; the registry
+  tests assert duplicate and unusable names raise.
 - **CONV-EVT-04** A transient subject (realtime fan-out, nothing persisted) is listed in
   `TRANSIENT_SUBJECTS`, is published with `transient=True`, and its workflow is registered with
   `fanout=True`. A durable subject is none of these.
@@ -118,14 +120,19 @@ Source: ARCHITECTURE.md §8, `docs/API_VERSIONING.md`, `apps/api/src/api/`.
   `grep -rn "@router.post" apps/api/src/api/routes | grep -v "status_code="` prints only action
   routes (suspend, reactivate, transfer, accept, decline, redeliver, token and credential
   routes under `auth.py` / `oauth.py`); read: a new create route has `status_code=201`.
-- **CONV-API-04** Errors are `HTTPException(status, detail)`, which FastAPI renders as
-  `{"detail": ...}`. Routes do not build `JSONResponse` for errors. Services raise domain
-  exceptions (`WorkspaceNotFound`, `WorkspaceConflict`, ...) and the route maps them to a
-  status. An invalid list query is 422.
-  Why: the web dataProvider reads `detail` as the error message.
-  Check: `grep -rln "JSONResponse" apps/api/src/api/routes` returns nothing;
-  `grep -ln "HTTPException" apps/api/src/services/*.py` prints only the files listed under
-  CONV-API-04 in Known deviations.
+- **CONV-API-04** Every error body is `{"detail": ..., "code": "<snake_case>"}`. Template code
+  raises `ApiError(status, detail, code="...")` from `apps/api/src/api/errors.py`, never a bare
+  `HTTPException`. Services raise `CodedError` subclasses (`WorkspaceNotFound`,
+  `WorkspaceConflict`, ...) that carry a class-default `code`, or a specific one with `code=`
+  at the raise site; the route maps them to a status with `api_error(status, exc)`. Routes do
+  not build `JSONResponse` for errors. An invalid list query is 422. A new code is added to
+  `docs/API_ERRORS.md`; a released code is never renamed. A bare `HTTPException` in adopter
+  code still works and gets the status-derived code.
+  Why: the web app translates errors by `code` (D-09); `detail` stays the English text
+  the dataProvider shows when no translation exists.
+  Check: `cd apps/api && uv run --extra dev pytest tests/test_error_codes.py -q` passes (no
+  `HTTPException(` in `src/` outside `src/project/`; every code is documented);
+  `grep -rln "JSONResponse" apps/api/src/api/routes` returns nothing.
 - **CONV-API-05** A path or query id that is not a valid UUID is 422 on a route whose param is
   typed `uuid.UUID` (FastAPI validates it); it is 404 `{"detail": "not found"}` on a route that
   looks the id up as a string (`apps/api/src/api/errors.py`). A well-formed id that names
@@ -299,6 +306,18 @@ Known deviation.
   Why: `node --test` cannot load `.tsx` or resolve the `@/` alias (it is defined only in
   `tsconfig.json` and `vite.config.ts`); `types.ts` is imported by 12 files.
   Check: `cd apps/web && npm test` passes; read: a new API shape is added to `types.ts`, not declared in a page.
+- **CONV-FE-08** UI text is read with `const { t } = useTranslation()` and `t("<domain>.<feature>.<name>")`
+  from `react-i18next`. The English text is in `apps/web/src/i18n/locales/en/<domain>.json`;
+  the file name is the first key segment. Keys are lowercase `snake_case`, three or four
+  segments, named by feature, never by file or component. Values use `{{var}}` for
+  interpolation and i18next `_one`/`_other` suffixes for plurals, never string concatenation.
+  The pseudo-locale `en-XA` is generated from `en`. A language is added by adding its folder
+  under `locales/`. Pages written before the milestone `00b - Localisation` moves their text
+  are not yet compliant.
+  Why: D-09; a key with no `en` entry logs `[i18n] missing key` in development, which fails
+  the e2e test that renders it (`apps/web/e2e/fixtures.ts`).
+  Check: `cd apps/web && npm run test:e2e` passes; read: new UI text in a diff is a `t()` call
+  with an `en` catalog entry.
 
 ## CFG — configuration
 
@@ -313,9 +332,10 @@ Source: `apps/api/src/settings.py`, `apps/api/.env.example`, `docs/FEATURE_FLAGS
   | event bus | `EVENT_BUS_DRIVER` | `build_event_bus` in `apps/api/src/events/factory.py` | `inprocess` |
   | secret store | `SECRET_STORE_DRIVER` | `apps/api/src/secrets/factory.py` | `db` |
   | email | `EMAIL_DRIVER` | `apps/api/src/email/factory.py` | `console` |
+  | storage | `STORAGE_DRIVER` | `build_storage` in `apps/api/src/storage/factory.py` | `local` |
 
   Why: adopters who do not need a backend run without it (ADMISSION.md Gate 3).
-  Check: `grep -rnE "settings\.(event_bus_driver|secret_store_driver|email_driver)" apps/api/src | grep -v "factory.py"` returns nothing.
+  Check: `grep -rnE "settings\.(event_bus_driver|secret_store_driver|email_driver|storage_driver)" apps/api/src | grep -v "factory.py"` returns nothing.
 - **CONV-CFG-02** A new setting is a field in `apps/api/src/settings.py` and an entry in
   `apps/api/.env.example` with a comment. Secrets are not committed.
   Why: the template file is the list of what an operator can set.
@@ -338,8 +358,8 @@ adding a new one needs a DECISIONS entry.
 | Rule | Deviation |
 |---|---|
 | CONV-EVT-02 | `apps/api/src/services/conversations.py:746` builds the subject as `Subjects.CONVERSATIONS + ".renamed"` behind a `hasattr` fallback. The constant exists, so the fallback is dead code. |
-| CONV-API-02 | `apps/api/src/api/routes/conversations.py` builds its list queries without `apply_query`. |
-| CONV-API-04 | `apps/api/src/services/profile_helpers.py`, `profiles.py` and `search_export.py` import `HTTPException`. |
+| CONV-API-02 | `apps/api/src/api/routes/conversations.py` builds its list queries without `apply_query`. `GET /members/support-users` in `apps/api/src/api/routes/members.py` returns the whole designated set in a fixed server order without `parse_query`/`apply_query` (D-10). |
+| CONV-API-04 | `apps/api/src/services/profile_helpers.py`, `profiles.py` and `search_export.py` raise `ApiError` (an HTTP error) from the service layer instead of a `CodedError`. |
 | CONV-AUTH-03 | `apps/api/src/api/routes/jobs.py` (lines 237 and 280) checks `api_key.permissions` inside the route for the `/jobs/{id}` and run routes. |
 | CONV-DATA-05 | `apps/api/src/api/routes/admin.py` (two routes) and `notifications.py` call `db.commit()`. |
 | CONV-CFG-02 | `AUTH_IP_MAIL_MAX_ATTEMPTS` and `AUTH_IP_MAIL_WINDOW_SECONDS` are settings with no `.env.example` entry. |
@@ -356,7 +376,7 @@ them.
 | Rule | Proposed mechanism | Issue |
 |---|---|---|
 | CONV-EVT-02, 05, 06 | The `grep` commands above, including the `Subjects.X +` one, as one `make conventions-check` target, run in the `ci` workflow. | #1822 |
-| CONV-EVT-03 | Pytest test: every durable subject in `Subjects.ALL` has a registered workflow; every transient subject is in `TRANSIENT_SUBJECTS` and registered with `fanout=True`. | #1823 |
+| CONV-EVT-03 | Remaining: a pytest assertion that every transient subject in `Subjects.ALL` is in `TRANSIENT_SUBJECTS` and registered with `fanout=True` (the durable half is in `test_workflow_registry_wiring`). | #1823 |
 | CONV-AUTH-01 | Pytest test over each router's `routes`: every route that depends on `get_current_workspace_id` also depends on a `require_permission` or `require_key_permission` checker, with an allowlist for the routes under Known deviations and the guards named in CONV-AUTH-01. | #1824 |
 | CONV-AUTH-03 | `grep` in the `make conventions-check` target, with the jobs routes allowlisted until they move into `deps.py`. | #1828 |
 | CONV-AUTH-04 | `node --test` on `apps/web/src/App.tsx` routes: every route path outside the `/` layout is in the public set of CONV-AUTH-04. | #1825 |

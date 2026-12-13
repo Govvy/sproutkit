@@ -45,10 +45,6 @@ def _guarded_permissions() -> set[str]:
             # Route deleted between glob and import; still fails below
             # with the actionable message.
             module = None
-        except NameError:
-            # A guard referencing an undefined name raises NameError at
-            # import; still fails below with the actionable message.
-            module = None
         for name in names:
             value = getattr(module, name, None) if module is not None else None
             if value is None:
@@ -212,10 +208,12 @@ async def test_owner_and_admin_defaults_keep_registry_order():
         "webhook:update",
         "webhook:delete",
         "audit:read",
+        "file:create",
+        "file:read",
         "*",
     ]
     assert admin == [p for p in owner if p not in {"workspace:delete", "*"}]
-    assert admin[-1] == "audit:read"
+    assert admin[-1] == "file:read"
 
 
 async def test_seeded_system_rows_store_registry_ordered_permissions(app_client):
@@ -270,6 +268,76 @@ async def test_sync_system_role_permissions_rewrites_shuffled_system_rows(app_cl
         assert await WorkspaceService(session).sync_system_role_permissions() == 0
 
 
+async def test_file_permissions_in_catalog_and_system_defaults(app_client):
+    # T001 / AC-6 (#1849): file:create and file:read are assignable catalog
+    # permissions, in the editor/viewer/admin defaults, and "*" for owner.
+    assert perms.FILE_CREATE == "file:create"
+    assert perms.FILE_READ == "file:read"
+    assert "file:create" in perms.ALL_PERMISSIONS
+    assert "file:read" in perms.ALL_PERMISSIONS
+    for role_name in ("editor", "viewer", "admin"):
+        granted = perms.permissions_for_role(role_name)
+        assert "file:create" in granted, role_name
+        assert "file:read" in granted, role_name
+    assert "*" in perms.permissions_for_role("owner")
+
+    client = app_client
+    owner = await register_user(client, "file-perms-owner@example.com")
+    ws = await create_workspace(client, owner)
+    resp = await client.get("/api/v1/roles/permission-catalog", headers=ws_headers(owner, ws["id"]))
+    assert resp.status_code == 200, resp.text
+    catalog = resp.json()["catalog"]
+    assert "file:create" in catalog
+    assert "file:read" in catalog
+
+
+async def test_file_permissions_sync_rewrites_system_roles_leaves_custom(app_client):
+    # T001 / AC-6 (#1849): a pre-existing workspace converges at the next
+    # sync_system_role_permissions: system editor/viewer rows gain the file
+    # permissions, a custom role row is byte-identical afterwards.
+    client = app_client
+    owner = await register_user(client, "file-sync-owner@example.com")
+    ws = await create_workspace(client, owner)
+    headers = ws_headers(owner, ws["id"])
+    custom = await client.post(
+        "/api/v1/roles",
+        json={"name": "ci-reader", "permissions": ["workspace:read"]},
+        headers=headers,
+    )
+    assert custom.status_code == 201, custom.text
+    custom_id = custom.json()["id"]
+
+    async with SessionFactory() as session:
+        for name in ("editor", "viewer"):
+            role = await session.scalar(
+                select(Role).where(
+                    Role.workspace_id == ws["id"],
+                    Role.name == name,
+                    Role.system.is_(True),
+                )
+            )
+            assert role is not None
+            role.permissions = [p for p in role.permissions if not p.startswith("file:")]
+        await session.commit()
+
+    async with SessionFactory() as session:
+        await WorkspaceService(session).sync_system_role_permissions()
+
+    async with SessionFactory() as session:
+        for name in ("editor", "viewer"):
+            role = await session.scalar(
+                select(Role).where(
+                    Role.workspace_id == ws["id"],
+                    Role.name == name,
+                    Role.system.is_(True),
+                )
+            )
+            assert "file:create" in role.permissions, name
+            assert "file:read" in role.permissions, name
+        custom_role = await session.get(Role, custom_id)
+        assert custom_role.permissions == ["workspace:read"]
+
+
 # ------------------------------------------------------- registry + catalog
 
 
@@ -286,7 +354,7 @@ async def test_permission_registry_covers_route_guards():
 
 def test_guarded_permissions_accepts_external_register_permission():
     """Issue #1780: a guard using register_permission outside permissions.py passes,
-    and an unknown guard names the corrective step."""
+    and an unknown guard raises at import instead of falling back."""
     import sys
 
     route_path = ROUTES_DIR / "zz_tmp_external_orders.py"
@@ -324,7 +392,7 @@ def test_guarded_permissions_accepts_external_register_permission():
         "    return {}\n"
     )
     try:
-        with pytest.raises(AssertionError, match="register_permission"):
+        with pytest.raises(NameError, match="DOES_NOT_EXIST_XYZ"):
             _guarded_permissions()
     finally:
         unknown_path.unlink(missing_ok=True)

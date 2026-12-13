@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,6 +17,7 @@ from src.api.deps import (
     require_session_user,
     resolve_auth_principal,
 )
+from src.api.errors import ApiError, api_error
 from src.core.dates import ensure_utc, iso_or_none, now_utc
 from src.core.permissions import MEMBER_CREATE, MEMBER_DELETE
 from src.db.session import get_db
@@ -76,7 +77,7 @@ async def list_invitations(
             stmt, Invitation, spec, sortable=_INVITATION_SORTABLE, filterable=_INVITATION_FILTERABLE
         )
     except InvalidQuery as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
     count = await db.execute(select(func.count()).select_from(stmt.order_by(None).subquery()))
     total = count.scalar_one()
     if not spec.sort_by:
@@ -100,10 +101,14 @@ async def create_invitation(
     service = WorkspaceService(db, container.bus)
     workspace = await service.get_workspace(workspace_id)
     if workspace is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "workspace not found")
+        raise ApiError(status.HTTP_404_NOT_FOUND, "workspace not found", code="workspace_not_found")
     role = await db.get(Role, body.role_id)
     if role is None or role.workspace_id != workspace_id:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "unknown role for this workspace")
+        raise ApiError(
+            status.HTTP_400_BAD_REQUEST,
+            "unknown role for this workspace",
+            code="role_not_found",
+        )
     try:
         invite = await service.create_invitation(
             workspace=workspace,
@@ -113,7 +118,7 @@ async def create_invitation(
             ip_address=request.client.host if request.client else None,
         )
     except WorkspaceError as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+        raise api_error(status.HTTP_409_CONFLICT, exc) from None
     return _invite_dict(invite)
 
 
@@ -137,9 +142,9 @@ async def revoke_invitation(
             ip_address=request.client.host if request.client else None,
         )
     except WorkspaceForbidden as exc:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from None
+        raise api_error(status.HTTP_403_FORBIDDEN, exc) from None
     except WorkspaceError as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
 
 
 @router.post("/accept")
@@ -159,15 +164,17 @@ async def accept_invitation(
             await db.execute(select(Invitation).where(Invitation.token == token))
         ).scalar_one_or_none()
         if invite is None or invite.workspace_id != workspace_id:
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST, "invitation not found in this workspace"
+            raise ApiError(
+                status.HTTP_400_BAD_REQUEST,
+                "invitation not found in this workspace",
+                code="invitation_not_found",
             )
     try:
         workspace = await WorkspaceService(db, container.bus).accept_invitation(
             token, user, ip_address=request.client.host if request.client else None
         )
     except WorkspaceError as exc:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+        raise api_error(status.HTTP_400_BAD_REQUEST, exc) from None
     return {"workspace_id": workspace.id, "workspace_name": workspace.name}
 
 
@@ -213,11 +220,11 @@ async def resend_invitation(
             ip_address=request.client.host if request.client else None,
         )
     except WorkspaceForbidden as exc:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from None
+        raise api_error(status.HTTP_403_FORBIDDEN, exc) from None
     except WorkspaceConflict as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+        raise api_error(status.HTTP_409_CONFLICT, exc) from None
     except WorkspaceError as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
     return _invite_dict(invite)
 
 
@@ -235,7 +242,11 @@ async def decline_invitation(
     if principal.api_key is not None:
         invite = await db.get(Invitation, invitation_id)
         if invite is None or invite.workspace_id != workspace_id:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "invitation not found in this workspace")
+            raise ApiError(
+                status.HTTP_404_NOT_FOUND,
+                "invitation not found in this workspace",
+                code="invitation_not_found",
+            )
     try:
         invite = await WorkspaceService(db, container.bus).decline_invitation(
             invitation_id,
@@ -243,7 +254,7 @@ async def decline_invitation(
             ip_address=request.client.host if request.client else None,
         )
     except WorkspaceConflict as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+        raise api_error(status.HTTP_409_CONFLICT, exc) from None
     except WorkspaceError as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
     return _invite_dict(invite)

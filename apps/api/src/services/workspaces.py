@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import enum
 import logging
 import secrets
 import uuid
@@ -10,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.dates import ensure_utc, now_utc
+from src.core.errors import CodedError
 from src.core.permissions import (
     ALL_PERMISSIONS,
     KEY_ONLY_PERMISSIONS,
@@ -33,20 +35,27 @@ from src.services.serializers import ONBOARDING_ENABLED_FLAG
 logger = logging.getLogger(__name__)
 
 
-class WorkspaceError(Exception):
-    pass
+class _Unchanged(enum.Enum):
+    UNCHANGED = enum.auto()
+
+
+UNCHANGED = _Unchanged.UNCHANGED
+
+
+class WorkspaceError(CodedError):
+    code = "workspace_error"
 
 
 class WorkspaceForbidden(WorkspaceError):
-    pass
+    code = "workspace_forbidden"
 
 
 class WorkspaceConflict(WorkspaceError):
-    pass
+    code = "workspace_conflict"
 
 
 class WorkspaceNotFound(WorkspaceError):
-    pass
+    code = "workspace_not_found"
 
 
 # Which member statuses may take over a workspace, decided per status rather
@@ -226,15 +235,20 @@ class WorkspaceService:
     ) -> Workspace:
         name = name.strip()
         if not name:
-            raise WorkspaceError("workspace name cannot be blank")
+            raise WorkspaceError("workspace name cannot be blank", code="workspace_name_blank")
         if self.single_workspace_enabled() and not allow_single_workspace_bootstrap:
             existing = await self.get_single_workspace()
             if existing is not None:
-                raise WorkspaceForbidden("single-workspace mode: only one workspace is allowed")
+                raise WorkspaceForbidden(
+                    "single-workspace mode: only one workspace is allowed",
+                    code="workspace_single_mode_limit",
+                )
         slug = slug or _slugify(name)
         exists = await self._session.execute(select(Workspace).where(Workspace.slug == slug))
         if exists.scalar_one_or_none():
-            raise WorkspaceError("a workspace with that slug already exists")
+            raise WorkspaceError(
+                "a workspace with that slug already exists", code="workspace_slug_taken"
+            )
         workspace = Workspace(
             name=name, slug=slug, description=description, created_by_user_id=owner.id
         )
@@ -290,6 +304,8 @@ class WorkspaceService:
         name: str | None = None,
         description: str | None = None,
         onboarding_enabled: bool | None = None,
+        # None clears the default, so "leave unchanged" needs its own sentinel.
+        default_locale: str | None | _Unchanged = UNCHANGED,
         # Required: every write names its actor for the audit trail; a system
         # caller passes an explicit actor instead (see create_custom_role).
         actor: User,
@@ -297,12 +313,12 @@ class WorkspaceService:
     ) -> Workspace:
         workspace = await self._session.get(Workspace, workspace_id)
         if workspace is None:
-            raise WorkspaceError("workspace not found")
+            raise WorkspaceError("workspace not found", code="workspace_not_found")
         changes: dict = {}
         if name is not None:
             name = name.strip()
             if not name:
-                raise WorkspaceError("workspace name cannot be blank")
+                raise WorkspaceError("workspace name cannot be blank", code="workspace_name_blank")
         if name is not None and name != workspace.name:
             changes["name"] = {"from": workspace.name, "to": name}
             workspace.name = name
@@ -324,6 +340,9 @@ class WorkspaceService:
                 if not onboarding_enabled:
                     flags[ONBOARDING_ENABLED_FLAG] = False
                 workspace.flags = flags
+        if default_locale is not UNCHANGED and default_locale != workspace.default_locale:
+            changes["default_locale"] = {"from": workspace.default_locale, "to": default_locale}
+            workspace.default_locale = default_locale
         await self._session.commit()
         if changes:
             await publish_audit(
@@ -348,9 +367,12 @@ class WorkspaceService:
     ) -> None:
         workspace = await self._session.get(Workspace, workspace_id)
         if workspace is None:
-            raise WorkspaceError("workspace not found")
+            raise WorkspaceError("workspace not found", code="workspace_not_found")
         if self.single_workspace_enabled():
-            raise WorkspaceForbidden("single-workspace mode: workspaces cannot be deleted")
+            raise WorkspaceForbidden(
+                "single-workspace mode: workspaces cannot be deleted",
+                code="workspace_single_mode_no_delete",
+            )
         name = workspace.name
 
         # --- Cascade delete workspace-scoped data (see src/db/cascade.py).
@@ -498,7 +520,7 @@ class WorkspaceService:
     ) -> tuple[WorkspaceMember, Role]:
         membership = await self.get_membership(workspace_id, actor.id)
         if membership is None:
-            raise WorkspaceForbidden("you are not a member of this workspace")
+            raise WorkspaceForbidden("you are not a member of this workspace", code="not_a_member")
         return membership
 
     # ---------------------------------------------------------------- members
@@ -525,18 +547,25 @@ class WorkspaceService:
     ) -> WorkspaceMember:
         _, actor_role = await self._require_active_member(workspace_id, actor)
         if not is_manager_role_name(actor_role.name):
-            raise WorkspaceForbidden("only the workspace owner or an admin can change roles")
+            raise WorkspaceForbidden(
+                "only the workspace owner or an admin can change roles",
+                code="workspace_manager_required",
+            )
         member = await self._session.get(WorkspaceMember, member_id)
         if member is None or member.workspace_id != workspace_id:
-            raise WorkspaceError("member not found in workspace")
+            raise WorkspaceError("member not found in workspace", code="member_not_found")
         current_role = await self._session.get(Role, member.role_id)
         if current_role is not None and is_owner_role_name(current_role.name):
-            raise WorkspaceConflict("cannot change the workspace owner's role")
+            raise WorkspaceConflict(
+                "cannot change the workspace owner's role", code="workspace_owner_role_immutable"
+            )
         role = await self._session.get(Role, role_id)
         if role is None or role.workspace_id != workspace_id:
-            raise WorkspaceError("role not found in workspace")
+            raise WorkspaceError("role not found in workspace", code="role_not_found")
         if is_owner_role_name(role.name):
-            raise WorkspaceConflict("cannot assign the owner role")
+            raise WorkspaceConflict(
+                "cannot assign the owner role", code="workspace_owner_role_not_assignable"
+            )
         from_role = current_role.name if current_role is not None else None
         member.role_id = role.id
         await self._session.commit()
@@ -582,12 +611,14 @@ class WorkspaceService:
     ) -> None:
         member = await self._session.get(WorkspaceMember, member_id)
         if member is None or member.workspace_id != workspace_id:
-            raise WorkspaceError("member not found in workspace")
+            raise WorkspaceError("member not found in workspace", code="member_not_found")
         if member.user_id == actor.id:
-            raise WorkspaceError("cannot remove yourself")
+            raise WorkspaceError("cannot remove yourself", code="member_cannot_remove_self")
         role = await self._session.get(Role, member.role_id)
         if role and is_owner_role_name(role.name):
-            raise WorkspaceError("cannot remove the workspace owner")
+            raise WorkspaceError(
+                "cannot remove the workspace owner", code="workspace_owner_cannot_be_removed"
+            )
         user_id = member.user_id
         workspace = await self._session.get(Workspace, workspace_id)
         workspace_name = workspace.name if workspace else "workspace"
@@ -631,10 +662,12 @@ class WorkspaceService:
         )
         member = (await self._session.execute(stmt)).scalar_one_or_none()
         if member is None:
-            raise WorkspaceError("membership not found")
+            raise WorkspaceError("membership not found", code="not_a_member")
         role = await self._session.get(Role, member.role_id)
         if role and is_owner_role_name(role.name):
-            raise WorkspaceError("owners cannot leave the workspace")
+            raise WorkspaceError(
+                "owners cannot leave the workspace", code="workspace_owner_cannot_leave"
+            )
         workspace = await self._session.get(Workspace, workspace_id)
         workspace_name = workspace.name if workspace else "workspace"
         await self._session.delete(member)
@@ -666,7 +699,10 @@ class WorkspaceService:
     ) -> tuple[WorkspaceMember, Role]:
         member, actor_role = await self._require_active_member(workspace_id, actor)
         if not is_manager_role_name(actor_role.name):
-            raise WorkspaceForbidden("only the workspace owner or an admin can manage members")
+            raise WorkspaceForbidden(
+                "only the workspace owner or an admin can manage members",
+                code="workspace_manager_required",
+            )
         return member, actor_role
 
     async def suspend_member(
@@ -680,16 +716,20 @@ class WorkspaceService:
         await self._require_manager(workspace_id, actor)
         member = await self._session.get(WorkspaceMember, member_id)
         if member is None or member.workspace_id != workspace_id:
-            raise WorkspaceError("member not found in workspace")
+            raise WorkspaceError("member not found in workspace", code="member_not_found")
         if member.user_id == actor.id:
-            raise WorkspaceConflict("cannot suspend yourself")
+            raise WorkspaceConflict("cannot suspend yourself", code="member_cannot_suspend_self")
         role = await self._session.get(Role, member.role_id)
         if role is not None and is_owner_role_name(role.name):
-            raise WorkspaceConflict("cannot suspend the workspace owner")
+            raise WorkspaceConflict(
+                "cannot suspend the workspace owner", code="workspace_owner_cannot_be_suspended"
+            )
         if member.status == MemberStatus.SUSPENDED.value:
             return member
         if not _SUSPEND_ALLOWED.get(member.status, False):
-            raise WorkspaceConflict("cannot suspend a member in this state")
+            raise WorkspaceConflict(
+                "cannot suspend a member in this state", code="member_not_suspendable"
+            )
         member.status = "suspended"
         await self._session.commit()
         await publish_audit(
@@ -715,9 +755,9 @@ class WorkspaceService:
         await self._require_manager(workspace_id, actor)
         member = await self._session.get(WorkspaceMember, member_id)
         if member is None or member.workspace_id != workspace_id:
-            raise WorkspaceError("member not found in workspace")
+            raise WorkspaceError("member not found in workspace", code="member_not_found")
         if not _REACTIVATE_ALLOWED.get(member.status, False):
-            raise WorkspaceConflict("member is not suspended")
+            raise WorkspaceConflict("member is not suspended", code="member_not_suspended")
         member.status = "active"
         await self._session.commit()
         await publish_audit(
@@ -732,6 +772,40 @@ class WorkspaceService:
         )
         return member
 
+    async def set_support_designation(
+        self,
+        workspace_id: str,
+        member_id: str,
+        designated: bool,
+        *,
+        actor: User,
+        ip_address: str | None = None,
+    ) -> WorkspaceMember:
+        await self._require_active_member(workspace_id, actor)
+        member = await self._session.get(WorkspaceMember, member_id)
+        if member is None or member.workspace_id != workspace_id:
+            raise WorkspaceError("member not found in workspace", code="member_not_found")
+        if designated and member.status not in ACTIVE_MEMBERSHIP_STATUSES:
+            raise WorkspaceConflict(
+                "only an active member can be designated a support user",
+                code="member_not_designatable",
+            )
+        if bool(member.is_support_user) == designated:
+            return member
+        member.is_support_user = designated
+        await self._session.commit()
+        await publish_audit(
+            self._bus,
+            workspace_id=workspace_id,
+            resource_type="member",
+            resource_id=member.id,
+            action="member.support_designated" if designated else "member.support_undesignated",
+            actor_user_id=actor.id,
+            details={"user_id": member.user_id, "is_support_user": designated},
+            ip_address=ip_address,
+        )
+        return member
+
     async def transfer_ownership(
         self,
         workspace_id: str,
@@ -742,15 +816,21 @@ class WorkspaceService:
     ) -> WorkspaceMember:
         membership = await self.get_membership(workspace_id, actor.id)
         if membership is None or not is_owner_role_name(membership[1].name):
-            raise WorkspaceForbidden("only the workspace owner can transfer ownership")
+            raise WorkspaceForbidden(
+                "only the workspace owner can transfer ownership", code="workspace_owner_required"
+            )
         actor_member, _ = membership
         target = await self._session.get(WorkspaceMember, new_owner_membership_id)
         if target is None or target.workspace_id != workspace_id:
-            raise WorkspaceError("member not found in workspace")
+            raise WorkspaceError("member not found in workspace", code="member_not_found")
         if not _TRANSFER_ELIGIBLE.get(target.status, False):
-            raise WorkspaceConflict("new owner must be an active member")
+            raise WorkspaceConflict(
+                "new owner must be an active member", code="ownership_transfer_target_inactive"
+            )
         if target.user_id == actor.id:
-            raise WorkspaceConflict("you already own this workspace")
+            raise WorkspaceConflict(
+                "you already own this workspace", code="ownership_transfer_already_owner"
+            )
         owner_role = await self._role_by_name(workspace_id, "owner")
         admin_role = await self._role_by_name(workspace_id, "admin")
         target_role = await self._session.get(Role, target.role_id)
@@ -808,10 +888,11 @@ class WorkspaceService:
         await self._require_manager(workspace_id, actor)
         invite = await self._session.get(Invitation, invitation_id)
         if invite is None or invite.workspace_id != workspace_id:
-            raise WorkspaceError("invitation not found")
+            raise WorkspaceError("invitation not found", code="invitation_not_found")
         if invite.status in ("accepted", "revoked"):
             raise WorkspaceConflict(
-                f"invitation is {invite.status} and cannot be re-sent; invite this address again"
+                f"invitation is {invite.status} and cannot be re-sent; invite this address again",
+                code="invitation_not_resendable",
             )
         if invite.status == "pending" and ensure_utc(invite.expires_at) >= now_utc():
             return invite
@@ -864,9 +945,13 @@ class WorkspaceService:
     ) -> Invitation:
         email = email.lower()
         if (workspace.flags or {}).get("invites_enabled") is False:
-            raise WorkspaceError("invitations are disabled for this workspace")
+            raise WorkspaceError(
+                "invitations are disabled for this workspace", code="invitations_disabled"
+            )
         if is_owner_role_name(role.name):
-            raise WorkspaceConflict("cannot invite a user to the owner role")
+            raise WorkspaceConflict(
+                "cannot invite a user to the owner role", code="invitation_owner_role_not_allowed"
+            )
         duplicate = await self._session.execute(
             select(Invitation).where(
                 Invitation.workspace_id == workspace.id,
@@ -875,7 +960,10 @@ class WorkspaceService:
             )
         )
         if duplicate.scalar_one_or_none():
-            raise WorkspaceError("a pending invitation already exists for this email")
+            raise WorkspaceError(
+                "a pending invitation already exists for this email",
+                code="invitation_already_pending",
+            )
         invite = Invitation(
             workspace_id=workspace.id,
             email=email,
@@ -970,13 +1058,15 @@ class WorkspaceService:
     ) -> Invitation:
         invite = await self._session.get(Invitation, invitation_id)
         if invite is None or invite.email != user.email.lower():
-            raise WorkspaceError("invitation not found")
+            raise WorkspaceError("invitation not found", code="invitation_not_found")
         if invite.status != "pending":
-            raise WorkspaceConflict("invitation is no longer pending")
+            raise WorkspaceConflict(
+                "invitation is no longer pending", code="invitation_not_pending"
+            )
         if ensure_utc(invite.expires_at) < now_utc():
             invite.status = "revoked"
             await self._session.commit()
-            raise WorkspaceConflict("invitation has expired")
+            raise WorkspaceConflict("invitation has expired", code="invitation_expired")
         invite.status = "declined"
         await self._session.commit()
         await publish_audit(
@@ -1002,9 +1092,9 @@ class WorkspaceService:
         await self._require_manager(workspace_id, actor)
         invite = await self._session.get(Invitation, invitation_id)
         if invite is None or invite.workspace_id != workspace_id:
-            raise WorkspaceError("invitation not found")
+            raise WorkspaceError("invitation not found", code="invitation_not_found")
         if invite.status != "pending":
-            raise WorkspaceError("invitation is no longer pending")
+            raise WorkspaceError("invitation is no longer pending", code="invitation_not_pending")
         invite.status = "revoked"
         await self._session.commit()
         await publish_audit(
@@ -1026,13 +1116,17 @@ class WorkspaceService:
         result = await self._session.execute(stmt)
         invite = result.scalar_one_or_none()
         if invite is None or invite.status != "pending":
-            raise WorkspaceError("invitation not found or no longer valid")
+            raise WorkspaceError(
+                "invitation not found or no longer valid", code="invitation_invalid"
+            )
         if ensure_utc(invite.expires_at) < now_utc():
             invite.status = "revoked"
             await self._session.commit()
-            raise WorkspaceError("invitation has expired")
+            raise WorkspaceError("invitation has expired", code="invitation_expired")
         if invite.email != user.email.lower():
-            raise WorkspaceError("this invitation was issued for a different email")
+            raise WorkspaceError(
+                "this invitation was issued for a different email", code="invitation_email_mismatch"
+            )
 
         existing = await self._session.execute(
             select(WorkspaceMember).where(
@@ -1117,7 +1211,7 @@ class WorkspaceService:
     async def get_role(self, workspace_id: str, role_id: str) -> Role:
         role = await self._session.get(Role, role_id)
         if role is None or role.workspace_id != workspace_id:
-            raise WorkspaceNotFound("role not found")
+            raise WorkspaceNotFound("role not found", code="role_not_found")
         return role
 
     async def _single_workspace_role(self, workspace_id: str) -> Role:
@@ -1159,7 +1253,10 @@ class WorkspaceService:
         else:
             oldest = min(roles.values(), key=lambda r: (r.created_at, r.name), default=None)
             if oldest is None:
-                raise WorkspaceError(f"workspace {workspace_id} has no non-owner role to join")
+                raise WorkspaceError(
+                    f"workspace {workspace_id} has no non-owner role to join",
+                    code="workspace_no_joinable_role",
+                )
             logger.warning(
                 "SINGLE_WORKSPACE_DEFAULT_ROLE=%r, %r, 'editor' and 'admin' all absent in "
                 "workspace %s; granting oldest remaining role %r",
@@ -1201,7 +1298,7 @@ class WorkspaceService:
         result = await self._session.execute(stmt)
         role = result.scalar_one_or_none()
         if role is None:
-            raise WorkspaceError(f"role {name} not found")
+            raise WorkspaceError(f"role {name} not found", code="role_not_found")
         return role
 
     def _check_permissions_assignable(
@@ -1212,20 +1309,26 @@ class WorkspaceService:
             set(permissions) - set(ALL_PERMISSIONS) - {"*"} - set(KEY_ONLY_PERMISSIONS)
         )
         if unknown:
-            raise WorkspaceError(f"unknown permissions: {', '.join(unknown)}")
+            raise WorkspaceError(
+                f"unknown permissions: {', '.join(unknown)}", code="permission_unknown"
+            )
         key_only = sorted(set(permissions) & set(KEY_ONLY_PERMISSIONS))
         if key_only:
             raise WorkspaceError(
-                f"API-key-only permissions cannot be granted to roles: {', '.join(key_only)}"
+                f"API-key-only permissions cannot be granted to roles: {', '.join(key_only)}",
+                code="permission_key_only",
             )
         if "*" in permissions:
             # Reserved for owner — minting it would clone owner minus the name.
-            raise WorkspaceError('"*" is reserved for the owner role')
+            raise WorkspaceError(
+                '"*" is reserved for the owner role', code="permission_wildcard_reserved"
+            )
         if not owner:
             denied = sorted(set(permissions) - assignable)
             if denied:
                 raise WorkspaceForbidden(
-                    f"cannot grant permissions you do not have: {', '.join(denied)}"
+                    f"cannot grant permissions you do not have: {', '.join(denied)}",
+                    code="permission_not_held",
                 )
 
     async def _check_name_free(
@@ -1245,7 +1348,9 @@ class WorkspaceService:
         stmt = stmt.order_by(*_ROLE_PICK_ORDER).limit(1)
         existing = (await self._session.execute(stmt)).scalars().first()
         if existing is not None:
-            raise WorkspaceConflict(f"a role named '{existing.name}' already exists")
+            raise WorkspaceConflict(
+                f"a role named '{existing.name}' already exists", code="role_name_taken"
+            )
 
     async def create_custom_role(
         self,
@@ -1261,7 +1366,7 @@ class WorkspaceService:
     ) -> Role:
         name = name.strip()
         if not name:
-            raise WorkspaceError("role name cannot be blank")
+            raise WorkspaceError("role name cannot be blank", code="role_name_blank")
         _, actor_role = await self._require_active_member(workspace_id, actor)
         is_owner = "*" in actor_role.permissions
         assignable = set(actor_role.permissions)
@@ -1303,9 +1408,9 @@ class WorkspaceService:
             name = name.strip()
         role = await self.get_role(workspace_id, role_id)
         if is_owner_role_name(role.name):
-            raise WorkspaceForbidden("the owner role cannot be edited")
+            raise WorkspaceForbidden("the owner role cannot be edited", code="role_owner_immutable")
         if name is not None and not name:
-            raise WorkspaceError("role name cannot be blank")
+            raise WorkspaceError("role name cannot be blank", code="role_name_blank")
         # Resolve the actor once, before any mutation: a name-only or
         # description-only edit carries no permission set to cap, so without
         # this it wrote — and flipped `system` below — for a suspended caller.

@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import { FileText } from "lucide-react";
 import type { MenuItem } from "../components/AppLayout";
 import { DemoPage } from "./DemoPage";
+import "./workspaceSettings";
 
 /**
  * Project-owned extension seams. A derived project adds a page by editing
@@ -10,7 +11,8 @@ import { DemoPage } from "./DemoPage";
  * permission-map entry here (entity types live in `./types.ts`). The three
  * template-owned integration points (`App.tsx`, `AppLayout.tsx`,
  * `accessControlProvider.ts`) spread these exports in through one-time edits
- * and never change per page afterwards.
+ * and never change per page afterwards. `./workspaceSettings` registers
+ * workspace settings tabs as a side effect of this import.
  */
 export const projectResources = [
   { name: "project-demo", list: "/project-demo", meta: { label: "Project Demo" } },

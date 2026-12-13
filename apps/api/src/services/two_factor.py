@@ -8,6 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.dates import now_utc
+from src.core.errors import CodedError
 from src.core.security.crypto import SecretCipher
 from src.core.security.totp import (
     generate_backup_codes,
@@ -35,8 +36,8 @@ _pending_setups: dict[str, tuple[str, str, object]] = {}  # token -> (user_id, b
 _challenges: dict[str, tuple[str, object]] = {}  # token -> (user_id, expires)
 
 
-class TwoFactorError(Exception):
-    pass
+class TwoFactorError(CodedError):
+    code = "two_factor_error"
 
 
 def _prune(store: dict, now) -> None:
@@ -58,7 +59,9 @@ class TwoFactorService:
     async def start_setup(self, user: User) -> dict:
         """Begin enrolment: fresh secret + otpauth URI. Enable requires a code."""
         if user.totp_enabled:
-            raise TwoFactorError("two-factor authentication is already enabled")
+            raise TwoFactorError(
+                "two-factor authentication is already enabled", code="two_factor_already_enabled"
+            )
         secret = generate_secret()
         b32 = secret_to_base32(secret)
         token = secrets.token_urlsafe(32)
@@ -76,11 +79,13 @@ class TwoFactorService:
         _prune(_pending_setups, now_utc())
         pending = _pending_setups.pop(setup_token, None)
         if pending is None or pending[0] != user.id:
-            raise TwoFactorError("setup session expired or invalid")
+            raise TwoFactorError(
+                "setup session expired or invalid", code="two_factor_setup_invalid"
+            )
         secret = secret_from_base32(pending[1])
         counter = verify(secret, code)
         if counter is None:
-            raise TwoFactorError("invalid code")
+            raise TwoFactorError("invalid code", code="two_factor_code_invalid")
         codes = generate_backup_codes()
         cred = await self.get_credential(user.id)
         if cred is None:
@@ -125,7 +130,9 @@ class TwoFactorService:
     async def regenerate_backup_codes(self, user: User) -> list[str]:
         cred = await self.get_credential(user.id)
         if cred is None or not user.totp_enabled:
-            raise TwoFactorError("two-factor authentication is not enabled")
+            raise TwoFactorError(
+                "two-factor authentication is not enabled", code="two_factor_not_enabled"
+            )
         codes = generate_backup_codes()
         cred.backup_codes = [hash_backup_code(c) for c in codes]
         await self._session.commit()
@@ -143,7 +150,9 @@ class TwoFactorService:
         _prune(_challenges, now_utc())
         entry = _challenges.pop(token, None)
         if entry is None:
-            raise TwoFactorError("challenge expired or invalid")
+            raise TwoFactorError(
+                "challenge expired or invalid", code="two_factor_challenge_invalid"
+            )
         return entry[0]
 
     def peek_challenge(self, token: str) -> str:
@@ -151,7 +160,9 @@ class TwoFactorService:
         _prune(_challenges, now_utc())
         entry = _challenges.get(token, None)
         if entry is None:
-            raise TwoFactorError("challenge expired or invalid")
+            raise TwoFactorError(
+                "challenge expired or invalid", code="two_factor_challenge_invalid"
+            )
         return entry[0]
 
     async def verify_login_code(self, user: User, *, code: str) -> bool:
@@ -163,7 +174,9 @@ class TwoFactorService:
         )
         cred = result.scalar_one_or_none()
         if cred is None or not user.totp_enabled:
-            raise TwoFactorError("two-factor authentication is not enabled")
+            raise TwoFactorError(
+                "two-factor authentication is not enabled", code="two_factor_not_enabled"
+            )
         secret = secret_from_base32(self._cipher.decrypt(cred.secret_ciphertext))
         counter = verify(secret, code, last_counter=cred.last_counter)
         if counter is not None:

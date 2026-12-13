@@ -1,5 +1,5 @@
 {
-  "name": "saas-template-web",
+  "name": "sproutkit-web",
   "private": true,
   "version": "0.1.0",
   "type": "module",
@@ -46,6 +46,7 @@
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
     "date-fns": "^4.1.0",
+    "i18next": "^27.2.11",
     "lucide-react": "^0.454.0",
     "next-themes": "^0.4.6",
     "qrcode.react": "^4.2.0",
@@ -53,6 +54,7 @@
     "react-day-picker": "^10.0.1",
     "react-dom": "^18.3.1",
     "react-hook-form": "^7.57.0",
+    "react-i18next": "^18.0.3",
     "react-markdown": "^10.1.0",
     "react-router": "^7.1.0",
     "sonner": "^1.7.0",

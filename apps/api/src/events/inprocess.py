@@ -27,7 +27,7 @@ class InProcessEventBus(EventBus):
     - `start()` may be called once per run (idempotent); buffered publishes
       are delivered after it returns.
     - `unsubscribe()` cancels the consumer task; re-registering the same
-      subject replaces the handler and cancels the stale task.
+      `(subject, name)` replaces the handler and cancels the stale task.
     - `stop()` cancels all consumer tasks; publishes after stop are dropped
       with a warning.
     """
@@ -35,9 +35,9 @@ class InProcessEventBus(EventBus):
     name = "inprocess"
 
     def __init__(self) -> None:
-        self._handlers: dict[str, SubscriberHandler] = {}
-        self._queues: dict[str, asyncio.Queue[EventEnvelope]] = {}
-        self._tasks: dict[str, asyncio.Task] = {}
+        self._handlers: dict[tuple[str, str], SubscriberHandler] = {}
+        self._queues: dict[tuple[str, str], asyncio.Queue[EventEnvelope]] = {}
+        self._tasks: dict[tuple[str, str], asyncio.Task] = {}
         self._in_flight = 0
         self._in_flight_lock = asyncio.Lock()
         self._started = False
@@ -59,33 +59,38 @@ class InProcessEventBus(EventBus):
             payload=payload,
         )
         matched = 0
-        for sub, queue in list(self._queues.items()):
+        for (sub, _), queue in list(self._queues.items()):
             if subject_matches(sub, subject):
                 queue.put_nowait(envelope)
                 matched += 1
         logger.debug("published %s (%d subscriber queues)", subject, matched)
 
     async def subscribe(
-        self, subject: str, handler: SubscriberHandler, *, fanout: bool = False
+        self,
+        subject: str,
+        handler: SubscriberHandler,
+        *,
+        fanout: bool = False,
+        name: str = "default",
     ) -> str:
-        stale = self._tasks.pop(subject, None)
+        key = (subject, name)
+        stale = self._tasks.pop(key, None)
         if stale is not None:
             stale.cancel()
-            logger.warning("replacing existing handler for %s", subject)
-        self._handlers[subject] = handler
-        self._queues[subject] = asyncio.Queue()
-        subscription_id = f"{subject}:{uuid.uuid4().hex[:8]}"
+            logger.warning("replacing existing handler %s for %s", name, subject)
+        self._handlers[key] = handler
+        self._queues[key] = asyncio.Queue()
+        subscription_id = f"{subject}:{name}:{uuid.uuid4().hex[:8]}"
         if self._started:
-            self._tasks[subject] = asyncio.create_task(
-                self._consume(subject, self._queues[subject], handler)
-            )
+            self._tasks[key] = asyncio.create_task(self._consume(key, self._queues[key], handler))
         return subscription_id
 
     async def unsubscribe(self, subscription_id: str) -> None:
-        subject, _ = subscription_id.rsplit(":", 1)
-        self._handlers.pop(subject, None)
-        self._queues.pop(subject, None)
-        task = self._tasks.pop(subject, None)
+        subject, name, _ = subscription_id.rsplit(":", 2)
+        key = (subject, name)
+        self._handlers.pop(key, None)
+        self._queues.pop(key, None)
+        task = self._tasks.pop(key, None)
         if task is not None:
             task.cancel()
 
@@ -94,10 +99,8 @@ class InProcessEventBus(EventBus):
             return
         self._started = True
         self._stopped = False
-        for subject, handler in self._handlers.items():
-            self._tasks[subject] = asyncio.create_task(
-                self._consume(subject, self._queues[subject], handler)
-            )
+        for key, handler in self._handlers.items():
+            self._tasks[key] = asyncio.create_task(self._consume(key, self._queues[key], handler))
         logger.info("in-process event bus started (%d subscriptions)", len(self._tasks))
 
     async def stop(self) -> None:
@@ -133,8 +136,9 @@ class InProcessEventBus(EventBus):
         await asyncio.gather(*(q.join() for q in list(self._queues.values())))
 
     async def _consume(
-        self, subject: str, queue: asyncio.Queue[EventEnvelope], handler: SubscriberHandler
+        self, key: tuple[str, str], queue: asyncio.Queue[EventEnvelope], handler: SubscriberHandler
     ) -> None:
+        subject = f"{key[0]}/{key[1]}"
         logger.debug("subscriber %s consuming", subject)
         while True:
             envelope = await queue.get()

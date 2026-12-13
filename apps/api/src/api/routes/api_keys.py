@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +14,7 @@ from src.api.deps import (
     require_permission,
     resolve_auth_principal,
 )
+from src.api.errors import ApiError, api_error
 from src.core.dates import iso_or_none
 from src.core.permissions import (
     APIKEY_CREATE,
@@ -86,7 +87,7 @@ async def list_api_keys(
             workspace_id, user.id, stmt.offset(spec.offset).limit(spec.limit)
         )
     except InvalidQuery as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
     response.headers["X-Total-Count"] = str(total)
     return [_key_dict(k) for k in rows]
 
@@ -104,7 +105,9 @@ async def effective_permissions(
     them on a key (notifications are personal), mirroring ApiKeyService."""
     membership = await WorkspaceService(db).get_membership(workspace_id, user.id)
     if membership is None:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "you are not a member of this workspace")
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN, "you are not a member of this workspace", code="not_a_member"
+        )
     _, role = membership
     return {"permissions": sorted(set(role.permissions) | set(KEY_ONLY_PERMISSIONS))}
 
@@ -135,9 +138,9 @@ async def create_api_key(
             minting_key=principal.api_key,
         )
     except ApiKeyForbidden as exc:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from None
+        raise api_error(status.HTTP_403_FORBIDDEN, exc) from None
     except ApiKeyError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
     return {**_key_dict(key), "key": raw}
 
 
@@ -164,9 +167,9 @@ async def set_api_key_quota(
             ip_address=request.client.host if request.client else None,
         )
     except ApiKeyNotFound as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
     except ApiKeyError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
     return _key_dict(key)
 
 
@@ -188,6 +191,6 @@ async def revoke_api_key(
             ip_address=request.client.host if request.client else None,
         )
     except ApiKeyNotFound as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
     except ApiKeyError as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+        raise api_error(status.HTTP_409_CONFLICT, exc) from None

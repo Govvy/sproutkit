@@ -12,6 +12,7 @@ from src.api.deps import (
     require_session_user,
     resolve_auth_principal,
 )
+from src.api.errors import ApiError, api_error
 from src.core.dates import ensure_utc, now_utc
 from src.core.security.cookies import (
     browser_flow,
@@ -40,7 +41,7 @@ from src.schemas.api import (
     TwoFactorSetupConfirm,
     VerifyEmailRequest,
 )
-from src.services.auth import AuthError, AuthService
+from src.services.auth import AuthError, AuthService, CurrentSessionError
 from src.services.profiles import ProfileService
 from src.services.serializers import (
     profile_to_dict,
@@ -125,7 +126,9 @@ async def _join_single_workspace_best_effort(db: AsyncSession, container, user) 
         await db.rollback()
         fresh = await AuthService(db).get_user(user_id)
         if fresh is None:
-            raise HTTPException(status.HTTP_401_UNAUTHORIZED, ACCOUNT_GONE_DETAIL) from None
+            raise ApiError(
+                status.HTTP_401_UNAUTHORIZED, ACCOUNT_GONE_DETAIL, code="account_inactive"
+            ) from None
         return fresh
     return user
 
@@ -159,13 +162,16 @@ async def register(
     service = AuthService(db, container.bus)
     # Validate naming: prefer first/last, fallback to deprecated display_name
     if not body.first_name and not body.last_name and not body.display_name:
-        raise HTTPException(
+        raise ApiError(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             "first_name and last_name are required (or display_name deprecated)",
+            code="name_required",
         )
     # If only one of first/last provided without the other, still allow but derive
     if not settings.auth_allow_registration:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "registration is disabled")
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN, "registration is disabled", code="registration_disabled"
+        )
     # IP-wide mail backstop (#1346): 429 before any DB write; only the
     # verification send below spends it, so a 409 duplicate spends nothing.
     mail_key = _mail_limit_key(request)
@@ -186,13 +192,9 @@ async def register(
             ip_address=_client_ip(request),
         )
     except AuthError as exc:
-        msg = str(exc)
-        if msg == "registration is disabled":
-            raise HTTPException(status.HTTP_403_FORBIDDEN, msg) from None
-        # Map missing names to 422, else 409
-        if "first_name and last_name" in msg:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, msg) from None
-        raise HTTPException(status.HTTP_409_CONFLICT, msg) from None
+        if exc.code == "registration_disabled":
+            raise api_error(status.HTTP_403_FORBIDDEN, exc) from None
+        raise api_error(status.HTTP_409_CONFLICT, exc) from None
     pair = await service.issue_tokens(
         user, ip_address=_client_ip(request), user_agent=_user_agent(request)
     )
@@ -263,15 +265,14 @@ async def reset_password(
 ) -> dict:
     try:
         if not settings.auth_password_enabled:
-            raise AuthError("password login is disabled")
+            raise AuthError("password login is disabled", code="password_login_disabled")
         await AuthService(db, container.bus).reset_password(
             body.token, body.new_password, ip_address=_client_ip(request)
         )
     except AuthError as exc:
-        msg = str(exc)
-        if msg == "password login is disabled":
-            raise HTTPException(status.HTTP_403_FORBIDDEN, msg) from None
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, msg) from None
+        if exc.code == "password_login_disabled":
+            raise api_error(status.HTTP_403_FORBIDDEN, exc) from None
+        raise api_error(status.HTTP_400_BAD_REQUEST, exc) from None
     return {"detail": "password updated"}
 
 
@@ -284,7 +285,7 @@ async def verify_email(
     try:
         await AuthService(db, container.bus).verify_email(body.token)
     except AuthError as exc:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+        raise api_error(status.HTTP_400_BAD_REQUEST, exc) from None
     return {"detail": "email verified"}
 
 
@@ -334,7 +335,9 @@ async def login(
     # one account, so it shares one budget on top of the per-IP one.
     limiter.check(account_key)
     if not settings.auth_password_enabled:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "password login is disabled")
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN, "password login is disabled", code="password_login_disabled"
+        )
     service = AuthService(db, container.bus)
     try:
         user = await service.login_password(
@@ -343,10 +346,9 @@ async def login(
     except AuthError as exc:
         limiter.fail(key)
         limiter.fail(account_key)
-        msg = str(exc)
-        if msg in ("password login is disabled",):
-            raise HTTPException(status.HTTP_403_FORBIDDEN, msg) from None
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, msg) from None
+        if exc.code == "password_login_disabled":
+            raise api_error(status.HTTP_403_FORBIDDEN, exc) from None
+        raise api_error(status.HTTP_401_UNAUTHORIZED, exc) from None
     # Captured before the try: the helper's rollback expires the instance,
     # so reading attributes in the handler would lazy-load.
     user_id = user.id
@@ -372,9 +374,10 @@ async def login(
         # do matter are a rejected code, charged on ip:<user_id> rather than
         # this key. See the rule in src/core/security/ratelimit.py.
         challenge = TwoFactorService(db, container.cipher, container.bus).issue_challenge(user.id)
-        raise HTTPException(
+        raise ApiError(
             status.HTTP_401_UNAUTHORIZED,
             {"code": "2fa_required", "challenge_token": challenge},
+            code="2fa_required",
         )
     pair = await service.issue_tokens(
         user, ip_address=_client_ip(request), user_agent=_user_agent(request)
@@ -401,7 +404,9 @@ async def refresh(
     cookie_token = get_refresh_token(request)
     raw = cookie_token or body.refresh_token
     if raw is None:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "missing refresh token")
+        raise ApiError(
+            status.HTTP_401_UNAUTHORIZED, "missing refresh token", code="refresh_token_missing"
+        )
     if cookie_token is not None:
         require_csrf(request)
     key = _limit_key(request, OpaqueToken.hash(raw))
@@ -415,7 +420,7 @@ async def refresh(
         )
     except AuthError as exc:
         get_auth_limiter().fail(key)
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc)) from None
+        raise api_error(status.HTTP_401_UNAUTHORIZED, exc) from None
     # The rotation above is already committed, so a raise here does not unwind
     # it: the new refresh token is dropped on the floor and never reaches the
     # client. pair.refresh_token is the NEW token, and the account can be
@@ -425,7 +430,7 @@ async def refresh(
     user = await service.get_user_by_refresh_token(pair.refresh_token)
     if user is None:
         get_auth_limiter().fail(key)
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, ACCOUNT_GONE_DETAIL)
+        raise ApiError(status.HTTP_401_UNAUTHORIZED, ACCOUNT_GONE_DETAIL, code="account_inactive")
     if settings.single_workspace:
         # Captured before the try: the helper's rollback expires the instance,
         # so reading attributes in the handler would lazy-load.
@@ -462,8 +467,10 @@ async def refresh(
 def _require_session_user(principal: AuthPrincipal) -> None:
     """Session routes are a user-session concept; API keys carry no session."""
     if principal.api_key is not None:
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN, "session management is not available to API keys"
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN,
+            "session management is not available to API keys",
+            code="api_key_not_allowed",
         )
 
 
@@ -493,19 +500,25 @@ async def change_password(
         )
     except AuthError as exc:
         get_auth_limiter().fail(key)
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+        raise api_error(status.HTTP_400_BAD_REQUEST, exc) from None
     get_auth_limiter().reset(key)
     if user.totp_enabled:
         if not body.code:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "two-factor code required")
+            raise ApiError(
+                status.HTTP_400_BAD_REQUEST,
+                "two-factor code required",
+                code="two_factor_code_required",
+            )
         try:
             ok = await TwoFactorService(db, container.cipher, container.bus).verify_login_code(
                 user, code=body.code
             )
         except TwoFactorError as exc:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+            raise api_error(status.HTTP_400_BAD_REQUEST, exc) from None
         if not ok:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid code")
+            raise ApiError(
+                status.HTTP_400_BAD_REQUEST, "invalid code", code="two_factor_code_invalid"
+            )
     fresh = await db.get(type(user), user.id)
     await service.change_password(fresh or user, body.new_password, ip_address=_client_ip(request))
 
@@ -526,7 +539,7 @@ async def totp_setup(
     try:
         return await TwoFactorService(db, container.cipher, container.bus).start_setup(user)
     except TwoFactorError as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+        raise api_error(status.HTTP_409_CONFLICT, exc) from None
 
 
 @router.post("/2fa/enable")
@@ -541,7 +554,7 @@ async def totp_enable(
             user, setup_token=body.setup_token, code=body.code
         )
     except TwoFactorError as exc:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+        raise api_error(status.HTTP_400_BAD_REQUEST, exc) from None
     return {"backup_codes": codes}
 
 
@@ -566,7 +579,7 @@ async def totp_disable(
         )
     except AuthError as exc:
         get_auth_limiter().fail(key)
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+        raise api_error(status.HTTP_400_BAD_REQUEST, exc) from None
     get_auth_limiter().reset(key)
     await TwoFactorService(db, container.cipher, container.bus).disable(user)
 
@@ -588,14 +601,14 @@ async def totp_backup_codes(
     except AuthError as exc:
         get_auth_limiter().fail(key)
         # 400, not 401 — same reason as totp_disable: the session is alive.
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+        raise api_error(status.HTTP_400_BAD_REQUEST, exc) from None
     get_auth_limiter().reset(key)
     try:
         codes = await TwoFactorService(db, container.cipher, container.bus).regenerate_backup_codes(
             user
         )
     except TwoFactorError as exc:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+        raise api_error(status.HTTP_400_BAD_REQUEST, exc) from None
     return {"backup_codes": codes}
 
 
@@ -614,25 +627,25 @@ async def totp_login(
     try:
         user_id = svc.peek_challenge(body.challenge_token)
     except TwoFactorError as exc:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc)) from None
+        raise api_error(status.HTTP_401_UNAUTHORIZED, exc) from None
     key = _limit_key(request, user_id)
     get_auth_limiter().check(key)
     user = await AuthService(db, container.bus).get_user(user_id)
     if user is None or not user.is_active:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "account is disabled")
+        raise ApiError(status.HTTP_401_UNAUTHORIZED, "account is disabled", code="account_inactive")
     try:
         ok = await svc.verify_login_code(user, code=body.code)
     except TwoFactorError as exc:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc)) from None
+        raise api_error(status.HTTP_401_UNAUTHORIZED, exc) from None
     if not ok:
         get_auth_limiter().fail(key)
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid code")
+        raise ApiError(status.HTTP_401_UNAUTHORIZED, "invalid code", code="two_factor_code_invalid")
     get_auth_limiter().reset(key)
     try:
         svc.consume_challenge(body.challenge_token)
     except TwoFactorError as exc:
         # A concurrent request spent the single-use challenge first.
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc)) from None
+        raise api_error(status.HTTP_401_UNAUTHORIZED, exc) from None
     pair = await AuthService(db, container.bus).issue_tokens(
         user, ip_address=_client_ip(request), user_agent=_user_agent(request)
     )
@@ -695,7 +708,9 @@ async def logout(
     cookie_token = get_refresh_token(request)
     raw = cookie_token or body.refresh_token
     if raw is None:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "missing refresh token")
+        raise ApiError(
+            status.HTTP_401_UNAUTHORIZED, "missing refresh token", code="refresh_token_missing"
+        )
     if cookie_token is not None:
         require_csrf(request)
     await AuthService(db, container.bus).revoke_refresh(raw, ip_address=_client_ip(request))
@@ -720,10 +735,9 @@ async def revoke_session(
             ip_address=_client_ip(request),
         )
     except AuthError as exc:
-        msg = str(exc)
-        if msg == "cannot revoke the current session":
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, msg) from None
-        raise HTTPException(status.HTTP_404_NOT_FOUND, msg) from None
+        if isinstance(exc, CurrentSessionError):
+            raise api_error(status.HTTP_400_BAD_REQUEST, exc) from None
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
 
 
 @router.get("/me")

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.deps import (
@@ -18,6 +18,7 @@ from src.api.deps import (
     resolve_auth_principal,
     uuid_or_404,
 )
+from src.api.errors import ApiError, api_error
 from src.db.session import get_db
 from src.models.workspace import User
 from src.schemas.api import (
@@ -128,7 +129,7 @@ async def get_user_profile(
     ):
         target = await db.get(User, user_id)
         if target is None:
-            raise HTTPException(status_code=404, detail="user or profile not found")
+            raise ApiError(404, "user or profile not found", code="profile_not_found")
         profile = await service.get_or_create(user_id)
         # avatar_url lives on the user row, not the profile, and is editable here.
         # `custom_data` keeps the `_private*` contract `public_projection` documents.
@@ -141,7 +142,7 @@ async def get_user_profile(
         user_id, viewer=principal.user, is_deployment_admin=principal.is_deployment_admin
     )
     if proj is None:
-        raise HTTPException(status_code=404, detail="user or profile not found")
+        raise ApiError(404, "user or profile not found", code="profile_not_found")
     return proj
 
 
@@ -203,7 +204,11 @@ async def update_user_notification_preferences(
             await service.upsert_channels(target_id, body.channels)
         except ValueError as exc:
             # upsert_channels owns type/channel validation (see KNOWN_TYPES).
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+            raise ApiError(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                str(exc),
+                code="notification_preference_invalid",
+            ) from exc
     if body.digest_enabled is not None:
         await service.set_digest(target_id, body.digest_enabled)
     return preferences_response(await service.get_preferences(target_id))
@@ -226,7 +231,11 @@ def _refuse_self_session_target(target_id: str, principal: AuthPrincipal) -> Non
     /auth/sessions: revoking here would sign the caller out mid-request or,
     under an API key, kill its creator's session."""
     if target_id == principal.user.id:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "use /auth/sessions for your own sessions")
+        raise ApiError(
+            status.HTTP_400_BAD_REQUEST,
+            "use /auth/sessions for your own sessions",
+            code="session_self_not_allowed",
+        )
 
 
 @router.delete("/users/{user_id}/sessions", status_code=204)
@@ -270,9 +279,9 @@ async def revoke_user_session(
             workspace_id=workspace_id,
         )
     except CurrentSessionError as exc:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+        raise api_error(status.HTTP_400_BAD_REQUEST, exc) from None
     except AuthError as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
 
 
 @router.post("/users/{user_id}/password", status_code=204)
@@ -293,18 +302,28 @@ async def set_user_password(
     already cover it with a proof the caller holds (current password / 2FA).
     """
     if target_id == principal.user.id:
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN, "use /auth/change-password for your own password"
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN,
+            "use /auth/change-password for your own password",
+            code="password_self_not_allowed",
         )
     target = await db.get(User, target_id)
     if target is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "user or profile not found")
+        raise ApiError(
+            status.HTTP_404_NOT_FOUND, "user or profile not found", code="profile_not_found"
+        )
     if target.is_superuser:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "cannot change a superuser's password")
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN,
+            "cannot change a superuser's password",
+            code="password_superuser_protected",
+        )
     membership = await WorkspaceService(db).get_membership(workspace_id, target_id)
     if membership is not None and "*" in (membership[1].permissions or []):
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN, "cannot change the workspace owner's password"
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN,
+            "cannot change the workspace owner's password",
+            code="password_owner_protected",
         )
     await AuthService(db, container.bus).change_password(
         target,

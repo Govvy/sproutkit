@@ -22,11 +22,13 @@ git init -q
 git config user.email "test@example.com"
 git config user.name "test"
 
-mkdir -p apps/web/src/providers apps/web/src apps/web/src/project apps/api/alembic/project_versions
+mkdir -p apps/web/src/providers apps/web/src apps/web/src/project apps/api/alembic/project_versions apps/web/e2e/project docs/project
 for i in $(seq 1 10); do echo "line $i"; done > apps/web/src/providers/accessControlProvider.ts
 echo "app v1" > apps/web/src/app.ts
 echo "owned v1" > apps/web/src/project/owned.ts
 echo "migration v1" > apps/api/alembic/project_versions/v1.py
+echo "e2e v1" > apps/web/e2e/project/owned.spec.ts
+echo "docs v1" > docs/project/owned.md
 git add -A && git commit -qm init && git tag v0.1
 
 git mv apps/web/src/providers/accessControlProvider.ts apps/web/src/providers/accessControl.ts
@@ -34,6 +36,8 @@ echo "line 11" >> apps/web/src/providers/accessControl.ts
 echo "app v2" >> apps/web/src/app.ts
 echo "owned v2" >> apps/web/src/project/owned.ts
 echo "migration v2" >> apps/api/alembic/project_versions/v1.py
+echo "e2e v2" >> apps/web/e2e/project/owned.spec.ts
+echo "docs v2" >> docs/project/owned.md
 git add -A && git commit -qm update
 
 OUT="$(bash scripts/check-template-paths.sh)"
@@ -49,6 +53,10 @@ echo "$OUT" | grep -q "project/owned.ts" \
   && fail "project-owned file leaked into the report"
 echo "$OUT" | grep -q "project_versions/v1.py" \
   && fail "project-owned migration leaked into the report"
+echo "$OUT" | grep -q "e2e/project/owned.spec.ts" \
+  && fail "project-owned web e2e spec leaked into the report"
+echo "$OUT" | grep -q "docs/project/owned.md" \
+  && fail "project-owned docs file leaked into the report"
 
 OUT_ARGS="$(bash scripts/check-template-paths.sh v0.1 HEAD)"
 echo "$OUT_ARGS" | grep -qE "accessControlProvider\.ts -> .*accessControl\.ts" \
@@ -102,9 +110,11 @@ mkdir -p app/scripts
 cp "$HERE/check-template-paths.sh" app/scripts/check-template-paths.sh
 cp "$HERE/../TEMPLATE_PATHS" app/TEMPLATE_PATHS
 git mv apps app/apps
-mkdir -p app/apps/web/src/project app/apps/api/alembic/project_versions
+mkdir -p app/apps/web/src/project app/apps/api/alembic/project_versions app/apps/web/e2e/project app/docs/project
 echo "owned v1" > app/apps/web/src/project/owned.ts
 echo "migration v1" > app/apps/api/alembic/project_versions/v1.py
+echo "e2e v1" > app/apps/web/e2e/project/owned.spec.ts
+echo "docs v1" > app/docs/project/owned.md
 echo "v0.1" > app/.template-version
 echo "monorepo root" > README.md
 git add -A && git commit -qm "import template as subtree under app/"
@@ -112,6 +122,8 @@ BEFORE="$(git rev-parse HEAD)"
 
 echo "app v2" >> app/apps/web/src/app.ts
 echo "owned v2" >> app/apps/web/src/project/owned.ts
+echo "e2e v2" >> app/apps/web/e2e/project/owned.spec.ts
+echo "docs v2" >> app/docs/project/owned.md
 git add -A && git commit -qm "subtree pull of template update"
 
 OUT_SUB="$(bash app/scripts/check-template-paths.sh "$BEFORE" HEAD)"
@@ -121,6 +133,10 @@ echo "$OUT_SUB" | grep -q "app/apps/web/src/app.ts" \
   || fail "subtree report missed the changed template-owned file"
 echo "$OUT_SUB" | grep -q "project/owned.ts" \
   && fail "subtree report leaked project-owned file"
+echo "$OUT_SUB" | grep -q "e2e/project/owned.spec.ts" \
+  && fail "subtree report leaked project-owned web e2e spec"
+echo "$OUT_SUB" | grep -q "docs/project/owned.md" \
+  && fail "subtree report leaked project-owned docs file"
 echo "$OUT_SUB" | grep -q "template-version" \
   && fail "subtree report leaked .template-version"
 

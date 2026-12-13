@@ -125,6 +125,98 @@ async def test_onboarding_flag_gated_on_workspace_update(app_client):
     assert denied.status_code == 403
 
 
+async def test_default_locale_set_omit_clear(app_client):
+    client = app_client
+    tokens = await register_user(client, "loc1@example.com")
+    ws = await create_workspace(client, tokens)
+    headers = ws_headers(tokens, ws["id"])
+    assert ws["default_locale"] is None
+
+    set_resp = await client.patch(
+        f"/api/v1/workspaces/{ws['id']}", json={"default_locale": "en"}, headers=headers
+    )
+    assert set_resp.status_code == 200, set_resp.text
+    assert set_resp.json()["default_locale"] == "en"
+    reread = await client.get(f"/api/v1/workspaces/{ws['id']}", headers=headers)
+    assert reread.json()["default_locale"] == "en"
+    listed = await client.get("/api/v1/workspaces", headers=auth_headers(tokens))
+    assert [w["default_locale"] for w in listed.json()] == ["en"]
+
+    # An omitted field is not a clear.
+    renamed = await client.patch(
+        f"/api/v1/workspaces/{ws['id']}", json={"name": "Renamed"}, headers=headers
+    )
+    assert renamed.json()["default_locale"] == "en"
+
+    pseudo = await client.patch(
+        f"/api/v1/workspaces/{ws['id']}", json={"default_locale": "en-XA"}, headers=headers
+    )
+    assert pseudo.json()["default_locale"] == "en-XA"
+
+    cleared = await client.patch(
+        f"/api/v1/workspaces/{ws['id']}", json={"default_locale": None}, headers=headers
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["default_locale"] is None
+
+
+async def test_default_locale_rejects_unsupported(app_client):
+    client = app_client
+    tokens = await register_user(client, "loc2@example.com")
+    ws = await create_workspace(client, tokens)
+    headers = ws_headers(tokens, ws["id"])
+    await client.patch(
+        f"/api/v1/workspaces/{ws['id']}", json={"default_locale": "en"}, headers=headers
+    )
+
+    for bad in ("xx", "de", "", "EN", "en-xa", " en"):
+        resp = await client.patch(
+            f"/api/v1/workspaces/{ws['id']}", json={"default_locale": bad}, headers=headers
+        )
+        assert resp.status_code == 422, bad
+        assert resp.json()["detail"][0]["type"] == "unsupported_locale", bad
+    not_a_string = await client.patch(
+        f"/api/v1/workspaces/{ws['id']}", json={"default_locale": 1}, headers=headers
+    )
+    assert not_a_string.status_code == 422
+
+    reread = await client.get(f"/api/v1/workspaces/{ws['id']}", headers=headers)
+    assert reread.json()["default_locale"] == "en"
+
+
+async def test_default_locale_gated_on_workspace_update(app_client):
+    client = app_client
+    owner = await register_user(client, "loc3@example.com")
+    ws = await create_workspace(client, owner)
+
+    admin = await register_user(client, "loc4@example.com")
+    token = await _invite(client, owner, ws, "loc4@example.com", "admin")
+    await client.post(f"/api/v1/invitations/accept?token={token}", headers=auth_headers(admin))
+    allowed = await client.patch(
+        f"/api/v1/workspaces/{ws['id']}",
+        json={"default_locale": "en"},
+        headers=ws_headers(admin, ws["id"]),
+    )
+    assert allowed.status_code == 200, allowed.text
+
+    for i, role in enumerate(("editor", "viewer")):
+        email = f"loc-{role}{i}@example.com"
+        member = await register_user(client, email)
+        mtoken = await _invite(client, owner, ws, email, role)
+        await client.post(
+            f"/api/v1/invitations/accept?token={mtoken}", headers=auth_headers(member)
+        )
+        denied = await client.patch(
+            f"/api/v1/workspaces/{ws['id']}",
+            json={"default_locale": "en-XA"},
+            headers=ws_headers(member, ws["id"]),
+        )
+        assert denied.status_code == 403, role
+
+    reread = await client.get(f"/api/v1/workspaces/{ws['id']}", headers=ws_headers(owner, ws["id"]))
+    assert reread.json()["default_locale"] == "en"
+
+
 async def test_workspace_roles_seeded(app_client):
     client = app_client
     tokens = await register_user(client, "erin@example.com")

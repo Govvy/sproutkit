@@ -1,7 +1,7 @@
-# saas-template — Project Context
+# sproutkit — Project Context
 
 **Stack:** fastapi | sqlalchemy | typescript
-**Monorepo:** api, saas-template-web
+**Monorepo:** api, sproutkit-web
 
 26 routes | 10 models | 17 env vars | 247 import links
 
@@ -46,6 +46,7 @@ it deferred — do not implement it.
 | A PR into `main` comes from the same-repository `staging` branch | `source-guard` | fleet |
 | Fleet labels used in `.agents/` are documented in `docs/FLEET.md` | `label-contract` | fleet |
 | The `branch-guard`, `source-guard` and release-notes scripts pass their self-tests | `branch-guard-test`, `source-guard-test`, `release-notes` | fleet |
+| The merge-queue script tests pass | `merge-queue-test` | fleet |
 | 14-digit migration ids, renames listed in the release note, `CONV-*` IDs, admission verdict | review only | n/a |
 
 ## Architecture conventions

@@ -22,6 +22,7 @@ from fastapi import Request
 from sqlalchemy import Select
 from sqlalchemy.sql import ColumnElement
 
+from src.core.errors import CodedError
 from src.services.profile_helpers import escape_like
 
 _COMPARATORS = {
@@ -77,11 +78,13 @@ class QuerySpec:
         """
         if len(self.sort_by) != len(self.sort_order):
             by, order = self._sort_param_names()
-            raise InvalidQuery(f"{by} and {order} must have the same number of entries")
+            raise InvalidQuery(
+                f"{by} and {order} must have the same number of entries", code="query_sort_mismatch"
+            )
 
 
-class InvalidQuery(Exception):
-    pass
+class InvalidQuery(CodedError):
+    code = "invalid_query"
 
 
 def parse_query(request: Request, *, max_limit: int = 100) -> QuerySpec:
@@ -94,14 +97,14 @@ def parse_query(request: Request, *, max_limit: int = 100) -> QuerySpec:
             start = max(int(q.get("_start", "0")), 0)
             end = int(q.get("_end", str(start + 10)))
             if end <= start:
-                raise InvalidQuery("_end must be greater than _start")
+                raise InvalidQuery("_end must be greater than _start", code="query_range_invalid")
             spec.offset = start
             spec.limit = min(end - start, max_limit)
         else:
             spec.offset = max(int(q.get("offset", 0)), 0)
             spec.limit = min(max(int(q.get("limit", 10)), 1), max_limit)
     except ValueError:
-        raise InvalidQuery("offset/limit must be integers") from None
+        raise InvalidQuery("offset/limit must be integers", code="query_range_invalid") from None
     # simple-rest sorts with comma-joined `_sort`/`_order`; legacy uses
     # repeated `sort[]`/`order[]`. The dialect is read from either of its
     # parameters, so `_order` on its own is parsed (and rejected by the
@@ -120,7 +123,9 @@ def parse_query(request: Request, *, max_limit: int = 100) -> QuerySpec:
         # Name the mix here. Falling through reads it as an order with no
         # sort (or the reverse) and reports the length guard, whose message
         # names `sort[]`/`order[]` even when the client sent `_sort`/`_order`.
-        raise InvalidQuery("mixing sort[]/order[] with _sort/_order is not supported")
+        raise InvalidQuery(
+            "mixing sort[]/order[] with _sort/_order is not supported", code="query_sort_invalid"
+        )
     if repeated:
         sort_by, orders = q.getlist("sort[]"), q.getlist("order[]")
     else:
@@ -146,7 +151,9 @@ def parse_query(request: Request, *, max_limit: int = 100) -> QuerySpec:
     # direction would come back 200 and oldest-first with nothing to notice.
     for o in spec.sort_order:
         if o not in ("asc", "desc"):
-            raise InvalidQuery(f"sort order must be 'asc' or 'desc': {o}")
+            raise InvalidQuery(
+                f"sort order must be 'asc' or 'desc': {o}", code="query_sort_invalid"
+            )
     spec.ids = q.getlist("ids[]")
     if not spec.ids and "id" in q:  # simple-rest getMany sends repeated `id=`
         spec.ids = q.getlist("id")
@@ -213,10 +220,12 @@ def apply_query(
     """
     for fname, op, value in spec.filters:
         if fname not in filterable:
-            raise InvalidQuery(f"filter on unknown field: {fname}")
+            raise InvalidQuery(f"filter on unknown field: {fname}", code="query_field_unknown")
         column = getattr(model, fname)
         if op not in _COMPARATORS:
-            raise InvalidQuery(f"unsupported filter operator: {op}")
+            raise InvalidQuery(
+                f"unsupported filter operator: {op}", code="query_operator_unsupported"
+            )
         stmt = stmt.where(_COMPARATORS[op](column, _coerce(column, value)))
     if spec.ids:
         stmt = stmt.where(model.id.in_(spec.ids))
@@ -233,7 +242,7 @@ def apply_query(
         sort_by, sort_order = [f for f, _ in default_sort], [o for _, o in default_sort]
     for fname, order in zip(sort_by, sort_order, strict=True):
         if fname not in sortable:
-            raise InvalidQuery(f"sort on unknown field: {fname}")
+            raise InvalidQuery(f"sort on unknown field: {fname}", code="query_field_unknown")
         column = getattr(model, fname)
         stmt = stmt.order_by(column.desc() if order == "desc" else column.asc())
     # A unique column last makes the order total, so offset/limit paging can

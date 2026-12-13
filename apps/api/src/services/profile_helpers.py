@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import logging
 
-from fastapi import HTTPException
+from src.api.errors import ApiError
 
 logger = logging.getLogger(__name__)
 
@@ -38,18 +38,18 @@ def format_display_name(
 
 def validate_custom_data(data: dict) -> None:
     if not isinstance(data, dict):
-        raise HTTPException(status_code=422, detail="custom_data must be an object")
+        raise ApiError(422, "custom_data must be an object", code="custom_data_invalid")
     if len(data) > MAX_CUSTOM_DATA_KEYS:
-        raise HTTPException(status_code=422, detail="custom_data exceeds limits")
+        raise ApiError(422, "custom_data exceeds limits", code="custom_data_too_large")
     # Check serializable and size
     try:
         serialized = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     except (TypeError, ValueError) as exc:
-        raise HTTPException(
-            status_code=422, detail=f"custom_data not JSON serializable: {exc}"
+        raise ApiError(
+            422, f"custom_data not JSON serializable: {exc}", code="custom_data_invalid"
         ) from None
     if len(serialized.encode("utf-8")) > MAX_CUSTOM_DATA_BYTES:
-        raise HTTPException(status_code=422, detail="custom_data exceeds limits")
+        raise ApiError(422, "custom_data exceeds limits", code="custom_data_too_large")
 
 
 def merge_custom_data(existing: dict | None, patch: dict | None, is_put: bool) -> dict:
@@ -70,14 +70,14 @@ def merge_custom_data(existing: dict | None, patch: dict | None, is_put: bool) -
             result = existing
         else:
             if not isinstance(patch, dict):
-                raise HTTPException(status_code=422, detail="custom_data must be an object")
+                raise ApiError(422, "custom_data must be an object", code="custom_data_invalid")
             result = dict(patch)
     else:
         if patch is None:
             result = existing
         else:
             if not isinstance(patch, dict):
-                raise HTTPException(status_code=422, detail="custom_data must be an object")
+                raise ApiError(422, "custom_data must be an object", code="custom_data_invalid")
             result = dict(existing)
             for key, value in patch.items():
                 if value is None:

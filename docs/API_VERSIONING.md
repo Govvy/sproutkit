@@ -48,6 +48,13 @@ as `api_version`.
   compares timestamp strings byte-for-byte — including an importer matching an
   exported bundle — sees the suffix.
 
+- Every error response carries a top-level `code` next to `detail`:
+  `{"detail": "workspace not found", "code": "workspace_not_found"}`. `detail`
+  keeps its value and shape (string, the 422 validation list, or the
+  `2fa_required` object). An unhandled server error is JSON
+  `{"detail": "internal server error", "code": "internal_error"}` where it was
+  plain text. Codes are listed in `docs/API_ERRORS.md`.
+
 ## Response headers
 
 Every `/api/*` response carries `X-API-Version`. A request authenticated with

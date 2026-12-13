@@ -28,7 +28,7 @@ class _RecordingConnectionManager:
 
 
 class _NoopBus:
-    async def subscribe(self, subject, handler, *, fanout=False):
+    async def subscribe(self, subject, handler, *, fanout=False, name="default"):
         return f"{subject}:sub"
 
     async def unsubscribe(self, subscription_id) -> None:
@@ -49,7 +49,7 @@ def _wired() -> tuple:
     cm = _RecordingConnectionManager()
     registry = WorkflowRegistry(bus)
     build_workflows(registry, bus, cm)
-    handler = registry._entries[Subjects.CONVERSATION_RENAMED][0]
+    handler = next(iter(registry._entries[Subjects.CONVERSATION_RENAMED].values()))[0]
     return handler, cm
 
 

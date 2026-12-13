@@ -80,9 +80,19 @@ class EventBus(ABC):
 
     @abstractmethod
     async def subscribe(
-        self, subject: str, handler: SubscriberHandler, *, fanout: bool = False
+        self,
+        subject: str,
+        handler: SubscriberHandler,
+        *,
+        fanout: bool = False,
+        name: str = "default",
     ) -> str:
         """Subscribe a handler to a subject (or wildcard). Returns subscription id.
+
+        Several handlers can share a subject when their `name`s differ; each
+        receives every event once. Subscribing the same `(subject, name)` again
+        replaces the earlier handler. On NATS, `name` is part of the durable
+        consumer name, so keep it stable across deployments.
 
         `fanout=True` marks the subscription as realtime fan-out: every bus
         instance receives the event (used to push WebSocket events in every

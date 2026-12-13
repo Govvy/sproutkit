@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,6 +20,7 @@ from src.api.deps import (
     get_current_workspace_id,
     require_permission,
 )
+from src.api.errors import ApiError, api_error
 from src.core.permissions import WEBHOOK_CREATE, WEBHOOK_DELETE, WEBHOOK_READ, WEBHOOK_UPDATE
 from src.db.session import get_db
 from src.events.publisher import publish_audit
@@ -69,7 +70,7 @@ async def list_subscriptions(
             stmt, WebhookSubscription, spec, sortable=_SUB_SORTABLE, filterable=_SUB_FILTERABLE
         )
     except InvalidQuery as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
     count = await db.execute(select(func.count()).select_from(stmt.order_by(None).subquery()))
     total = count.scalar_one()
     if not spec.sort_by:
@@ -90,7 +91,7 @@ async def get_subscription(
     try:
         sub = await WebhookService(db).get_subscription(workspace_id, subscription_id)
     except WebhookError as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
     return subscription_to_dict(sub)
 
 
@@ -113,7 +114,7 @@ async def create_subscription(
             created_by_user_id=user.id,
         )
     except WebhookError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
     await publish_audit(
         container.bus,
         workspace_id=workspace_id,
@@ -139,7 +140,11 @@ async def update_subscription(
     container=Depends(get_container),
 ):
     if body.url is None and body.events is None and body.active is None:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "no editable fields supplied")
+        raise ApiError(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "no editable fields supplied",
+            code="no_editable_fields",
+        )
     try:
         sub = await WebhookService(db, container.secret_store).update_subscription(
             workspace_id,
@@ -149,7 +154,7 @@ async def update_subscription(
             active=body.active,
         )
     except WebhookError as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
     await publish_audit(
         container.bus,
         workspace_id=workspace_id,
@@ -178,7 +183,7 @@ async def delete_subscription(
             workspace_id, subscription_id
         )
     except WebhookError as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
     await publish_audit(
         container.bus,
         workspace_id=workspace_id,
@@ -206,7 +211,7 @@ async def rotate_secret(
             workspace_id, subscription_id
         )
     except WebhookError as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
     await publish_audit(
         container.bus,
         workspace_id=workspace_id,
@@ -232,7 +237,7 @@ async def list_deliveries(
     try:
         stmt = await WebhookService(db, container.secret_store).list_deliveries(workspace_id)
     except WebhookError as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
     try:
         spec = parse_query(request)
         stmt = apply_query(
@@ -244,7 +249,7 @@ async def list_deliveries(
             default_sort=CREATED_DESC,
         )
     except InvalidQuery as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
     count = await db.execute(select(func.count()).select_from(stmt.order_by(None).subquery()))
     total = count.scalar_one()
     stmt = stmt.offset(spec.offset).limit(spec.limit)
@@ -268,7 +273,7 @@ async def list_subscription_deliveries(
             workspace_id, subscription_id=subscription_id
         )
     except WebhookError as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
     try:
         spec = parse_query(request)
         stmt = apply_query(
@@ -280,7 +285,7 @@ async def list_subscription_deliveries(
             default_sort=CREATED_DESC,
         )
     except InvalidQuery as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
     count = await db.execute(select(func.count()).select_from(stmt.order_by(None).subquery()))
     total = count.scalar_one()
     stmt = stmt.offset(spec.offset).limit(spec.limit)
@@ -302,7 +307,7 @@ async def get_delivery(
             workspace_id, delivery_id
         )
     except WebhookError as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
     return delivery_to_dict(delivery)
 
 
@@ -320,7 +325,7 @@ async def redeliver(
         service = WebhookService(db, container.secret_store)
         delivery = await service.redeliver(workspace_id, delivery_id)
     except WebhookError as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
     await publish_audit(
         container.bus,
         workspace_id=workspace_id,

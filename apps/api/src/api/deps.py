@@ -12,6 +12,7 @@ from fastapi import Depends, Header, HTTPException, Request, Response, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.api.errors import ApiError
 from src.core.dates import now_utc
 from src.core.permissions import PROFILE_UPDATE, SUPERUSER_ACCESS_REQUIRED
 from src.core.security.tokens import decode_access_token
@@ -37,7 +38,7 @@ def uuid_or_404(value: str, label: str) -> str:
     try:
         uuid.UUID(value)
     except ValueError:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"{label} not found") from None
+        raise ApiError(status.HTTP_404_NOT_FOUND, f"{label} not found", code="not_found") from None
     return value
 
 
@@ -82,7 +83,9 @@ async def resolve_auth_principal(
     authentication method.
     """
     if credentials is None:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "missing credentials")
+        raise ApiError(
+            status.HTTP_401_UNAUTHORIZED, "missing credentials", code="credentials_missing"
+        )
     # JWT session tokens take precedence; API keys are the fallback.
     try:
         payload = decode_access_token(credentials.credentials)
@@ -91,23 +94,31 @@ async def resolve_auth_principal(
     if payload is not None:
         user_id = payload.get("sub")
         if not user_id or payload.get("type") != "access":
-            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid token type")
+            raise ApiError(status.HTTP_401_UNAUTHORIZED, "invalid token type", code="token_invalid")
         user = await AuthService(db).get_user(user_id)
         if user is None or not user.is_active:
-            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "user not found or disabled")
+            raise ApiError(
+                status.HTTP_401_UNAUTHORIZED, "user not found or disabled", code="account_inactive"
+            )
         session_id = payload.get("sid")
         if session_id is not None and not await AuthService(db).is_session_active(
             session_id, user_id
         ):
-            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "session revoked")
+            raise ApiError(status.HTTP_401_UNAUTHORIZED, "session revoked", code="session_revoked")
         return AuthPrincipal(user=user, session_id=session_id)
     # Not a JWT — try an opaque API key.
     api_key = await ApiKeyService(db).authenticate(credentials.credentials)
     if api_key is None:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid or expired credentials")
+        raise ApiError(
+            status.HTTP_401_UNAUTHORIZED,
+            "invalid or expired credentials",
+            code="token_invalid",
+        )
     user = await AuthService(db).get_user(api_key.created_by_user_id)
     if user is None or not user.is_active:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "user not found or disabled")
+        raise ApiError(
+            status.HTTP_401_UNAUTHORIZED, "user not found or disabled", code="account_inactive"
+        )
     return AuthPrincipal(user=user, api_key=api_key)
 
 
@@ -142,7 +153,11 @@ async def require_session_user(
     on the route when that ceiling has to be closed.
     """
     if principal.api_key is not None:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "api keys cannot perform this action")
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN,
+            "api keys cannot perform this action",
+            code="api_key_not_allowed",
+        )
     return principal.user
 
 
@@ -179,11 +194,12 @@ def require_deployment_admin(principal: AuthPrincipal) -> None:
     status code does not."""
     if principal.is_deployment_admin:
         return
-    raise HTTPException(
+    raise ApiError(
         status.HTTP_403_FORBIDDEN,
         "deployment administration is not available to API keys"
         if principal.api_key is not None
         else SUPERUSER_ACCESS_REQUIRED,
+        code="api_key_not_allowed" if principal.api_key is not None else "superuser_required",
     )
 
 
@@ -205,7 +221,7 @@ async def resolve_or_deny(principal: AuthPrincipal, lookup, missing_detail: str)
     if record is None:
         if principal.api_key is not None:
             require_deployment_admin(principal)
-        raise HTTPException(status.HTTP_404_NOT_FOUND, missing_detail)
+        raise ApiError(status.HTTP_404_NOT_FOUND, missing_detail, code="not_found")
     return record
 
 
@@ -220,7 +236,11 @@ async def get_current_workspace_id(
     checks in require_key_permission/require_permission.
     """
     if not x_workspace_id:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "X-Workspace-ID header is required")
+        raise ApiError(
+            status.HTTP_400_BAD_REQUEST,
+            "X-Workspace-ID header is required",
+            code="workspace_header_required",
+        )
     return str(x_workspace_id)
 
 
@@ -275,9 +295,10 @@ async def record_key_use(api_key: ApiKey, db: AsyncSession, response: Response) 
     """
     now = now_utc()
     if not await ApiKeyService(db).record_use(api_key, now):
-        raise HTTPException(
+        raise ApiError(
             status.HTTP_403_FORBIDDEN,
             "api key quota exceeded",
+            code="api_key_quota_exceeded",
             headers=_quota_headers(api_key, now),
         )
     for k, v in _quota_headers(api_key, now).items():
@@ -303,19 +324,31 @@ def require_key_permission(permission: str):
             return None
         api_key = principal.api_key
         if not workspace_id:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST, "X-Workspace-ID header is required")
+            raise ApiError(
+                status.HTTP_400_BAD_REQUEST,
+                "X-Workspace-ID header is required",
+                code="workspace_header_required",
+            )
         if api_key.workspace_id != workspace_id:
-            raise HTTPException(
-                status.HTTP_403_FORBIDDEN, "api key is not scoped to this workspace"
+            raise ApiError(
+                status.HTTP_403_FORBIDDEN,
+                "api key is not scoped to this workspace",
+                code="api_key_wrong_workspace",
             )
         membership = await WorkspaceService(db).get_membership(workspace_id, principal.user.id)
         if membership is None:
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "you are not a member of this workspace")
+            raise ApiError(
+                status.HTTP_403_FORBIDDEN,
+                "you are not a member of this workspace",
+                code="not_a_member",
+            )
         if "*" in api_key.permissions or permission in api_key.permissions:
             await record_key_use(api_key, db, response)
             return None
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN, f"missing permission: {permission}"
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN,
+            f"missing permission: {permission}",
+            code="permission_missing",
         ) from None
 
     return checker
@@ -328,7 +361,9 @@ async def resolve_membership(
 ):
     membership = await WorkspaceService(db).get_membership(workspace_id, user.id)
     if membership is None:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "you are not a member of this workspace")
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN, "you are not a member of this workspace", code="not_a_member"
+        )
     return membership
 
 
@@ -345,32 +380,67 @@ def require_permission(permission: str):
         if principal.api_key is not None:
             api_key = principal.api_key
             if api_key.workspace_id != workspace_id:
-                raise HTTPException(
-                    status.HTTP_403_FORBIDDEN, "api key is not scoped to this workspace"
+                raise ApiError(
+                    status.HTTP_403_FORBIDDEN,
+                    "api key is not scoped to this workspace",
+                    code="api_key_wrong_workspace",
                 )
             membership = await WorkspaceService(db).get_membership(workspace_id, principal.user.id)
             if membership is None:
-                raise HTTPException(
-                    status.HTTP_403_FORBIDDEN, "you are not a member of this workspace"
+                raise ApiError(
+                    status.HTTP_403_FORBIDDEN,
+                    "you are not a member of this workspace",
+                    code="not_a_member",
                 )
             if "*" in api_key.permissions or permission in api_key.permissions:
                 await record_key_use(api_key, db, response)
                 return None
-            raise HTTPException(
-                status.HTTP_403_FORBIDDEN, f"missing permission: {permission}"
+            raise ApiError(
+                status.HTTP_403_FORBIDDEN,
+                f"missing permission: {permission}",
+                code="permission_missing",
             ) from None
         service = WorkspaceService(db)
         membership = await service.get_membership(workspace_id, principal.user.id)
         if membership is None:
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "you are not a member of this workspace")
+            raise ApiError(
+                status.HTTP_403_FORBIDDEN,
+                "you are not a member of this workspace",
+                code="not_a_member",
+            )
         _, role = membership
         if "*" in role.permissions or permission in role.permissions:
             return None
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN, f"missing permission: {permission}"
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN,
+            f"missing permission: {permission}",
+            code="permission_missing",
         ) from None
 
     return checker
+
+
+async def principal_has_permission(
+    db: AsyncSession, principal: AuthPrincipal, workspace_id: str, permission: str
+) -> bool:
+    """Read-only probe mirroring `require_permission`'s branches; never raises
+    for a refusal and never calls `record_key_use` (the authorizing dependency
+    on the request already charged the key). False on any mismatch: no active
+    membership, wrong key workspace, or permission absent (key list for API
+    keys, role list for sessions, both honoring `*`)."""
+    service = WorkspaceService(db)
+    if principal.api_key is not None:
+        api_key = principal.api_key
+        if api_key.workspace_id != workspace_id:
+            return False
+        if await service.get_membership(workspace_id, principal.user.id) is None:
+            return False
+        return "*" in api_key.permissions or permission in api_key.permissions
+    membership = await service.get_membership(workspace_id, principal.user.id)
+    if membership is None:
+        return False
+    _, role = membership
+    return "*" in role.permissions or permission in role.permissions
 
 
 async def can_target_profile_update(
@@ -418,7 +488,7 @@ async def _target_profile_update(
         # `notification_preferences` row, an FK violation on Postgres. Self
         # hits the session identity map, so it costs no query.
         if await db.get(User, user_id) is None:
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "user not found")
+            raise ApiError(status.HTTP_404_NOT_FOUND, "user not found", code="user_not_found")
         return True
     if workspace_id is None:
         return False
@@ -429,7 +499,11 @@ async def _target_profile_update(
     # passed an active-membership check of their own inside require_permission.
     membership = await WorkspaceService(db).get_membership(workspace_id, user_id)
     if membership is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "user not found in this workspace")
+        raise ApiError(
+            status.HTTP_404_NOT_FOUND,
+            "user not found in this workspace",
+            code="user_not_in_workspace",
+        )
     return True
 
 
@@ -465,7 +539,7 @@ async def require_existing_workspace(
     unguessable UUIDs, so this tradeoff is intentional.
     """
     if await db.get(Workspace, workspace_id) is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "workspace not found")
+        raise ApiError(status.HTTP_404_NOT_FOUND, "workspace not found", code="workspace_not_found")
 
 
 async def authenticate_websocket_token(db: AsyncSession, token: str | None) -> User | None:

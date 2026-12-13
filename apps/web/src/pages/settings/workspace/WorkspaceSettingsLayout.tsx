@@ -9,6 +9,7 @@ import type { Identity } from "@/types";
 import { workspaceSettings } from "./registry";
 import { SettingsNav } from "./components/SettingsNav";
 import { isManagerRoleName } from "@/pages/role-name";
+import { isSectionDenied } from "@/pages/settings/types";
 
 export function isWorkspaceAdmin(identity: Identity | undefined, workspaceId: string | undefined): boolean {
   if (!identity || !workspaceId) return false;
@@ -80,6 +81,11 @@ export function WorkspaceSettingsLayout() {
     return <Navigate to={visibleSections[0].key} replace />;
   }
 
+  const sectionKey = location.pathname.replace(/\/+$/, "").split("/")[3];
+  if (sectionKey && sectionKey !== "general" && isSectionDenied(workspaceSettings.getByKey(sectionKey), can)) {
+    return <Navigate to="/settings/workspace/general" replace />;
+  }
+
   return (
     <div className="mx-auto flex w-full max-w-6xl flex-col gap-6">
       <div>
@@ -95,7 +101,7 @@ export function WorkspaceSettingsLayout() {
           <SettingsNav sections={visibleSections} basePath="/settings/workspace" label="Workspace Settings" />
           {__DEV_NOTES__ && (
             <p className="text-muted-foreground mt-4 hidden px-3 text-xs md:block">
-              Add tabs by registering sections in <code className="font-mono">workspace/registry.ts</code>.
+              Add tabs by calling <code className="font-mono">workspaceSettings.register()</code> in <code className="font-mono">project/workspaceSettings.ts</code>.
             </p>
           )}
         </aside>

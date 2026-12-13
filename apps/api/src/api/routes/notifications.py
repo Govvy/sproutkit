@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.responses import PlainTextResponse
 from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +16,7 @@ from src.api.deps import (
     require_key_permission,
     resolve_auth_principal,
 )
+from src.api.errors import ApiError, api_error
 from src.core.permissions import NOTIFICATION_READ, NOTIFICATION_UPDATE
 from src.db.session import get_db
 from src.events.publisher import publish_audit
@@ -80,7 +81,7 @@ async def list_notifications(
         spec = parse_query(request)
         stmt = _apply_notification_spec(stmt, spec)
     except InvalidQuery as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
     count = await db.execute(select(func.count()).select_from(stmt.order_by(None).subquery()))
     total = count.scalar_one()
     if not spec.sort_by:
@@ -127,7 +128,11 @@ async def update_preferences(
             await service.upsert_channels(user.id, body.channels)
         except ValueError as exc:
             # upsert_channels owns type/channel validation (see KNOWN_TYPES).
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+            raise ApiError(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                str(exc),
+                code="notification_preference_invalid",
+            ) from exc
     if body.digest_enabled is not None:
         await service.set_digest(user.id, body.digest_enabled)
     return preferences_response(await service.get_preferences(user.id))
@@ -141,7 +146,11 @@ async def unsubscribe(
 ):
     """One-click email opt-out (no auth): the token proves mailbox ownership."""
     if not await NotificationService(db).unsubscribe(token, type):
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "invalid unsubscribe link")
+        raise ApiError(
+            status.HTTP_404_NOT_FOUND,
+            "invalid unsubscribe link",
+            code="unsubscribe_link_invalid",
+        )
     return "You have been unsubscribed from these emails. In-app notifications are unaffected."
 
 
@@ -181,7 +190,11 @@ async def acknowledge(
     else:
         n = await service.unacknowledge(user.id, notification_id, workspace_id=ws, ip_address=ip)
     if n is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "notification not found")
+        raise ApiError(
+            status.HTTP_404_NOT_FOUND,
+            "notification not found",
+            code="notification_not_found",
+        )
     name = (
         await db.execute(select(Workspace.name).where(Workspace.id == n.workspace_id))
     ).scalar_one_or_none()
@@ -206,7 +219,11 @@ async def delete_notification(
         stmt = stmt.where(Notification.workspace_id == workspace_id)
     n = (await db.execute(stmt)).scalar_one_or_none()
     if n is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "notification not found")
+        raise ApiError(
+            status.HTTP_404_NOT_FOUND,
+            "notification not found",
+            code="notification_not_found",
+        )
     await db.delete(n)
     await db.commit()
     await publish_audit(

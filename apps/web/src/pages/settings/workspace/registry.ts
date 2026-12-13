@@ -10,7 +10,8 @@ import { AuditLogSection } from "./sections/AuditLogSection";
 /**
  * Workspace settings registry — the single extension seam for workspace admin pages.
  *
- * How to extend (different entity types / different projects):
+ * How to extend (different entity types / different projects): call `register()`
+ * from the project-owned `src/project/workspaceSettings.ts`:
  *
  * ```ts
  * import { workspaceSettings } from "@/pages/settings/workspace/registry";

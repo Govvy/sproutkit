@@ -25,6 +25,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.dates import ensure_utc, iso_or_none, now_utc
+from src.core.errors import CodedError
 from src.core.security.crypto import SecretCipher
 from src.events.bus import EventBus
 from src.jobs.registry import (
@@ -53,8 +54,8 @@ logger = logging.getLogger(__name__)
 MAX_ERROR_LENGTH = 8000
 
 
-class JobError(Exception):
-    pass
+class JobError(CodedError):
+    code = "job_error"
 
 
 # ------------------------------------------------------------------ serializers
@@ -255,7 +256,9 @@ class JobService:
                 definition.params = prepared
         if missed_policy is not None and missed_policy != definition.missed_policy:
             if missed_policy not in (MissedJobPolicy.SINGLE.value, MissedJobPolicy.IGNORE.value):
-                raise ValidationError("missed_policy must be 'single' or 'ignore'")
+                raise ValidationError(
+                    "missed_policy must be 'single' or 'ignore'", code="job_missed_policy_invalid"
+                )
             changes["missed_policy"] = {"from": definition.missed_policy, "to": missed_policy}
             definition.missed_policy = missed_policy
         if enabled is not None and enabled != definition.enabled:
@@ -295,10 +298,15 @@ class JobService:
                 if raw is None or raw == PASSWORD_MASK:
                     prepared[name] = stored.get(name, rules.get("default"))
                 elif not isinstance(raw, str):
-                    raise ValidationError(f"param {name!r} must be a string")
+                    raise ValidationError(
+                        f"param {name!r} must be a string", code="job_param_invalid_type"
+                    )
                 else:
                     if self._cipher is None:
-                        raise JobError("no cipher configured; cannot store secret parameters")
+                        raise JobError(
+                            "no cipher configured; cannot store secret parameters",
+                            code="job_cipher_unavailable",
+                        )
                     prepared[name] = self._cipher.encrypt(raw)
                 continue
             if name in incoming and incoming[name] is not None:
@@ -309,7 +317,9 @@ class JobService:
                 prepared[name] = rules.get("default")
         unknown = set(incoming) - set(schema)
         if unknown:
-            raise ValidationError(f"unknown parameters: {', '.join(sorted(unknown))}")
+            raise ValidationError(
+                f"unknown parameters: {', '.join(sorted(unknown))}", code="job_param_unknown"
+            )
         return prepared
 
     def decrypt_params(self, definition: JobDefinition) -> dict[str, Any]:
@@ -420,7 +430,7 @@ class JobService:
         if definition.workspace_id is not None:
             workspace = await self._session.get(Workspace, definition.workspace_id)
             if workspace is None:
-                raise JobError("workspace not found")
+                raise JobError("workspace not found", code="workspace_not_found")
         correlation_id = str(uuid.uuid4())
         run = JobRun(
             definition_id=definition.id,

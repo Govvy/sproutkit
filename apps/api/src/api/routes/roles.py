@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy import case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,6 +13,7 @@ from src.api.deps import (
     get_current_workspace_id,
     require_permission,
 )
+from src.api.errors import ApiError, api_error
 from src.core.dates import iso_or_none
 from src.core.permissions import ALL_PERMISSIONS, ROLE_CREATE, ROLE_READ
 from src.db.session import get_db
@@ -74,7 +75,7 @@ async def list_roles(
         spec = parse_query(request)
         stmt = apply_query(stmt, Role, spec, sortable=_ROLE_SORTABLE, filterable=_ROLE_FILTERABLE)
     except InvalidQuery as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
     count = await db.execute(select(func.count()).select_from(stmt.order_by(None).subquery()))
     total = count.scalar_one()
     # A client sorter is a tiebreak within the rank groups, not an override: it
@@ -105,7 +106,9 @@ async def permission_catalog(
     matrix and the New/Edit role dialogs."""
     membership = await WorkspaceService(db).get_membership(workspace_id, user.id)
     if membership is None:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "you are not a member of this workspace")
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN, "you are not a member of this workspace", code="not_a_member"
+        )
     _, role = membership
     assignable = (
         sorted(ALL_PERMISSIONS)
@@ -137,11 +140,11 @@ async def create_role(
             ip_address=request.client.host if request.client else None,
         )
     except WorkspaceForbidden as exc:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from None
+        raise api_error(status.HTTP_403_FORBIDDEN, exc) from None
     except WorkspaceConflict as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+        raise api_error(status.HTTP_409_CONFLICT, exc) from None
     except WorkspaceError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
     return _role_dict(role)
 
 
@@ -169,13 +172,13 @@ async def update_role(
             ip_address=request.client.host if request.client else None,
         )
     except WorkspaceForbidden as exc:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from None
+        raise api_error(status.HTTP_403_FORBIDDEN, exc) from None
     except WorkspaceConflict as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+        raise api_error(status.HTTP_409_CONFLICT, exc) from None
     except WorkspaceNotFound as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
     except WorkspaceError as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from None
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
     return _role_dict(role)
 
 
@@ -189,5 +192,5 @@ async def get_role(
     try:
         role = await WorkspaceService(db).get_role(workspace_id, role_id)
     except WorkspaceNotFound as exc:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from None
+        raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
     return _role_dict(role)

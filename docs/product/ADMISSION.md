@@ -51,6 +51,10 @@ Hard rules. Any unchecked box that can be fixed becomes a named condition (**Acc
 - [ ] **Renames, moves and deletions** of a file under `apps/` are listed in the change's
       release-note line as `old/path → new/path` (or `removed`). A silent rename breaks every
       adopter who customised that file (UPDATE-PATH §3).
+- [ ] **Project-owned paths** in `TEMPLATE_PATHS` are not edited: `apps/*/src/project/**`,
+      `apps/api/alembic/project_versions/**`, `apps/api/tests/project/**`,
+      `apps/web/e2e/project/**`, `docs/project/**`, `.env`, `.template-version`. Placeholders
+      (`README.md`) are the only files the template ships there.
 - [ ] **New migrations** follow the migration-id convention ([DECISIONS.md D-04](DECISIONS.md)).
 - [ ] **Edit points** (§3) are not made larger, split, moved or renamed without the edit-point
       documentation being updated in the same change.

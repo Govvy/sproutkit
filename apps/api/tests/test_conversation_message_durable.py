@@ -25,7 +25,7 @@ from src.workflows import _participant_user_ids, build_workflows
 
 
 class _NoopBus:
-    async def subscribe(self, subject, handler, *, fanout=False):
+    async def subscribe(self, subject, handler, *, fanout=False, name="default"):
         return f"{subject}:sub"
 
     async def unsubscribe(self, subscription_id) -> None:
@@ -45,7 +45,7 @@ def _wired() -> tuple:
     bus = _NoopBus()
     registry = WorkflowRegistry(bus)
     build_workflows(registry, bus, connection_manager=None)
-    handler = registry._entries[Subjects.CONVERSATION_MESSAGE_CREATED][0]
+    handler = next(iter(registry._entries[Subjects.CONVERSATION_MESSAGE_CREATED].values()))[0]
     return handler
 
 

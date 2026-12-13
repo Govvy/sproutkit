@@ -144,7 +144,7 @@ Since 2026-08-20, 749 commits:
 ## Appendix — reproduction
 
 ```bash
-cd saas-template && git fetch origin main
+cd sproutkit && git fetch origin main
 git rev-parse origin/main                    # e435891de18460e0a48a3da8478918d71dd777c8
 
 # §1 visibility and template flag
