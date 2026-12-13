@@ -85,13 +85,22 @@ class Settings(BaseSettings):
     smtp_timeout_s: float = 10.0
 
     # Storage: local (files under storage_dir) | memory (in-process, dev/test).
-    # Read only by src/storage/factory.py (CONV-CFG-01).
+    # The driver settings are read only by src/storage/factory.py
+    # (CONV-CFG-01); storage_max_upload_bytes is also read by the upload
+    # service and its body-limit middleware.
     storage_driver: str = "local"
     storage_dir: str = ""
     storage_prefix: str = ""
     storage_public_base_url: str = ""
     storage_max_key_length: int = 1024
     storage_signed_url_ttl_seconds: int = 900
+    # Absolute ceiling capping every upload policy (effective max is the
+    # smaller of caller policy and this value). Chunked uploads without a
+    # Content-Length spool to temporary disk during multipart parsing,
+    # before any app code runs, so a deployer needing a hard pre-parse bound
+    # must cap the request body size at the reverse proxy / ASGI server;
+    # the in-app limiter still rejects oversize files after parsing.
+    storage_max_upload_bytes: int = 104857600
     storage_s3_endpoint: str = ""
     storage_s3_region: str = "us-east-1"
     storage_s3_bucket: str = ""

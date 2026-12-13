@@ -359,6 +359,11 @@ class DeleteMeRequest(BaseModel):
     password: str | None = None
 
 
+class MintDownloadUrlRequest(BaseModel):
+    expires_in_seconds: int | None = Field(default=None, ge=1, le=3600)
+    download_name: str | None = Field(default=None, max_length=255)
+
+
 class ProfileExport(BaseModel):
     exported_at: datetime
     user: dict[str, Any]

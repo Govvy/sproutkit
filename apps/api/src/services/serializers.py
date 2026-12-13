@@ -6,6 +6,7 @@ from typing import Any
 from src.core.dates import iso_or_none
 from src.events.bus import SOURCE_EVENT_KEY
 from src.models.core import Notification
+from src.models.stored_file import StoredFile
 from src.models.user_profile import UserProfile
 from src.models.workspace import User, Workspace
 
@@ -138,3 +139,20 @@ def public_projection(p: UserProfile, user: User | None = None) -> dict:
     data["date_of_birth"] = None
     data["custom_data"] = strip_private_custom_data(data.get("custom_data"))
     return data
+
+
+def stored_file_to_dict(f: StoredFile) -> dict:
+    return {
+        "id": f.id,
+        "key": f.key,
+        "status": f.status,
+        "size": f.size,
+        "content_type": f.content_type,
+        "sha256": f.sha256,
+        "workspace_id": f.workspace_id,
+        "owner_type": f.owner_type,
+        "owner_id": f.owner_id,
+        "created_by_user_id": f.created_by_user_id,
+        "created_at": iso_or_none(f.created_at),
+        "updated_at": iso_or_none(f.updated_at),
+    }
