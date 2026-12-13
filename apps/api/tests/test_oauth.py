@@ -177,14 +177,31 @@ async def test_config_reflects_flags(app_client, oauth_on, monkeypatch):
     }
 
 
+def _assert_oauth_state_cleared(resp):
+    raw = resp.headers.get("set-cookie", "")
+    values = resp.headers.get_list("set-cookie") if hasattr(resp.headers, "get_list") else [raw]
+    candidates = values or [raw]
+    assert any(
+        "oauth_state=" in v and ("Max-Age=0" in v or "max-age=0" in v) for v in candidates
+    ), f"oauth_state deletion header missing: {raw!r}"
+
+
 async def test_authorize_redirects_with_state(app_client, oauth_on):
     resp = await app_client.get("/api/v1/auth/oauth/testidp/authorize", follow_redirects=False)
     assert resp.status_code == 302
     assert resp.headers["location"].startswith("https://idp.example/authorize?")
     assert "state=" in resp.headers["location"]
+    assert "nonce=" in resp.headers["location"]
     assert "code_challenge_method=S256" in resp.headers["location"]
     assert "code_challenge=" in resp.headers["location"]
     assert "code_verifier" not in resp.headers["location"]
+    raw = resp.headers.get("set-cookie", "")
+    assert "oauth_state=" in raw, raw
+    attrs = raw.split(";", 1)[1] if ";" in raw else ""
+    assert "HttpOnly" in attrs, raw
+    assert "SameSite=lax" in raw
+    assert "Path=/api/v1/auth/oauth" in raw
+    assert "Max-Age=300" in raw
 
 
 async def test_unknown_provider_404(app_client, oauth_on):
@@ -260,8 +277,23 @@ def oidc_on(monkeypatch):
     monkeypatch.setattr(settings, "auth_allow_registration", True)
 
 
-async def _callback(app_client, monkeypatch, state="s", provider="testidp"):
-    # Seed a valid state entry the way /authorize would.
+_BROWSER_TOKEN = "browser-token-abc"
+_NONCE = "nonce-abc"
+
+
+async def _callback(
+    app_client,
+    monkeypatch,
+    state="s",
+    provider="testidp",
+    *,
+    cookie=_BROWSER_TOKEN,
+    nonce=_NONCE,
+    browser_token=_BROWSER_TOKEN,
+):
+    # Seed a valid state entry the way /authorize would. `cookie=None`
+    # presents no oauth_state cookie; any other value is sent verbatim
+    # (wrong and non-ASCII values included).
     import src.api.routes.oauth as oauth_routes
 
     monkeypatch.setattr(oauth_routes, "_redirect_uri", lambda req, pid: "http://test/cb")
@@ -273,11 +305,22 @@ async def _callback(app_client, monkeypatch, state="s", provider="testidp"):
             "provider": provider,
             "redirect_uri": "http://test/cb",
             "code_verifier": "verifier-abc",
+            "nonce": nonce,
+            "browser_token": browser_token,
         },
     )
+    # Latin-1 bytes: httpx rejects non-ASCII str headers, and latin-1 is the
+    # encoding Starlette decodes cookie bytes with server-side.
+    headers = {"Cookie": f"oauth_state={cookie}".encode("latin-1")} if cookie is not None else None
+    if cookie is None:
+        try:
+            app_client.cookies.delete("oauth_state")
+        except Exception:
+            pass
     resp = await app_client.get(
         f"/api/v1/auth/oauth/{provider}/callback?code=authcode&state={state}",
         follow_redirects=False,
+        headers=headers,
     )
     return fastapi_app.state.container.cache, resp
 
@@ -288,6 +331,7 @@ async def test_oauth_new_user_allowed(app_client, oauth_on, monkeypatch):
     _, resp = await _callback(app_client, monkeypatch)
     assert resp.status_code == 302, resp.text
     assert resp.headers["location"].startswith("http://localhost:5173/oauth/callback?code=")
+    _assert_oauth_state_cleared(resp)
     assert await _user_count() == before + 1
     code = resp.headers["location"].split("code=")[1]
     tokens = await app_client.post("/api/v1/auth/oauth/token", json={"code": code})
@@ -309,7 +353,10 @@ async def test_callback_refused_id_token_fails_login(app_client, oauth_on, monke
     async def fake_exchange(provider, doc, *, code, redirect_uri, code_verifier):
         return {"access_token": "at", "id_token": "refused"}
 
-    async def refuse_claims(provider, doc, id_token, cache):
+    seen = {}
+
+    async def refuse_claims(provider, doc, id_token, cache, *, expected_nonce=None):
+        seen["expected_nonce"] = expected_nonce
         return None
 
     import src.api.routes.oauth as oauth_routes
@@ -320,6 +367,8 @@ async def test_callback_refused_id_token_fails_login(app_client, oauth_on, monke
     _, resp = await _callback(app_client, monkeypatch)
     assert resp.status_code == 302
     assert resp.headers["location"].startswith("http://localhost:5173/login?error=")
+    assert seen["expected_nonce"] == _NONCE
+    _assert_oauth_state_cleared(resp)
     assert await _user_count() == before
 
 
@@ -430,6 +479,7 @@ async def test_oauth_2fa_user_is_joined(app_client, oauth_on, monkeypatch):
     _mock_oauth(monkeypatch, email=SSO_EMAIL)
     _, resp = await _callback(app_client, monkeypatch)
     assert resp.status_code == 302, resp.text
+    _assert_oauth_state_cleared(resp)
     tokens = await app_client.post(
         "/api/v1/auth/oauth/token", json={"code": resp.headers["location"].split("code=")[1]}
     )
@@ -463,6 +513,7 @@ async def test_oauth_callback_account_gone_redirects(app_client, oauth_on, monke
         _, resp = await _callback(app_client, monkeypatch)
         assert resp.status_code == 302, resp.text
         assert resp.headers["location"] == "http://localhost:5173/login?error=sign-in%20failed"
+        _assert_oauth_state_cleared(resp)
 
 
 async def test_oauth_callback_non_401_join_error_propagates(app_client, oauth_on, monkeypatch):
@@ -489,6 +540,7 @@ async def test_oauth_new_user_blocked_when_registration_disabled(app_client, oau
     _, resp = await _callback(app_client, monkeypatch)
     assert resp.status_code == 302
     assert "registration" in resp.headers["location"]
+    _assert_oauth_state_cleared(resp)
     assert await _user_count() == before
 
 
@@ -512,6 +564,7 @@ async def test_callback_bad_state_redirects_to_login(app_client, oauth_on):
     )
     assert resp.status_code == 302
     assert resp.headers["location"].startswith("http://localhost:5173/login?error=")
+    _assert_oauth_state_cleared(resp)
 
 
 async def test_callback_rejects_state_entry_without_verifier(app_client, oauth_on):
@@ -530,6 +583,146 @@ async def test_callback_rejects_state_entry_without_verifier(app_client, oauth_o
     assert resp.status_code == 302
     assert resp.headers["location"].startswith("http://localhost:5173/login?error=")
     assert httpx.URL(resp.headers["location"]).params["error"] == "invalid or expired state"
+    _assert_oauth_state_cleared(resp)
+
+
+async def test_callback_missing_code_or_state_clears_oauth_state_cookie(app_client, oauth_on):
+    resp = await app_client.get(
+        "/api/v1/auth/oauth/testidp/callback?code=x", follow_redirects=False
+    )
+    assert resp.status_code == 302
+    assert httpx.URL(resp.headers["location"]).params["error"] == "missing code or state"
+    _assert_oauth_state_cleared(resp)
+
+
+async def test_callback_provider_mismatch_clears_oauth_state_cookie(app_client, oauth_on):
+    from src.main import app as fastapi_app
+
+    fastapi_app.state.container.cache.set(
+        oauth_svc.STATE_TTL_HINT + "mismatch-provider",
+        {
+            "provider": "other-provider",
+            "redirect_uri": "http://test/cb",
+            "code_verifier": "verifier-abc",
+            "nonce": _NONCE,
+            "browser_token": _BROWSER_TOKEN,
+        },
+    )
+    resp = await app_client.get(
+        "/api/v1/auth/oauth/testidp/callback?code=authcode&state=mismatch-provider",
+        follow_redirects=False,
+        headers={"Cookie": f"oauth_state={_BROWSER_TOKEN}"},
+    )
+    assert resp.status_code == 302
+    assert httpx.URL(resp.headers["location"]).params["error"] == "invalid or expired state"
+    _assert_oauth_state_cleared(resp)
+
+
+async def test_callback_missing_cookie_rejected_before_exchange(app_client, oauth_on, monkeypatch):
+    _mock_oauth(monkeypatch)
+    calls = []
+
+    async def counting_exchange(provider, doc, *, code, redirect_uri, code_verifier):
+        calls.append(code_verifier)
+        return {"access_token": "at", "id_token": None}
+
+    import src.api.routes.oauth as oauth_routes
+
+    monkeypatch.setattr(oauth_routes, "exchange_code", counting_exchange)
+    before = await _user_count()
+    _, resp = await _callback(app_client, monkeypatch, cookie=None)
+    assert resp.status_code == 302
+    assert httpx.URL(resp.headers["location"]).params["error"] == "invalid or expired state"
+    assert calls == []
+    assert await _user_count() == before
+    _assert_oauth_state_cleared(resp)
+
+
+async def test_callback_wrong_cookie_rejected_before_exchange(app_client, oauth_on, monkeypatch):
+    _mock_oauth(monkeypatch)
+    calls = []
+
+    async def counting_exchange(provider, doc, *, code, redirect_uri, code_verifier):
+        calls.append(code_verifier)
+        return {"access_token": "at", "id_token": None}
+
+    import src.api.routes.oauth as oauth_routes
+
+    monkeypatch.setattr(oauth_routes, "exchange_code", counting_exchange)
+    before = await _user_count()
+    _, resp = await _callback(app_client, monkeypatch, cookie="wrong-token")
+    assert resp.status_code == 302
+    assert httpx.URL(resp.headers["location"]).params["error"] == "invalid or expired state"
+    assert calls == []
+    assert await _user_count() == before
+    _assert_oauth_state_cleared(resp)
+
+
+async def test_callback_non_ascii_cookie_rejected_not_500(app_client, oauth_on, monkeypatch):
+    # F1: a non-ASCII cookie value must mismatch on encoded bytes, not raise
+    # TypeError out of compare_digest into the 500 handler.
+    _mock_oauth(monkeypatch)
+    before = await _user_count()
+    _, resp = await _callback(app_client, monkeypatch, cookie="caf\xe9-token")
+    assert resp.status_code == 302, resp.text
+    assert httpx.URL(resp.headers["location"]).params["error"] == "invalid or expired state"
+    assert await _user_count() == before
+    _assert_oauth_state_cleared(resp)
+
+
+async def test_callback_exchange_failure_clears_oauth_state_cookie(
+    app_client, oauth_on, monkeypatch
+):
+    _mock_oauth(monkeypatch)
+
+    async def failing_exchange(provider, doc, *, code, redirect_uri, code_verifier):
+        raise oauth_svc.OAuthError("exchange down")
+
+    import src.api.routes.oauth as oauth_routes
+
+    monkeypatch.setattr(oauth_routes, "exchange_code", failing_exchange)
+    before = await _user_count()
+    _, resp = await _callback(app_client, monkeypatch)
+    assert resp.status_code == 302
+    assert httpx.URL(resp.headers["location"]).params["error"] == "sign-in failed"
+    assert await _user_count() == before
+    _assert_oauth_state_cleared(resp)
+
+
+async def test_callback_issue_tokens_failure_clears_oauth_state_cookie(
+    app_client, oauth_on, monkeypatch
+):
+    from src.services.auth import AuthService
+
+    _mock_oauth(monkeypatch)
+
+    async def failing_issue(self, user, **kwargs):
+        raise RuntimeError("issue down")
+
+    monkeypatch.setattr(AuthService, "issue_tokens", failing_issue)
+    _, resp = await _callback(app_client, monkeypatch)
+    assert resp.status_code == 302
+    assert httpx.URL(resp.headers["location"]).params["error"] == "sign-in failed"
+    _assert_oauth_state_cleared(resp)
+
+
+async def test_callback_replay_after_success_rejected_and_clears(app_client, oauth_on, monkeypatch):
+    _mock_oauth(monkeypatch)
+    before = await _user_count()
+    _, first = await _callback(app_client, monkeypatch, state="replay-1")
+    assert first.status_code == 302, first.text
+    assert "/oauth/callback?code=" in first.headers["location"]
+    _assert_oauth_state_cleared(first)
+    assert await _user_count() == before + 1
+    replay = await app_client.get(
+        "/api/v1/auth/oauth/testidp/callback?code=authcode&state=replay-1",
+        follow_redirects=False,
+        headers={"Cookie": f"oauth_state={_BROWSER_TOKEN}"},
+    )
+    assert replay.status_code == 302
+    assert httpx.URL(replay.headers["location"]).params["error"] == "invalid or expired state"
+    _assert_oauth_state_cleared(replay)
+    assert await _user_count() == before + 1
 
 
 async def test_callback_failure_log_is_control_free(app_client, oauth_on, caplog):
@@ -541,15 +734,23 @@ async def test_callback_failure_log_is_control_free(app_client, oauth_on, caplog
     provider_id = "bad\r\nidp\x1b[31m"
     fastapi_app.state.container.cache.set(
         oauth_svc.STATE_TTL_HINT + "s-forged",
-        {"provider": provider_id, "redirect_uri": "http://test/cb", "code_verifier": "v"},
+        {
+            "provider": provider_id,
+            "redirect_uri": "http://test/cb",
+            "code_verifier": "v",
+            "nonce": _NONCE,
+            "browser_token": _BROWSER_TOKEN,
+        },
     )
     with caplog.at_level(logging.WARNING, logger="src.api.routes.oauth"):
         resp = await app_client.get(
             f"/api/v1/auth/oauth/{quote(provider_id)}/callback?code=x&state=s-forged",
             follow_redirects=False,
+            headers={"Cookie": f"oauth_state={_BROWSER_TOKEN}"},
         )
     assert resp.status_code == 302
     assert httpx.URL(resp.headers["location"]).params["error"] == "sign-in failed"
+    _assert_oauth_state_cleared(resp)
     record = next(r for r in caplog.records if "oauth callback failed" in r.getMessage())
     text = record.getMessage()
     for control in ("\r", "\n", "\x1b", "\x7f"):
