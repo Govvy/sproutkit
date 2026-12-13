@@ -20,8 +20,8 @@ api:
   #   limits:   { cpu: 500m, memory: 512Mi }
   # OAuth providers delivered to the API as the OAUTH_PROVIDERS JSON
   # variable. Each entry: {id, display_name?, discovery_url?, issuer?,
-  # authorize_url?, token_url?, userinfo_url?, jwks_uri?, client_id,
-  # client_secret, scopes?}. Entries carry client_secret values: supply
+  # authorize_url?, token_url?, userinfo_url?, emails_url?, jwks_uri?,
+  # client_id, client_secret, scopes?}. Entries carry client_secret values: supply
   # them via a private values file or a pre-created secret, never commit
   # populated values.
   oauthProviders: []
