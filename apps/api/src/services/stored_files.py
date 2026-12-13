@@ -28,6 +28,8 @@ GENERIC_UPLOAD_MAX_BYTES = 10 * 1024 * 1024
 SNIFFABLE_CONTENT_TYPES = frozenset(
     {"image/png", "image/jpeg", "image/gif", "application/pdf", "application/zip", "text/plain"}
 )
+MESSAGE_ATTACHMENT_CONTENT_TYPES = SNIFFABLE_CONTENT_TYPES - {"application/zip"}
+MESSAGE_ATTACHMENT_MAX_BYTES = GENERIC_UPLOAD_MAX_BYTES
 _SNIFF_SUFFIXES = {
     "image/png": ".png",
     "image/jpeg": ".jpg",
@@ -247,6 +249,75 @@ class StoredFileService:
         await self._session.commit()
         await self._session.refresh(record)
         await self._audit(record, "stored_file.completed", actor_user_id)
+        return record
+
+    async def bind_file(
+        self,
+        *,
+        workspace_id: str,
+        file_id: str,
+        owner_type: str,
+        owner_id: str,
+        actor_user_id: str | None = None,
+        commit: bool = True,
+    ) -> StoredFile:
+        """Bind a ready unowned file to an owner (#1850).
+
+        With ``commit=False`` the caller owns the transaction and must
+        publish the ``stored_file.bound`` audit after committing; this
+        method then neither commits nor audits.
+        """
+        owner_type, owner_id = _owner_pair(owner_type, owner_id)
+        if owner_type is None or owner_id is None:
+            raise StoredFileError(
+                "owner_type and owner_id must be supplied together",
+                code="stored_file_owner_incomplete",
+            )
+        try:
+            normalized_id = str(uuid.UUID(file_id))
+        except (ValueError, AttributeError, TypeError):
+            raise StoredFileNotFound("stored file not found") from None
+        record = await self._scoped(workspace_id, normalized_id)
+        if record is None or record.status != StoredFileStatus.READY.value:
+            raise StoredFileNotFound("stored file not found")
+        if actor_user_id is not None and record.created_by_user_id != actor_user_id:
+            raise StoredFileNotFound("stored file not found")
+        if record.owner_type == owner_type and record.owner_id == owner_id:
+            return record
+        if record.owner_type is not None or record.owner_id is not None:
+            raise StoredFileConflict("stored file is already bound")
+        if owner_type == "message":
+            if record.content_type not in MESSAGE_ATTACHMENT_CONTENT_TYPES:
+                raise StoredFileTypeNotAllowed("file type not allowed for message attachments")
+            if record.size is None or record.size > MESSAGE_ATTACHMENT_MAX_BYTES:
+                raise StoredFileTooLarge("file too large for message attachments")
+        result = await self._session.execute(
+            update(StoredFile)
+            .where(
+                StoredFile.id == normalized_id,
+                StoredFile.workspace_id == workspace_id,
+                StoredFile.owner_type.is_(None),
+                StoredFile.owner_id.is_(None),
+            )
+            .values(owner_type=owner_type, owner_id=owner_id, updated_at=now_utc())
+        )
+        if result.rowcount == 0:
+            if commit:
+                await self._session.rollback()
+            else:
+                self._session.expire(record)
+            fresh = await self._scoped(workspace_id, normalized_id)
+            if fresh is not None and (fresh.owner_type, fresh.owner_id) == (owner_type, owner_id):
+                return fresh
+            if fresh is not None and (fresh.owner_type is not None or fresh.owner_id is not None):
+                raise StoredFileConflict("stored file is already bound")
+            raise StoredFileNotFound("stored file not found")
+        if commit:
+            await self._session.commit()
+            await self._session.refresh(record)
+            await self._audit(record, "stored_file.bound", actor_user_id)
+        else:
+            await self._session.refresh(record)
         return record
 
     async def get_file(self, *, workspace_id: str, file_id: str) -> StoredFile | None:
