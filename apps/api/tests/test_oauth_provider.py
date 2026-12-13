@@ -907,11 +907,17 @@ def test_authorize_url_carries_s256_challenge(provider, idp):
     the server kept: the client only ever sees the public half."""
     cache = TtlCache(ttl_seconds=60)
 
-    params = parse_qs(urlsplit(build_authorize_url(provider, idp.doc, cache, REDIRECT_URI)).query)
+    url, browser_token = build_authorize_url(provider, idp.doc, cache, REDIRECT_URI)
+    params = parse_qs(urlsplit(url).query)
 
     assert params["code_challenge_method"] == ["S256"]
     assert "code_verifier" not in params
-    verifier = consume_state(cache, params["state"][0])["code_verifier"]
+    assert params["nonce"]
+    entry = consume_state(cache, params["state"][0])
+    assert entry["nonce"] == params["nonce"][0]
+    assert entry["browser_token"] == browser_token
+    assert browser_token
+    verifier = entry["code_verifier"]
     assert 43 <= len(verifier) <= 128
     expected = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
     assert params["code_challenge"] == [expected.rstrip(b"=").decode()]
@@ -925,6 +931,78 @@ def test_consume_state_rejects_entry_without_verifier(provider):
 
     with pytest.raises(OAuthError, match="invalid or expired state"):
         consume_state(cache, "s")
+
+
+def test_consume_state_rejects_entry_without_nonce(provider):
+    cache = TtlCache(ttl_seconds=60)
+    cache.set(
+        STATE_TTL_HINT + "s",
+        {
+            "provider": provider.id,
+            "redirect_uri": REDIRECT_URI,
+            "code_verifier": "v",
+            "browser_token": "b",
+        },
+    )
+
+    with pytest.raises(OAuthError, match="invalid or expired state"):
+        consume_state(cache, "s")
+
+
+def test_consume_state_rejects_entry_without_browser_token(provider):
+    cache = TtlCache(ttl_seconds=60)
+    cache.set(
+        STATE_TTL_HINT + "s",
+        {
+            "provider": provider.id,
+            "redirect_uri": REDIRECT_URI,
+            "code_verifier": "v",
+            "nonce": "n",
+        },
+    )
+
+    with pytest.raises(OAuthError, match="invalid or expired state"):
+        consume_state(cache, "s")
+
+
+async def test_claims_from_id_token_accepts_matching_nonce(provider, idp, cache):
+    claims = await claims_from_id_token(
+        provider, idp.doc, idp.mint(nonce="n-1"), cache, expected_nonce="n-1"
+    )
+    assert claims is not None
+    assert claims["nonce"] == "n-1"
+
+
+async def test_claims_from_id_token_rejects_missing_nonce(provider, idp, cache):
+    assert (
+        await claims_from_id_token(provider, idp.doc, idp.mint(), cache, expected_nonce="n-1")
+        is None
+    )
+
+
+async def test_claims_from_id_token_rejects_mismatched_nonce(provider, idp, cache):
+    assert (
+        await claims_from_id_token(
+            provider, idp.doc, idp.mint(nonce="other"), cache, expected_nonce="n-1"
+        )
+        is None
+    )
+
+
+async def test_claims_from_id_token_rejects_non_string_nonce(provider, idp, cache):
+    assert (
+        await claims_from_id_token(
+            provider, idp.doc, idp.mint(nonce=123), cache, expected_nonce="n-1"
+        )
+        is None
+    )
+
+
+async def test_claims_from_id_token_without_expected_nonce_keeps_old_behaviour(
+    provider, idp, cache
+):
+    # Direct callers that pass no expected_nonce check nothing (default None).
+    assert await claims_from_id_token(provider, idp.doc, idp.mint(nonce="any"), cache) is not None
 
 
 async def test_exchange_code_posts_grant_and_returns_tokens(provider, idp):

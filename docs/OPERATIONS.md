@@ -86,8 +86,64 @@ every deployment running that image shares this edit.
 
 ## Metrics
 
-`GET /metrics` exposes Prometheus text exposition (no auth, same as
-`/healthz` — point your scraper at it):
+`GET /api/v1/metrics` exposes Prometheus text exposition. Outside local
+development it requires the shared bearer token configured with
+`METRICS_TOKEN`:
+
+| `METRICS_TOKEN` | `ENVIRONMENT` | Result |
+|---|---|---|
+| Set | Any, including `development` | `200` only with exactly one `Authorization: Bearer <token>` header presenting the configured value; otherwise `401` |
+| Unset | `development` | `200` with no credential |
+| Unset | Anything else (including `test`) | `404`, with or without a credential |
+
+A value that is only whitespace counts as unset. Any other value is used
+exactly as configured, so do not add surrounding spaces to `METRICS_TOKEN`;
+use a token with no spaces. The scheme name is case-insensitive; the token
+is case-sensitive. No user, session, or API key credential substitutes for
+the token.
+
+`/healthz` and `/readyz` need no credential and are unchanged.
+
+Upgrade warning: an unauthenticated scrape outside development stops
+working after this change until the token is set on both the API and the
+scraper (see the examples below).
+
+Break-glass: to reopen `/metrics` in an emergency without setting a token,
+unset `METRICS_TOKEN` and set `ENVIRONMENT=development`. This exposes the
+endpoint with no credential; use it only to restore scraping temporarily,
+then set a token and return to the real environment value. Unsetting the
+token in any other environment gives `404`, not an open endpoint.
+
+Prometheus scrape example:
+
+```yaml
+scrape_configs:
+  - job_name: sproutkit-api
+    metrics_path: /api/v1/metrics
+    authorization:
+      type: Bearer
+      credentials: <value of METRICS_TOKEN from the secret store>
+    static_configs:
+      - targets: ["api.example.com"]
+```
+
+OpenTelemetry Collector `prometheus` receiver example:
+
+```yaml
+receivers:
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: sproutkit-api
+          metrics_path: /api/v1/metrics
+          authorization:
+            type: Bearer
+            credentials: <value of METRICS_TOKEN from the secret store>
+          static_configs:
+            - targets: ["api.example.com"]
+```
+
+Counters:
 
 | Counter | Labels | Meaning |
 |---|---|---|

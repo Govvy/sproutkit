@@ -42,6 +42,7 @@ from src.schemas.api import (
     VerifyEmailRequest,
 )
 from src.services.auth import AuthError, AuthService, CurrentSessionError
+from src.services.oauth import validated_oauth_providers
 from src.services.profiles import ProfileService
 from src.services.serializers import (
     profile_to_dict,
@@ -136,17 +137,13 @@ async def _join_single_workspace_best_effort(db: AsyncSession, container, user) 
 @router.get("/config")
 async def auth_config() -> dict:
     """Public auth capabilities for the login UI (no secrets)."""
+    providers, _rejections = validated_oauth_providers()
     return {
         "registration_enabled": settings.auth_allow_registration,
         "password_enabled": settings.auth_password_enabled,
-        "oauth_enabled": bool(settings.oauth_provider_list),
+        "oauth_enabled": bool(providers),
         "providers": [
-            {
-                "id": p.get("id"),
-                "display_name": p.get("display_name") or p.get("id"),
-            }
-            for p in settings.oauth_provider_list
-            if p.get("id")
+            {"id": provider.id, "display_name": provider.label} for provider in providers
         ],
     }
 

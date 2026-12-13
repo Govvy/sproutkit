@@ -1,0 +1,14 @@
+# Checklist — #1914 Project hook for the post-login landing page and the home route
+
+- [x] CHK001 Does every AC (AC-1..AC-9) appear in at least one task? (T002 covers AC-1–AC-7 at the resolver level; T003–T008 wire AC-1–AC-9; T009/T011 re-prove AC-1/AC-2 end to end. T010 is the only untagged polish task.)
+- [x] CHK002 Does every FR map to an AC? (FR-001/002→AC-2, FR-003→AC-3/AC-4, FR-004→AC-3/AC-4, FR-005→AC-5, FR-006→AC-6, FR-007→AC-7, FR-008→AC-8, FR-009→AC-9, FR-010→AC-1.)
+- [x] CHK003 Does every task name an AC or a polish purpose? (Yes — T001–T009 and T011 carry AC tags; T010 is labelled polish.)
+- [x] CHK004 Is AC-2 measurable for all four flows? (Yes at the resolver level in T002; the four call sites are grep-enumerated in the plan and a missed `await` is a `tsc` error under `npm run build`; e2e in T009 pins password/2FA/OAuth landing against the null stub.)
+- [x] CHK005 Is the hook-never-consulted claim (AC-3/AC-4) testable? (Yes — T002 asserts with a spy hook in both precedence branches.)
+- [x] CHK006 Does the plan add no backend, migration, config, env-var or dependency change? (None; web-only, TypeScript-only contracts, existing `sameOriginPath` reused.)
+- [x] CHK007 Are the named paths and callers confirmed? (Confirmed by read/grep: `providers/authProvider.ts` `afterAuthRedirect` and its four call sites, `pages/LoginPage.tsx` 2FA branch, `components/AuthConfig.tsx` `OAuthCallbackPage`, `App.tsx` index route and `RequireWorkspace`, `lib/sameOriginPath.ts`, `project/index.ts` precedent, `TEMPLATE_PATHS` line 18.)
+- [x] CHK008 Is the test scope honest about `node --test` limits? (Yes — tests import only the plain lib module; provider/page/home wiring is proven by `tsc` + existing e2e, following the #1795/#1965 precedent in `specs/1795-web-extension-seams/checklist.md` CHK006.)
+- [x] CHK009 Is AC-9 (no-workspace, no loop) covered by construction, not just by a test? (Yes — the home component renders `DashboardPage` for zero workspaces and for a `/` result, so neither the guard-to-`/` redirect nor a self-redirect can cycle; T008.)
+- [x] CHK010 Is Gate 2 satisfied (one area = web; project-owned paths respected; single release-note line)? (Yes, with the recorded caveat: one new stub file under `src/project/`, no existing project-owned file edited, #1965 precedent; release-note line quoted in `plan.md`, one-time-add note in T010.) Build proves the diff set in T011.
+- [ ] CHK011 Gate 3 judgement recorded for plan-check: does the single-value seam remove a per-adopter edit point (justification in `plan.md` Approach) rather than add an override framework? (Plan-check verdict; if it fails, maintainer decision per ADMISSION §5 — recorded here so it is not buried.)
+- [x] CHK012 Does the zero-hook default stay byte-for-byte in behaviour (AC-1)? (Proven by build: T001 baseline, T009 e2e against the null stub, T011 final gate.)

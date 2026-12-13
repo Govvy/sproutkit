@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import logging
 import secrets
 from dataclasses import dataclass
@@ -106,17 +107,86 @@ def _provider_from(raw: dict[str, Any], provider_id: str) -> ProviderConfig:
     )
 
 
-def get_provider(provider_id: str) -> ProviderConfig:
-    for raw in settings.oauth_provider_list:
+def validated_oauth_providers() -> tuple[list[ProviderConfig], list[str]]:
+    """Valid providers plus one secret-free rejection reason per bad entry.
+
+    Parses the raw ``settings.oauth_providers`` string, not the lossy
+    ``oauth_provider_list`` property, so blank config (valid, no providers)
+    stays distinguishable from malformed or non-list JSON (one rejection).
+    Rejection strings name an entry by index and usable id only; they never
+    carry the raw config text or any other field value.
+    """
+    raw_text = settings.oauth_providers or ""
+    if not raw_text.strip():
+        return [], []
+    try:
+        parsed = json.loads(raw_text)
+    except ValueError:
+        return [], ["OAUTH_PROVIDERS is not valid JSON"]
+    if not isinstance(parsed, list):
+        return [], ["OAUTH_PROVIDERS is not a list"]
+
+    valid: list[ProviderConfig] = []
+    rejections: list[str] = []
+    seen: set[str] = set()
+    for index, raw in enumerate(parsed):
         if not isinstance(raw, dict):
+            rejections.append(f"oauth provider entry {index} rejected: not an object")
             continue
-        if raw.get("id") == provider_id:
-            provider = _provider_from(raw, provider_id)
-            if not provider.client_id or not provider.client_secret:
-                raise OAuthError(
-                    f"oauth provider '{provider_id}' is missing client credentials",
-                    code="oauth_provider_misconfigured",
-                )
+        raw_id = raw.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            rejections.append(f"oauth provider entry {index} rejected: missing or invalid id")
+            continue
+        provider_id = raw_id.strip()
+        provider = _provider_from(raw, provider_id)
+        # Strip-check, i.e. whitespace-only counts as missing, and store the
+        # stripped values so login never sends a whitespace credential/URL.
+        provider.display_name = provider.display_name.strip()
+        provider.client_id = provider.client_id.strip()
+        provider.client_secret = provider.client_secret.strip()
+        provider.scopes = provider.scopes.strip() or DEFAULT_SCOPES
+        for field in (
+            "discovery_url",
+            "issuer",
+            "authorize_url",
+            "token_url",
+            "userinfo_url",
+            "emails_url",
+            "jwks_uri",
+        ):
+            value = getattr(provider, field)
+            setattr(provider, field, value.strip() or None if value else None)
+        if not provider.client_id or not provider.client_secret:
+            rejections.append(
+                f"oauth provider '{provider_id}' (entry {index}) rejected: "
+                "missing client credentials"
+            )
+            continue
+        if not (
+            provider.discovery_url
+            or provider.issuer
+            or (provider.authorize_url and provider.token_url)
+        ):
+            rejections.append(
+                f"oauth provider '{provider_id}' (entry {index}) rejected: "
+                "no usable endpoints (need discovery_url or issuer, "
+                "or both authorize_url and token_url)"
+            )
+            continue
+        if provider_id in seen:
+            rejections.append(
+                f"oauth provider '{provider_id}' (entry {index}) rejected: duplicate id"
+            )
+            continue
+        seen.add(provider_id)
+        valid.append(provider)
+    return valid, rejections
+
+
+def get_provider(provider_id: str) -> ProviderConfig:
+    valid, _rejections = validated_oauth_providers()
+    for provider in valid:
+        if provider.id == provider_id:
             return provider
     raise OAuthError(f"unknown oauth provider '{provider_id}'", code="oauth_provider_unknown")
 
@@ -198,7 +268,7 @@ def _pkce_pair() -> tuple[str, str]:
 
 def build_authorize_url(
     provider: ProviderConfig, doc: dict[str, Any], cache: TtlCache, redirect_uri: str
-) -> str:
+) -> tuple[str, str]:
     endpoint = doc.get("authorization_endpoint") or provider.authorize_url
     if not endpoint:
         raise OAuthError(
@@ -207,9 +277,17 @@ def build_authorize_url(
         )
     state = secrets.token_urlsafe(32)
     verifier, challenge = _pkce_pair()
+    nonce = secrets.token_urlsafe(32)
+    browser_token = secrets.token_urlsafe(32)
     cache.set(
         STATE_TTL_HINT + state,
-        {"provider": provider.id, "redirect_uri": redirect_uri, "code_verifier": verifier},
+        {
+            "provider": provider.id,
+            "redirect_uri": redirect_uri,
+            "code_verifier": verifier,
+            "nonce": nonce,
+            "browser_token": browser_token,
+        },
     )
     params = httpx.QueryParams(
         {
@@ -220,9 +298,10 @@ def build_authorize_url(
             "state": state,
             "code_challenge": challenge,
             "code_challenge_method": "S256",
+            "nonce": nonce,
         }
     )
-    return f"{endpoint}?{params}"
+    return f"{endpoint}?{params}", browser_token
 
 
 def consume_state(cache: TtlCache, state: str) -> dict[str, Any]:
@@ -231,7 +310,13 @@ def consume_state(cache: TtlCache, state: str) -> dict[str, Any]:
         raise OAuthError("invalid or expired state", code="oauth_state_invalid")
     # Single-use: drop so a replayed callback cannot mint another code.
     cache.delete(STATE_TTL_HINT + state)
-    if not isinstance(entry, dict) or not entry.get("provider") or not entry.get("code_verifier"):
+    if (
+        not isinstance(entry, dict)
+        or not entry.get("provider")
+        or not entry.get("code_verifier")
+        or not entry.get("nonce")
+        or not entry.get("browser_token")
+    ):
         raise OAuthError("invalid or expired state", code="oauth_state_invalid")
     return entry
 
@@ -400,7 +485,12 @@ def _signing_key(jwks_doc: dict[str, Any], id_token: str) -> jwt.PyJWK | None:
 
 
 async def claims_from_id_token(
-    provider: ProviderConfig, doc: dict[str, Any], id_token: str, cache: TtlCache
+    provider: ProviderConfig,
+    doc: dict[str, Any],
+    id_token: str,
+    cache: TtlCache,
+    *,
+    expected_nonce: str | None = None,
 ) -> dict[str, Any] | None:
     """Verify the id_token signature via JWKS; None when unverifiable."""
     # The operator's configured issuer is the pin; the discovery document only
@@ -465,6 +555,9 @@ async def claims_from_id_token(
         )
         if issuer and _norm_issuer(claims["iss"]) != issuer:
             raise jwt.InvalidIssuerError("Issuer does not match")
+        if expected_nonce is not None and claims.get("nonce") != expected_nonce:
+            logger.warning("id_token nonce mismatch for provider %s", provider.id)
+            return None
         return claims
 
     except (OAuthError, jwt.PyJWTError) as exc:
