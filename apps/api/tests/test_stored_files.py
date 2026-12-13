@@ -20,8 +20,10 @@ from sqlalchemy.exc import IntegrityError, StatementError
 from src.core.dates import now_utc
 from src.db.base import MalformedUUIDError
 from src.db.session import SessionFactory
+from src.models.conversation import Conversation, ConversationParticipant, Message
 from src.models.stored_file import StoredFile
 from src.services.auth import AuthService
+from src.services.conversations import ConversationNotFound, ConversationService
 from src.services.stored_files import (
     StoredFileConflict,
     StoredFileError,
@@ -943,3 +945,335 @@ async def test_upload_stream_ceiling_caps_caller_policy(bus, storage, seeded):
         await _upload(bus, storage, ws_a, [PNG_BYTES], policy, ceiling=len(PNG_BYTES) - 1)
     assert await row_count() == 0
     assert await _object_count(storage) == 0
+
+
+# ------------------------------------------------------------------ #1850 bind
+
+
+async def _bind(bus, storage, workspace_id, file_id, **kwargs):
+    async with SessionFactory() as session:
+        return await StoredFileService(session, bus, storage).bind_file(
+            workspace_id=workspace_id, file_id=file_id, **kwargs
+        )
+
+
+async def _ready_for(
+    bus, storage, workspace_id, key, *, actor=None, data=b"data", ctype="text/plain"
+):
+    kwargs = {"actor_user_id": actor} if actor else {}
+    rec = await register(bus, storage, workspace_id, key, **kwargs)
+    await storage.put(key, data, content_type=ctype)
+    return await complete(bus, storage, workspace_id, rec.id)
+
+
+async def _owner_of(bus, storage, workspace_id, file_id):
+    row = await get(bus, storage, workspace_id, file_id)
+    return None if row is None else (row.owner_type, row.owner_id)
+
+
+async def test_bind_file_binds_creator_with_audit_and_without_actor_no_audit(bus, storage, seeded):
+    owner, ws_a, _ = seeded
+    msg_id = str(uuid.uuid4())
+    rec = await _ready_for(bus, storage, ws_a, "bind1.txt", actor=owner.id)
+    bus.events.clear()
+    bound = await _bind(
+        bus,
+        storage,
+        ws_a,
+        rec.id,
+        owner_type="message",
+        owner_id=msg_id,
+        actor_user_id=owner.id,
+    )
+    assert (bound.owner_type, bound.owner_id) == ("message", msg_id)
+    assert bus.actions() == ["stored_file.bound"]
+    payload = bus.audit()[0][0]
+    assert payload["resource_id"] == rec.id
+    assert payload["actor_user_id"] == owner.id
+    assert payload["details"]["owner_type"] == "message"
+    assert payload["details"]["owner_id"] == msg_id
+
+    # No actor: creator check skipped, no audit.
+    rec2 = await _ready_for(bus, storage, ws_a, "bind2.txt", actor=owner.id)
+    bus.events.clear()
+    bound2 = await _bind(bus, storage, ws_a, rec2.id, owner_type="message", owner_id=msg_id)
+    assert (bound2.owner_type, bound2.owner_id) == ("message", msg_id)
+    assert bus.audit() == []
+
+
+async def test_bind_file_same_owner_noop_and_different_owner_conflict(bus, storage, seeded):
+    owner, ws_a, _ = seeded
+    msg_id, other_msg = str(uuid.uuid4()), str(uuid.uuid4())
+    rec = await _ready_for(bus, storage, ws_a, "bind3.txt", actor=owner.id)
+    await _bind(
+        bus,
+        storage,
+        ws_a,
+        rec.id,
+        owner_type="message",
+        owner_id=msg_id,
+        actor_user_id=owner.id,
+    )
+    before = await get(bus, storage, ws_a, rec.id)
+    bus.events.clear()
+    again = await _bind(
+        bus,
+        storage,
+        ws_a,
+        rec.id,
+        owner_type="message",
+        owner_id=msg_id,
+        actor_user_id=owner.id,
+    )
+    assert (again.owner_type, again.owner_id) == ("message", msg_id)
+    assert again.updated_at == before.updated_at
+    assert bus.audit() == []
+
+    with pytest.raises(StoredFileConflict):
+        await _bind(
+            bus,
+            storage,
+            ws_a,
+            rec.id,
+            owner_type="message",
+            owner_id=other_msg,
+            actor_user_id=owner.id,
+        )
+    assert await _owner_of(bus, storage, ws_a, rec.id) == ("message", msg_id)
+
+
+async def test_bind_file_absent_cases_are_not_found_and_ownership_unchanged(bus, storage, seeded):
+    owner, ws_a, ws_b = seeded
+    msg_id = str(uuid.uuid4())
+    pending = await register(bus, storage, ws_a, "bind-pending.txt", actor_user_id=owner.id)
+    ready = await _ready_for(bus, storage, ws_a, "bind4.txt", actor=owner.id)
+    mine = await _ready_for(bus, storage, ws_a, "bind5.txt", actor=owner.id)
+
+    cases = [
+        ("pending", pending.id, ws_a, owner.id),
+        ("foreign-workspace", ready.id, ws_b, owner.id),
+        ("other-user", mine.id, ws_a, str(uuid.uuid4())),
+        ("malformed", "not-a-uuid", ws_a, owner.id),
+        ("absent", str(uuid.uuid4()), ws_a, owner.id),
+    ]
+    for label, file_id, ws_id, actor in cases:
+        with pytest.raises(StoredFileNotFound) as exc:
+            await _bind(
+                bus,
+                storage,
+                ws_id,
+                file_id,
+                owner_type="message",
+                owner_id=msg_id,
+                actor_user_id=actor,
+            )
+        assert exc.value.code == "stored_file_not_found", label
+    assert await _owner_of(bus, storage, ws_a, pending.id) == (None, None)
+    assert await _owner_of(bus, storage, ws_a, ready.id) == (None, None)
+    assert await _owner_of(bus, storage, ws_a, mine.id) == (None, None)
+
+
+async def test_bind_file_message_policy(bus, storage, seeded):
+    owner, ws_a, _ = seeded
+
+    async def sized(key, size):
+        rec = await _ready_for(bus, storage, ws_a, key, actor=owner.id)
+        async with SessionFactory() as session:
+            row = await session.get(StoredFile, rec.id)
+            row.size = size
+            await session.commit()
+        return rec
+
+    zip_rec = await _ready_for(
+        bus,
+        storage,
+        ws_a,
+        "bind.zip",
+        actor=owner.id,
+        data=b"PK\x03\x04zip",
+        ctype="application/zip",
+    )
+    with pytest.raises(StoredFileTypeNotAllowed) as exc:
+        await _bind(
+            bus,
+            storage,
+            ws_a,
+            zip_rec.id,
+            owner_type="message",
+            owner_id=str(uuid.uuid4()),
+            actor_user_id=owner.id,
+        )
+    assert exc.value.code == "file_type_not_allowed"
+    assert await _owner_of(bus, storage, ws_a, zip_rec.id) == (None, None)
+    # The same ZIP binds to a non-message owner (policy is message-only).
+    bound = await _bind(
+        bus,
+        storage,
+        ws_a,
+        zip_rec.id,
+        owner_type="avatar",
+        owner_id=str(uuid.uuid4()),
+        actor_user_id=owner.id,
+    )
+    assert bound.owner_type == "avatar"
+
+    over = await sized("bind-over.txt", 10 * 1024 * 1024 + 1)
+    with pytest.raises(StoredFileTooLarge) as exc:
+        await _bind(
+            bus,
+            storage,
+            ws_a,
+            over.id,
+            owner_type="message",
+            owner_id=str(uuid.uuid4()),
+            actor_user_id=owner.id,
+        )
+    assert exc.value.code == "file_too_large"
+
+    exact = await sized("bind-exact.txt", 10 * 1024 * 1024)
+    bound_exact = await _bind(
+        bus,
+        storage,
+        ws_a,
+        exact.id,
+        owner_type="message",
+        owner_id=str(uuid.uuid4()),
+        actor_user_id=owner.id,
+    )
+    assert bound_exact.owner_type == "message"
+
+    for i, ctype in enumerate(
+        ["image/png", "image/jpeg", "image/gif", "application/pdf", "text/plain"]
+    ):
+        rec = await _ready_for(bus, storage, ws_a, f"bind-allowed-{i}", actor=owner.id, ctype=ctype)
+        bound = await _bind(
+            bus,
+            storage,
+            ws_a,
+            rec.id,
+            owner_type="message",
+            owner_id=str(uuid.uuid4()),
+            actor_user_id=owner.id,
+        )
+        assert bound.content_type == ctype
+
+
+# ------------------------------------------------------------------ #1850 delete_message
+
+
+async def _seed_conversation(owner_id, workspace_id):
+    async with SessionFactory() as session:
+        conv = Conversation(
+            workspace_id=workspace_id,
+            created_by_user_id=owner_id,
+            title="Chat",
+            last_message_preview="hi",
+        )
+        session.add(conv)
+        await session.flush()
+        session.add(
+            ConversationParticipant(
+                conversation_id=conv.id,
+                participant_type="user",
+                participant_id=owner_id,
+                user_id=owner_id,
+                joined_at=now_utc(),
+            )
+        )
+        msgs = []
+        for body in ("first", "second"):
+            msg = Message(
+                conversation_id=conv.id,
+                sender_type="user",
+                sender_id=owner_id,
+                sender_user_id=owner_id,
+                body=body,
+            )
+            session.add(msg)
+            await session.flush()
+            msgs.append(msg.id)
+        await session.commit()
+    return msgs
+
+
+async def _bound_file(bus, storage, workspace_id, key, message_id):
+    rec = await register(bus, storage, workspace_id, key, owner_type="message", owner_id=message_id)
+    await storage.put(key, b"bytes", content_type="text/plain")
+    return await complete(bus, storage, workspace_id, rec.id)
+
+
+async def _delete_message(bus, storage, workspace_id, message_id, **kwargs):
+    async with SessionFactory() as session:
+        return await ConversationService(session, bus, storage=storage).delete_message(
+            workspace_id=workspace_id, message_id=message_id, **kwargs
+        )
+
+
+async def test_delete_message_removes_only_target_files(bus, storage, seeded):
+    owner, ws_a, _ = seeded
+    first, second = await _seed_conversation(owner.id, ws_a)
+    f1 = await _bound_file(bus, storage, ws_a, "del1.txt", first)
+    f2 = await _bound_file(bus, storage, ws_a, "del2.txt", first)
+    other = await _bound_file(bus, storage, ws_a, "del-other.txt", second)
+    unbound = await _ready_for(bus, storage, ws_a, "del-unbound.txt", actor=owner.id)
+
+    await _delete_message(bus, storage, ws_a, first, actor_user_id=owner.id)
+
+    async with SessionFactory() as session:
+        assert await session.get(Message, first) is None
+        assert await session.get(Message, second) is not None
+    for gone in (f1, f2):
+        assert await get(bus, storage, ws_a, gone.id) is None
+        assert not await storage.exists(gone.key)
+    for kept in (other, unbound):
+        row = await get(bus, storage, ws_a, kept.id)
+        assert row is not None
+        assert await storage.exists(kept.key)
+    # Kept files stay mintable at service level.
+    async with SessionFactory() as session:
+        svc = StoredFileService(session, bus, storage)
+        url, _, _ = await svc.mint_download_url(workspace_id=ws_a, file_id=other.id)
+        assert url
+
+
+async def test_delete_message_no_attachments_and_absent_message(bus, storage, seeded):
+    owner, ws_a, ws_b = seeded
+    first, _second = await _seed_conversation(owner.id, ws_a)
+    await _delete_message(bus, storage, ws_a, first)
+    async with SessionFactory() as session:
+        assert await session.get(Message, first) is None
+    with pytest.raises(ConversationNotFound):
+        await _delete_message(bus, storage, ws_a, first)
+    # Foreign workspace reads as absent.
+    with pytest.raises(ConversationNotFound):
+        await _delete_message(bus, storage, ws_b, _second)
+
+
+async def test_delete_message_storage_failure_leaves_remainder_retryable(bus, seeded):
+    owner, ws_a, _ = seeded
+    storage = FailingDeleteStorage()
+    first, _second = await _seed_conversation(owner.id, ws_a)
+    for i in range(3):
+        await _bound_file(bus, storage, ws_a, f"delfail{i}.txt", first)
+    storage.fail_on_call = 2
+    with pytest.raises(StorageUnavailable):
+        await _delete_message(bus, storage, ws_a, first, actor_user_id=owner.id)
+    async with SessionFactory() as session:
+        assert await session.get(Message, first) is None
+    remaining = await list_files(bus, storage, ws_a, owner_type="message", owner_id=first)
+    assert len(remaining) == 2
+    removed = {"delfail0.txt", "delfail1.txt", "delfail2.txt"} - {r.key for r in remaining}
+    assert len(removed) == 1
+    assert not await storage.exists(removed.pop())
+    # Remaining records are bound to the deleted message and unmintable via the gate.
+    async with SessionFactory() as session:
+        gate = ConversationService(session, bus, storage=storage)
+        with pytest.raises(StoredFileNotFound):
+            await gate.require_message_participant(
+                workspace_id=ws_a, message_id=first, user_id=owner.id
+            )
+    # Retry through owner-based deletion cleans up.
+    storage.fail_on_call = None
+    removed_count = await delete_by_owner(bus, storage, ws_a, owner_type="message", owner_id=first)
+    assert removed_count == 2
+    assert await list_files(bus, storage, ws_a, owner_type="message", owner_id=first) == []
