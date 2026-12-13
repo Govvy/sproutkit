@@ -1,6 +1,9 @@
 # Plan — #2012 `notifications.requested` entry point + member handler migration
 
 Spec: `specs/2012-notifications-requested-entry-point/spec.md` (Clarified, AC-1..AC-17).
+Plan-check round 1 revision (PC-01..PC-04): AC-9/FR-013 scoped to a single
+process by maintainer decision 2026-12-13 (spec Clarifications); no other
+spec requirement changed.
 Conventions touched: CONV-EVT-01 (side effect via event), CONV-EVT-02 (`Subjects.*`
 constant, added to `ALL`), CONV-EVT-03 (durable subject has a registered workflow),
 CONV-EVT-04 (durable = not transient/fanout), CONV-EVT-06 (consumers via
@@ -49,12 +52,25 @@ CONV-EVT-04 (durable = not transient/fanout), CONV-EVT-06 (consumers via
    the method (precedent `workflows/__init__.py:159-163`, `jobs/builtin.py:149`
    — it is also the tests' monkeypatch point, `src/email/factory.py:47`).
    Per-recipient flow (FR-009/FR-010/FR-013), each recipient isolated in
-   try/except (log, continue):
+   try/except — on exception, `await session.rollback()` first, then log and
+   continue (PC-03). Rollback is required, not optional: the handler opens
+   one session for the whole request (decision 4) while `create` commits per
+   recipient (`services/notifications.py:109`) and `token_for` commits per
+   recipient (`:426`); a flush/commit failure leaves that shared
+   AsyncSession in a failed state, so without rollback the next recipient's
+   first query raises `PendingRollbackError` and isolation fails for exactly
+   the unexpected-error case FR-011 covers. Per-recipient commits bound the
+   blast radius: rollback discards only the failing recipient's uncommitted
+   work, already-delivered recipients stay committed. Handled email failures
+   do not raise out of the per-recipient body (row kept, failure audited
+   inside the flow), so they never reach the rollback path:
    validate payload up front (FR-004: missing `workspace_id`/`type`/`title`/
    `source_event_id` or empty `user_ids` → warn, return, create nothing);
    collapse duplicate ids preserving order (`dict.fromkeys`, precedent
    `workflows/__init__.py:87`), skip empty entries; then per recipient, under
-   its stripe lock (decision 5): resolve channel (`off` → return; missing pref
+   its stripe lock taken with `async with` (decision 5 — released on
+   exception or cancellation as well as normal exit): resolve channel
+   (`off` → return; missing pref
    row → `in-app`); look up existing row via `_find_by_source_event` for
    `(source_event_id, user_id, workspace_id, type)` — if one exists, no new row,
    no fan-out, no email attempt, except the FR-013 audit repeat: when channel is
@@ -84,23 +100,34 @@ CONV-EVT-04 (durable = not transient/fanout), CONV-EVT-06 (consumers via
    returns 0 (`services/webhooks.py:335-337`); it is an internal subject like
    `jobs.execute` (`workflows:712`). Add one line to the module docstring subject
    table (`workflows:6-19`).
-5. **Concurrency / AC-9 mechanism: striped in-process locks.** Module-level
-   fixed array of 128 `asyncio.Lock`s in `services/notifications.py`; stripe =
+5. **Concurrency / AC-9 mechanism: striped in-process locks — the
+   single-process guarantee (PC-01).** Module-level fixed array of 128
+   `asyncio.Lock`s in `services/notifications.py`; stripe =
    `hash((source_event_id, user_id, workspace_id, type)) % 128` (same key →
    same stripe; fixed array = bounded memory, false sharing only serialises
    unrelated keys). The lock is held across existence-check → `create` → email
-   attempt per recipient. Evidence for scope: the in-process bus runs one
-   sequential consumer task per `(subject, name)` queue
-   (`events/inprocess.py:138-154`), and the NATS durable consumer is a named
-   queue group with manual ack after the handler and nak on error
-   (`nats.py:243-262`, `_deliver_js`) — normally one in-flight delivery per
-   consumer. The residual overlap (ack-wait 30s redelivery to another replica
-   while the first handler still runs, `nats.py:36-37,252-257`) is the same race
-   already documented for `AuditService.record` (`services/audit.py:58-69`
-   ponytail comment); closing it across replicas needs a unique index, i.e. a
-   schema change FR-008 forbids. The stripe lock makes AC-9 hold for every
-   in-process case (including the deterministic `asyncio.gather` test); the
-   cross-replica residual is recorded in Risks, not silently fixed.
+   attempt per recipient, taken with `async with` (decision 3). Scope, per
+   the amended spec (maintainer decision recorded in spec Clarifications,
+   2026-12-13): FR-013/AC-9 guarantee exactly-one-row/at-most-one-email only
+   for concurrent duplicate deliveries within a single process, and the
+   striped locks are the mechanism for that guarantee — retained as-is,
+   now as the specified mechanism rather than a partial one. FR-008's
+   no-schema-change constraint is retained, so no cross-process mechanism
+   (unique index) is introduced. Cross-replica simultaneous duplicate
+   delivery (republication delivered to another replica, or ack-wait 30s
+   redelivery overlapping a still-running delivery, `nats.py:36-37,252-257`)
+   can rarely duplicate a row/email; per the amended spec that residual is
+   accepted (spec Edge Cases + Clarifications; plan Risks) — it is not a
+   deviation from AC-9 as amended. Sequential redelivery/republication
+   dedupe (AC-8) is unaffected and holds across replicas, because the
+   existing-row check reads the committed row. Evidence for the in-process
+   case: the in-process bus runs one sequential consumer task per
+   `(subject, name)` queue (`events/inprocess.py:138-154`), and the NATS
+   durable consumer is a named queue group with manual ack after the handler
+   and nak on error (`nats.py:243-262`, `_deliver_js`) — normally one
+   in-flight delivery per consumer within a process, with the stripe lock
+   closing the same-process race deterministically (the `asyncio.gather`
+   test, T004).
 6. **Audit dedupe (AC-8).** The repeated `no_recipient`/`no_email` audit publish
    on redelivery is deduped by `AuditService.record` on `(workspace_id,
    resource_type="notification", resource_id=<row id>, action,
@@ -187,7 +214,12 @@ CONV-EVT-04 (durable = not transient/fanout), CONV-EVT-06 (consumers via
   per AC-8), `tests/test_audit_workflow.py:649-705` (redelivery end-to-end),
   `:943-964` (AST pin — retarget from `_create_notification` to
   `request_notification`), `tests/test_member_event_workflows.py` (end-to-end via
-  `app_client` + in-process bus, polling `:32-54` — should pass unchanged),
+  `app_client` + in-process bus, polling `:32-54` — those pass unchanged; the
+  two direct-handler tests at `:292,:360` are built with `bus=None`
+  (`:312,:379`) and assert stored-row bodies (`:330,:395`) — they MUST be
+  rewritten (PC-02, T005): post-migration the handler only publishes, the
+  bus-None publish is a no-op (AC-2), no row is created, and both fail
+  unchanged),
   `tests/bus_doubles.py` (`RecordingBus :23-66`, `ReplayBus :69-131` with
   `redeliver`), `tests/test_nats_integration.py:94,163` (uses `STREAM_SUBJECTS`
   symbolically — passes unchanged). No test reads `docs/ARCHITECTURE.md`.
@@ -199,13 +231,14 @@ CONV-EVT-04 (durable = not transient/fanout), CONV-EVT-06 (consumers via
 | `apps/api/src/events/subjects.py` | `NOTIFICATIONS_REQUESTED` constant + `ALL` entry (AC-1) |
 | `apps/api/src/events/nats.py` | `notifications.>` in `STREAM_SUBJECTS` (AC-1) |
 | `apps/api/src/events/publisher.py` | `request_notification` helper (AC-2) |
-| `apps/api/src/services/notifications.py` | `deliver_requested` + moved `_audit_email_failure` + stripe-lock table, new section after `create_many` (AC-3..AC-10) |
+| `apps/api/src/services/notifications.py` | `deliver_requested` (per-recipient rollback on exception, stripe lock via `async with`) + moved `_audit_email_failure` + stripe-lock table, new section after `create_many` (AC-3..AC-10) |
 | `apps/api/src/workflows/__init__.py` | delete `_create_notification`/`_audit_email_failure`; migrate 4 member handlers to publish; add `on_notification_requested` + registration; docstring line (AC-11..AC-15) |
 | `docs/ARCHITECTURE.md` | §6 statement + event-contract row + stream-subject list + member-row wording (AC-16) |
 | `apps/api/tests/test_notifications_requested.py` | new: publisher, delivery, redelivery, concurrency, multi-recipient, handler-capture, guard tests (AC-2..AC-15, AC-17) |
 | `apps/api/tests/test_events.py` | wiring-test expected set + stream-coverage/exactly-one-handler assertions (AC-1, AC-17) |
 | `apps/api/tests/test_notification_preferences.py` | 6 helper call sites → published-event/delivery path; failed-send test expectations per AC-8 (AC-17) |
 | `apps/api/tests/test_audit_workflow.py` | AST pin retarget `_create_notification` → `request_notification` (AC-15, AC-17) |
+| `apps/api/tests/test_member_event_workflows.py` | rewrite the two direct-handler role-branch tests (`:292,:360`): RecordingBus capture assertions + feed captured payload to delivery handler, delivered-row bodies (PC-02; AC-13, AC-17) |
 
 ## Data and contract changes
 
@@ -224,7 +257,8 @@ CONV-EVT-04 (durable = not transient/fanout), CONV-EVT-06 (consumers via
   `create`) and to failure audits (FR-005).
 - **No schema change, no migration** (FR-008): idempotency reuses
   `payload["source_event_id"]` lookup (`services/notifications.py:520` JSON
-  predicate); stripe locks are in-process only. `make db-check` must still pass
+  predicate); stripe locks are in-process only, matching the amended
+  single-process scope of AC-9. `make db-check` must still pass
   unchanged. If implementation finds a DB mechanism necessary, that contradicts
   FR-008 — stop and escalate rather than add a migration.
 - **Behaviour change (specified):** redelivery of an email-channel request no
@@ -267,23 +301,80 @@ so `notifications.created` fan-out is assertable) and the
   one fan-out, one email, one audit row in DB — including the
   `no_recipient` case where the audit publish repeats but `AuditLogEntry` rows
   stay 1; undelivered recipients in the same request still deliver.
-- **AC-9**: `asyncio.gather` of two concurrent `deliver_requested` calls with
-  the same payload (separate `SessionFactory` sessions, email channel,
-  send stub that yields control) → exactly one row, at most one email, one
-  fan-out. Deterministic under the stripe lock.
-- **AC-10**: one request with duplicate ids, an empty-string/`None` entry, a
-  ghost (failing) recipient between good ones → each distinct recipient
-  delivered once, failures don't block others.
+- **AC-9** (single-process scope, amended spec): `asyncio.gather` of two
+  concurrent `deliver_requested` calls with the same payload within one
+  process (separate `SessionFactory` sessions, email channel, send stub
+  that yields control) → exactly one row, at most one email, one fan-out.
+  Deterministic under the stripe lock. No cross-replica case is promised:
+  without a schema change it cannot be met deterministically, and amended
+  AC-9 does not require it.
+- **AC-10**: one request with duplicate ids and an empty-string/`None`
+  entry → each distinct recipient delivered once. Failure isolation is
+  tested in two distinguishable shapes (PC-03), with the failing recipient
+  between two good ones in both:
+  - handled-path failure: the send adapter raises the typed
+    `EmailSendError` (`apps/api/src/email/base.py:22`) for recipient 2 →
+    recipient 2's row is kept with a `send_failed` audit, recipients 1 and
+    3 are delivered, and the session was never aborted (no rollback
+    needed).
+  - session-aborting failure: recipient 2's flush/commit raises
+    `SQLAlchemyError` (stubbed flush/commit raising for that recipient
+    only, leaving the shared session in a failed state) → recipient 2 is
+    skipped, `deliver_requested` rolls the session back in its
+    per-recipient except path, and recipient 3 is still delivered on the
+    same session. Assert the session is usable afterwards (a fresh select
+    succeeds; recipient 3's row exists). Without the rollback this case
+    fails with `PendingRollbackError` on recipient 3 — the test must be
+    able to fail that way.
 - **AC-11..AC-14**: originating-event publishes through the wired `ReplayBus`
   with a second capture handler registered on `notifications.requested`
   (distinct `name=`): assert published payloads — invited defaults + `url`
-  metadata and nothing-without-user; joined inviter vs members wording,
-  selection-before-publish (capture handler sees both groups only after the
-  read; a publish-failure stub on the first publish proves the read already
-  happened), exclusions; role-changed every body branch (reuse the branch cases
-  in `test_member_event_workflows.py:292,360` shapes); removed single recipient.
-  Existing end-to-end tests in `test_member_event_workflows.py` must pass
-  unchanged.
+  metadata and nothing-without-user; joined inviter vs members wording and
+  exclusions; role-changed every body branch (reuse the branch cases in
+  `test_member_event_workflows.py:292,360` shapes); removed single recipient.
+  The `app_client` end-to-end tests in `test_member_event_workflows.py` pass
+  unchanged; its two direct-handler tests do not (PC-02, next bullet).
+  - **AC-12 selection-before-publish probe (PC-04)** — replaces the earlier
+    publish-failure stub, which could not prove the ordering: if the first
+    (inviter) publish raises, nothing is captured under either ordering,
+    and the capture order (inviter, then members) is identical whether the
+    active-members read ran before the first publish or between the two
+    publishes, so that probe cannot fail. New probe: invoke
+    `on_member_joined` directly with a `RecordingBus` and `SessionFactory`
+    stubbed in the workflows module so the active-members select raises
+    `SQLAlchemyError` → the handler propagates and the bus shows zero
+    `notifications.requested` publishes. This discriminates: under a
+    publish-first ordering the inviter publish would be captured before
+    the read failed (bus non-empty), so zero publishes proves the read
+    gates every publish. Deterministic, no timing involved. The grouped
+    recipient snapshot itself is asserted by the AC-12 payload recipient
+    sets above (both groups published from the one collected list).
+  - **PC-02 rewrite of the two existing direct-handler tests**
+    (`test_role_changed_body_never_names_an_unknown_role` `:292` and
+    `test_role_changed_transfer_comes_from_the_reason_not_the_role_name`
+    `:360` in `test_member_event_workflows.py`): build workflows with a
+    `RecordingBus` instead of `bus=None` (`:312,:379`), pass an explicit
+    `EventMetadata` (known `event_id`/`correlation_id`), and read the
+    captured `notifications.requested` payload (`RecordingBus.by_subject`)
+    per emit. Assert on the payload, for every branch: subject,
+    `user_ids == [user_id]`, top-level `workspace_id`, `type ==
+    "member_role_changed"`, `title == "Your role changed in Acme Corp"`,
+    `source_event_id == metadata.event_id`, correlation, body, and
+    metadata `from_role`/`to_role`/`changed_by`. Mirror every existing
+    body assertion exactly — all seven emits in the first test
+    (null `from_role`, null `to_role`, both null, self-change, self
+    ownership-transfer, self ownership-transfer with null `to_role`,
+    self-change with null `to_role`; `:333-357`) and both emits in the
+    second (transfer by reason with owner named `Owner`; ordinary
+    self-change for a role named `owner` without the reason; `:399-403`).
+    Then feed each captured payload into the delivery handler (the
+    `on_notification_requested` handler captured from the same registry,
+    decision 4) and assert the delivered row via the existing
+    `_latest_role_change(user_id)` helper — same body expected — so the
+    rewritten tests keep the original stored-row assertions on delivered
+    rows and cover the full chain (member event → publish capture →
+    delivery → row) with no coverage loss. Delivery behaviour itself
+    (channels, redelivery, audit) remains covered by T003/T004.
 - **AC-15**: guard test (AST walk like `test_audit_workflow.py:954-962`):
   no `src/` file references `_create_notification`; nothing outside
   `services/notifications.py` accesses `._find_by_source_event`, `._payload`,
@@ -296,7 +387,8 @@ so `notifications.created` fan-out is assertable) and the
   the delivery/published-event path through the wired bus or
   `deliver_requested` directly; failed-send test's second call now carries the
   same `source_event_id` and expects one row/one audit (AC-8). Full
-  `test_member_event_workflows.py`, `test_events.py`, `test_audit_workflow.py`
+  `test_member_event_workflows.py` (including the PC-02-rewritten
+  direct-handler tests), `test_events.py`, `test_audit_workflow.py`
   suites pass.
 
 **Smoke test:** registry wiring + app lifespan is the smallest real run:
@@ -310,18 +402,44 @@ Optional, docker-gated: `make nats-up && make api-test-nats`.
 
 ## Risks
 
-- **AC-9 cross-replica residual (spec tension, chosen interpretation).**
-  FR-013/AC-9 demand exactly-one-row/at-most-one-email for concurrent duplicate
-  deliveries within the no-schema-change constraint (FR-008). Across replicas,
-  a 30s ack-wait redelivery can overlap a still-running first delivery
-  (`nats.py:36-37,252-257`; same window documented at `services/audit.py:58-66`),
-  and no in-process lock closes that; only a unique index on
-  `(payload source_event_id, user, workspace, type)` would, which is a schema
-  change the spec forbids. Chosen: striped locks guarantee AC-9 in-process
-  (in-process bus is sequential per subscription anyway); the cross-replica
-  window is accepted and documented here, mirroring the audit precedent's
-  upgrade path. If the plan-check judge requires the absolute reading, the
-  spec needs a schema-change amendment — flag, do not improvise a migration.
+- **AC-9 cross-replica residual — accepted under the amended spec (PC-01).**
+  Amended FR-013/AC-9 scope the concurrent-duplicate guarantee to a single
+  process (maintainer decision 2026-12-13, recorded in spec Clarifications),
+  and the striped locks (decision 5) implement exactly that scope; FR-008's
+  no-schema-change constraint is retained. Outside the guarantee:
+  a republication delivered to another replica concurrently, or the 30s
+  ack-wait redelivery (`nats.py:36-37,252-257`) overlapping a still-running
+  multi-recipient delivery (sequential email sends, each allowing a 10s
+  SMTP timeout, `apps/api/src/settings.py:85`), can rarely duplicate a row
+  or an email. Accepted tradeoff of retaining the no-schema-change
+  constraint — closing it would need a unique index on
+  `(payload source_event_id, user, workspace, type)`, a schema change.
+  Sequential redelivery/republication (AC-8) is unaffected: the
+  existing-row check reads the committed row, so it holds across replicas.
+  This is not a plan deviation: AC-9 as amended is met in-process, and the
+  residual is named consistently in spec (FR-013, AC-9, Edge Cases,
+  Clarifications) and here.
+- **Shared-session rollback (PC-03).** One session per request with
+  per-recipient commits (`services/notifications.py:109,426`): a
+  flush/commit failure poisons the shared AsyncSession, and without
+  rollback the next recipient fails with `PendingRollbackError` — isolation
+  would fail for exactly the unexpected-error case FR-011 covers.
+  Mitigated by design (decision 3: rollback in the per-recipient except
+  path before continuing; stripe via `async with`) and by the
+  session-aborting AC-10 test shape (T004), which fails without the
+  rollback. Residual: an exception raised outside the per-recipient try
+  (payload validation runs before the loop and returns instead) would
+  still abort the request — by design, since there is no recipient work
+  to isolate yet.
+- **AC-12 ordering probe (PC-04).** The earlier publish-failure stub could
+  not prove selection-before-publication: a raised first publish captures
+  nothing under either ordering, and inviter-then-members capture order is
+  the same in both. Mitigated by the read-failure probe (test plan above,
+  T005): the membership read raising must yield zero publishes, which
+  fails if the inviter publish precedes the read. Residual: the probe
+  proves the read gates the first publish; that both groups are published
+  from the one collected recipient list is asserted by the AC-12 capture
+  tests' payload recipient sets.
 - **Publish-failure on the in-process bus is swallowed** (`inprocess.py:148-150`):
   a failed `request_notification` in dev loses that notification silently where
   NATS would redeliver. Pre-existing bus semantics for all handlers; FR-007's

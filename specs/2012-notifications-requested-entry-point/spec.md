@@ -39,8 +39,8 @@ As a recipient, my notification is delivered according to my channel
 preference for that notification type: `off` delivers nothing, `in-app`
 stores the row only, and `email` stores the row and sends the immediate
 email. If the email cannot be sent, the row is kept and the failure is
-audited. If the delivery event is redelivered, I still get exactly one row
-and at most one email.
+audited. If the delivery event is redelivered — sequentially, or concurrently
+within one process — I still get exactly one row and at most one email.
 
 **Independent test**: Publish a notification request for recipients with
 each channel preference (and one with no preference row), then redeliver it,
@@ -82,7 +82,9 @@ no-op behaviour, rejection, and safe republication on redelivery.
    the request is not published.
 3. Given a member handler whose publish fails, When the originating event is
    redelivered and handled again, Then the same request (same idempotency
-   key) is published again and still creates no duplicate row or email.
+   key) is published again and still creates no duplicate row or email
+   (sequential redelivery; concurrent duplicates are scoped in
+   FR-013/AC-9).
 
 ## Requirements
 
@@ -178,16 +180,22 @@ no-op behaviour, rejection, and safe republication on redelivery.
   `source_event_id`, recipient user id, `workspace_id`, and `type` — the same
   scope the current stored-payload key lookup already uses. The same
   `source_event_id` for two different recipients therefore delivers to both;
-  the same key for the same recipient, workspace, and type delivers once.
+  the same key for the same recipient, workspace, and type delivers once
+  (sequential redelivery; concurrent duplicates are scoped in FR-013).
 - **FR-013**: On redelivery or republication of the same request, a recipient
   whose row for that key already exists MUST get no second row, no repeated
   realtime fan-out, and no second email attempt. The one exception: for
   `no_recipient` / `no_email` recipients the failure-audit step may be
   repeated on redelivery, and the audit store's existing dedupe MUST still
   leave exactly one audit row per source event and notification. Simultaneous
-  (concurrent) duplicate deliveries of the same request MUST also produce
-  exactly one row and at most one email for that key; the mechanism is a
-  planning choice within the no-schema-change constraint of FR-008.
+  (concurrent) duplicate deliveries of the same request within a single
+  process MUST also produce exactly one row and at most one email for that
+  key; the mechanism is a planning choice within the no-schema-change
+  constraint of FR-008. Concurrent duplicate deliveries in different
+  processes (replicas) are outside this guarantee: simultaneous cross-replica
+  duplicate delivery can rarely produce a duplicate row or email — an
+  accepted tradeoff of retaining the no-schema-change constraint (see
+  Clarifications, maintainer decision 2026-12-13).
 
 ### Member handler migration
 
@@ -267,8 +275,10 @@ no-op behaviour, rejection, and safe republication on redelivery.
   fan-out, no second email, and no second failure audit for an
   already-delivered recipient; a `no_recipient`/`no_email` redelivery still
   leaves exactly one audit row. (covers FR-012, FR-013)
-- **AC-9**: Two deliveries of the same request racing concurrently produce
-  exactly one row and at most one email per idempotency key. (covers FR-013)
+- **AC-9**: Two deliveries of the same request racing concurrently within
+  one process produce exactly one row and at most one email per idempotency
+  key. (covers FR-013) Simultaneous duplicate delivery across replicas is
+  outside this guarantee (accepted residual; see Clarifications).
 - **AC-10**: In one multi-recipient request, distinct recipients each get
   their own delivery; duplicate recipient ids collapse to one delivery;
   empty entries and a failing recipient do not block the others. (covers
@@ -297,7 +307,8 @@ no-op behaviour, rejection, and safe republication on redelivery.
 - **AC-17**: The existing notification preference, event, member, and audit
   tests still pass (updated only where they exercised the removed helper
   directly), and new tests cover each channel through the published event,
-  redelivery, concurrent duplicate delivery, email-failure audit with the
+  redelivery, concurrent duplicate delivery within one process,
+  email-failure audit with the
   row kept, and the migrated member handlers. (covers FR-001–FR-017)
 
 ## Edge Cases
@@ -305,8 +316,13 @@ no-op behaviour, rejection, and safe republication on redelivery.
 - Crash after the row is stored but before the email attempt, for an
   `email`-channel recipient: redelivery treats the recipient as already
   delivered (no second email attempt), so that event's email is not retried;
-  the in-app row remains. This is the accepted cost of the no-duplicate-email
-  guarantee without a schema change.
+  the in-app row remains. This is the accepted cost of the single-process
+  no-duplicate-email guarantee in AC-9 without a schema change.
+- Simultaneous duplicate deliveries across replicas (a republication
+  delivered to another replica, or ack-wait redelivery overlapping a
+  still-running delivery): outside the single-process AC-9 guarantee; a
+  duplicate row or email is possible in that rare window — accepted
+  tradeoff (see Clarifications).
 - Preference changed between publication and delivery: the delivery-time
   preference applies (FR-009).
 - Recipient deleted between row creation and the email step: the
@@ -337,7 +353,8 @@ no-op behaviour, rejection, and safe republication on redelivery.
 
 ## Clarifications
 - Q: What are the payload fields, which are required or optional, and is the idempotency key required? -> A: Required: `workspace_id` (authoritative, not derived from metadata), `user_ids` (non-empty list; duplicates collapse), `type`, `title`, and `source_event_id`. Optional: `body` and `metadata`, defaulting as today. The publisher helper requires `source_event_id` and publishes nothing without it. (chosen by agent)
-- Q: What is the exact idempotency scope and redelivery behaviour for rows, emails, and audits, including concurrent duplicates? -> A: Keyed per recipient by (`source_event_id`, user id, `workspace_id`, `type`), reusing the existing stored payload key with no schema change. A pre-existing row means no new row, no repeated fan-out, and no second email attempt; `no_recipient`/`no_email` audit steps may repeat but audit dedupe leaves one row. Concurrent duplicates still yield one row and at most one email. (chosen by agent)
+- Q: What is the exact idempotency scope and redelivery behaviour for rows, emails, and audits, including concurrent duplicates? -> A: Keyed per recipient by (`source_event_id`, user id, `workspace_id`, `type`), reusing the existing stored payload key with no schema change. A pre-existing row means no new row, no repeated fan-out, and no second email attempt; `no_recipient`/`no_email` audit steps may repeat but audit dedupe leaves one row. Concurrent duplicates within one process still yield one row and at most one email; concurrent duplicates across replicas are outside the guarantee (see the next Clarifications entry). (chosen by agent)
 - Q: What must the publisher helper guarantee about signature and commit ordering? -> A: Keyword arguments mirroring the payload, bus/correlation plumbing, required `source_event_id`, returns after publish, no-op without a bus, and never commits the caller's transaction. Member handlers publish after their own work (joined: recipient selection) is complete, so a publish failure redelivers the originating event and republishes with the same key. (chosen by agent)
 - Q: How does the delivery handler isolate per-recipient failures and treat email failures? -> A: Channel is resolved per recipient at delivery time; `off` skips silently, `in-app` stores only, `email` stores and sends, with today's `no_recipient`/`no_email`/`send_failed` audits and the row kept. A failing recipient never blocks the others, and handled email failures do not by themselves trigger redelivery. (chosen by agent)
 - Q: Where must the moved delivery code live, and how are joined recipients published? -> A: Outside the workflow subscriber module (service or dedicated delivery module is a planning choice); the workflow-local helper is removed with no wrapper. Joined preserves today's partition and wording variants — inviter separately worded from other active members, joiner and inviter excluded from the members group — with selection before publication; batching per group is a planning choice. (chosen by agent)
+- Q: Is the concurrent-duplicate guarantee (FR-013/AC-9) scoped to one process or to all replicas? -> A: One process. Maintainer decision (chosen by person, via orchestrator question 2026-12-13): FR-008's no-schema-change constraint is retained, and the guarantee is scoped to concurrent duplicate deliveries within a single process. Cross-replica simultaneous duplicate delivery (republication delivered to another replica, or ack-wait redelivery overlapping a still-running delivery) can rarely duplicate a row or email; that residual is accepted. Sequential redelivery/republication dedupe (FR-012/FR-013, AC-8) is unaffected and holds across replicas because the first delivery's row already exists.
