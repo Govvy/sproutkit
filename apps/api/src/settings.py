@@ -60,6 +60,10 @@ class Settings(BaseSettings):
     secret_encrypt_version: int = 1
     # Secret store driver: "db" (encrypted table) | "vault" (future adapter)
     secret_store_driver: str = "db"
+    # Shared bearer token for GET /metrics. Empty or whitespace-only = unset:
+    # open only in development, 404 elsewhere (see routes/meta.py). Any other
+    # value is used exactly as configured; do not pad it with spaces.
+    metrics_token: str = ""
 
     # Project extensions (update-path seam, see src/extensions.py): comma-separated
     # module paths loaded by main.py (routers/jobs at import, workflows in the

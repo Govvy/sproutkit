@@ -78,7 +78,7 @@ export function LoginPage() {
         );
         await storeTokens(data);
         // replace: Back must not return to a spent sign-in form.
-        navigate(afterAuthRedirect(), { replace: true });
+        navigate(await afterAuthRedirect(), { replace: true });
       } catch {
         // The challenge survives a wrong code (the API consumes it only on
         // success), so stay on the code form for a retry with the same token.
