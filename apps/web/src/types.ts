@@ -167,6 +167,7 @@ export type Member = {
   role_id: string;
   role: string;
   status: MemberStatus;
+  is_support_user: boolean;
   joined_at?: string;
 };
 

@@ -45,3 +45,23 @@ export const canReactivateMember = (m: MemberRow): boolean =>
 
 export const canReceiveOwnership = (m: MemberRow): boolean =>
   TRANSFER_ELIGIBLE[m.status] ?? false;
+
+type SupportRow = Pick<Member, "status" | "is_support_user">;
+
+/**
+ * `WorkspaceService.set_support_designation` in `apps/api/src/services/workspaces.py`
+ * designates only an active member (409 `member_not_designatable` otherwise) and
+ * treats an already-designated member as a no-op, so designate is offered only
+ * on an active member who is not designated yet.
+ */
+const DESIGNATE_ALLOWED: Record<MemberStatus, boolean> = {
+  active: true,
+  invited: false,
+  suspended: false,
+};
+
+export const canDesignateSupportUser = (m: SupportRow): boolean =>
+  (DESIGNATE_ALLOWED[m.status] ?? false) && !m.is_support_user;
+
+/** Undesignating has no status restriction: any designated row can drop it. */
+export const canUndesignateSupportUser = (m: SupportRow): boolean => !!m.is_support_user;
