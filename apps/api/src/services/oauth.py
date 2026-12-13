@@ -144,6 +144,7 @@ def validated_oauth_providers() -> tuple[list[ProviderConfig], list[str]]:
         provider.display_name = provider.display_name.strip()
         provider.client_id = provider.client_id.strip()
         provider.client_secret = provider.client_secret.strip()
+        provider.scopes = provider.scopes.strip() or DEFAULT_SCOPES
         for field in (
             "discovery_url",
             "issuer",

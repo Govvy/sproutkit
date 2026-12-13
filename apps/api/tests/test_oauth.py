@@ -254,12 +254,13 @@ def test_validated_providers_mixed_entries_first_valid_wins(monkeypatch):
         _valid_entry(
             "ws-endpoints", discovery_url=" ", issuer=" ", authorize_url=" ", token_url="  "
         ),
+        _valid_entry("ws-scopes", scopes="   "),
     ]
     monkeypatch.setattr(settings, "oauth_providers", json.dumps(entries))
     valid, rejections = oauth_svc.validated_oauth_providers()
 
-    assert [p.id for p in valid] == ["good", "late-valid", "disc", "issuer-only"]
-    assert len(rejections) == len(entries) - 4
+    assert [p.id for p in valid] == ["good", "late-valid", "disc", "issuer-only", "ws-scopes"]
+    assert len(rejections) == len(entries) - 5
     joined = "\n".join(rejections)
     assert _SENTINEL not in joined
     assert "missing client credentials" in joined
@@ -270,6 +271,7 @@ def test_validated_providers_mixed_entries_first_valid_wins(monkeypatch):
 
     assert oauth_svc.get_provider("good").label == "Good"
     assert oauth_svc.get_provider("late-valid").id == "late-valid"
+    assert oauth_svc.get_provider("ws-scopes").scopes == oauth_svc.DEFAULT_SCOPES
     for rejected_id in ("no-secret", "no-endpoints", "ws-client", "disc-unknown"):
         with pytest.raises(oauth_svc.OAuthError) as excinfo:
             oauth_svc.get_provider(rejected_id)
