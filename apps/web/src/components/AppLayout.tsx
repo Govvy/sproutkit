@@ -102,7 +102,7 @@ const SIDEBAR_GROUPS: {
     position: "primary",
     items: [
       { id: "sample-page", to: "#", label: "Sample page", icon: FileText, permission: null },
-      { id: "support", to: "#", label: "Support", icon: LifeBuoy, permission: null },
+      { id: "support", to: "/inbox?tab=support", label: "Support", icon: LifeBuoy, permission: null },
     ],
   },
   {
@@ -120,7 +120,14 @@ function SidebarNav() {
   const can = (p: string | null) =>
     p === null || permissions.includes("*") || permissions.includes(p);
   const activeKey = `/${location.pathname.split("/")[1] || ""}`;
-  const isActive = (key: string) => (key === "/" ? location.pathname === "/" : activeKey === key);
+  const isActive = (key: string) => {
+    const [toPath, toQuery] = key.split("?");
+    if (toPath === "/") return location.pathname === "/";
+    if (activeKey !== toPath) return false;
+    if (!toQuery) return true;
+    const actual = new URLSearchParams(location.search);
+    return [...new URLSearchParams(toQuery)].every(([name, value]) => actual.get(name) === value);
+  };
 
   const { result: convUnreadResult } = useWorkspaceCustom<{ count: number; unread_conversations: number }>({
     url: "conversations/unread-count",
