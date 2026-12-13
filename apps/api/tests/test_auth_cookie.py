@@ -295,7 +295,12 @@ async def test_oauth_token_cookie_flow_omits_json_refresh(app_client, monkeypatc
             return {"access_token": "at", "id_token": None}
 
         async def fake_userinfo(provider, doc, access_token):
-            return {"sub": "cookie-sub", "email": "cookie-sso@example.com", "name": "C S"}
+            return {
+                "sub": "cookie-sub",
+                "email": "cookie-sso@example.com",
+                "email_verified": True,
+                "name": "C S",
+            }
 
         monkeypatch.setattr(oauth_svc, "_discovery", fake_discovery)
         monkeypatch.setattr(oauth_routes, "exchange_code", fake_exchange)

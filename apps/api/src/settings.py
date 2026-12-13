@@ -144,6 +144,12 @@ class Settings(BaseSettings):
     # issuer is pinned when set: a discovery document that names a different
     # one fails the login, so the value has to track the IdP's issuer.
     oauth_providers: str = ""
+    # SSO auto-link gate: when true (the default), a provider identity may
+    # link to an existing account by email, or provision a new account, only
+    # when the provider affirmatively asserts the email is verified, and a
+    # locally unverified password account cannot be claimed by email at all.
+    # Set false to restore the previous link-on-any-asserted-email behaviour.
+    oauth_auto_link_verified_email_only: bool = True
 
     # Auth brute-force protection: failures allowed per (IP, account) per window.
     auth_rate_limit_max_attempts: int = 10
