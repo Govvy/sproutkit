@@ -2,7 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useUpdate, useCustomMutation, useInvalidate, useGetIdentity } from "@refinedev/core";
 import { useWorkspaceList, useWorkspaceCustom } from "../hooks/useWorkspaceQuery";
 import Markdown from "react-markdown";
-import { ArrowLeft, Inbox, Mail, MailOpen, ExternalLink, SendHorizontal, Pencil, Archive, ArchiveRestore, Search, MessageSquare, PanelLeftClose, PanelLeftOpen, X, Check, UserPlus } from "lucide-react";
+import { ArrowLeft, Inbox, LifeBuoy, Mail, MailOpen, ExternalLink, SendHorizontal, Pencil, Archive, ArchiveRestore, Search, MessageSquare, PanelLeftClose, PanelLeftOpen, X, Check, UserPlus } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { markdownComponents, markdownComponentsInverted, stripMarkdown, truncate as truncatePreview } from "@/lib/markdown";
@@ -22,7 +23,15 @@ import { UserProfileDialog } from "@/components/UserProfileDialog";
 import { formatDate } from "../components/ui";
 import { TabbedPageHeader } from "../components/refine-ui/layout/tabbed-page-header";
 import { cn } from "@/lib/utils";
-import type { Notification, Conversation, Message, Identity, Member } from "../types";
+import { useWorkspace } from "../contexts/WorkspaceContext";
+import {
+  classifyConversation,
+  isSupportConversation,
+  patchConversationInSlices,
+  partitionConversations,
+  shouldFetchNextPage,
+} from "../lib/support-conversation";
+import type { Notification, Conversation, Message, Identity, Member, SupportUser } from "../types";
 import { getDisplayName, getDisplayNameFromRow } from "../types";
 import { ComposeDialog } from "../components/inbox/ComposeDialog";
 import { TiptapEditor } from "../components/inbox/TiptapEditor";
@@ -32,10 +41,11 @@ import {
   applyMessageCreated,
   invalidateUnreadCounts,
   removeThreadMessage,
+  subscribeConversationPatches,
   upsertThreadMessage,
 } from "../providers/liveCache";
 
-type Tab = "messages" | "notifications";
+type Tab = "messages" | "support" | "notifications";
 type StatusFilter = "unread" | "read" | "all";
 type ArchivedFilter = "active" | "archived";
 
@@ -59,12 +69,22 @@ function truncateEscaped(text: string | undefined | null, max: number): string {
 }
 
 export function InboxPage() {
+  const { t } = useTranslation();
+  const { workspace } = useWorkspace();
   const { data: identity } = useGetIdentity<Identity>();
   const [searchParams, setSearchParams] = useSearchParams();
   const initialTab = (searchParams.get("tab") as Tab) || "messages";
   const initialConvId = searchParams.get("conversationId") || null;
-  const [tab, setTab] = useState<Tab>(initialTab === "notifications" ? "notifications" : "messages");
+  const [tab, setTab] = useState<Tab>(
+    initialTab === "notifications" || initialTab === "support" ? initialTab : "messages",
+  );
   const [selectedConvId, setSelectedConvId] = useState<string | null>(initialConvId);
+  const [pendingConvId, setPendingConvId] = useState<string | null>(initialConvId);
+  const [composeMode, setComposeMode] = useState<"members" | "support">("members");
+  const [convPage, setConvPage] = useState(1);
+  const [pageSlices, setPageSlices] = useState<Record<number, Conversation[]>>({});
+  const [accumulationResetGen, setAccumulationResetGen] = useState(0);
+  const isConversationTab = tab === "messages" || tab === "support";
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("unread");
   const [archivedFilter, setArchivedFilter] = useState<ArchivedFilter>("active");
   const [searchInput, setSearchInput] = useState("");
@@ -131,8 +151,13 @@ export function InboxPage() {
   useEffect(() => {
     const pTab = searchParams.get("tab") as Tab | null;
     const pConv = searchParams.get("conversationId");
-    if (pTab && pTab !== tab) setTab(pTab);
-    if (pConv && pConv !== selectedConvId) setSelectedConvId(pConv);
+    if (pTab && (pTab === "messages" || pTab === "support" || pTab === "notifications") && pTab !== tab) {
+      setTab(pTab);
+    }
+    if (pConv && pConv !== selectedConvId) {
+      setSelectedConvId(pConv);
+      setPendingConvId(pConv);
+    }
   }, [searchParams]);
 
   // When left panel collapses, close expanded search (keeps text)
@@ -200,19 +225,161 @@ export function InboxPage() {
     return f;
   }, [archivedFilter, debouncedQ]);
 
+  // Designated support users for classification. Any failure settles to an
+  // empty set with no error shown (FR-019): Support shows its no-users state
+  // and every conversation stays ordinary in Messages until a load succeeds.
+  const { result: supportUsersResult, query: supportUsersQuery } = useWorkspaceCustom<SupportUser[]>({
+    url: "members/support-users",
+    method: "get",
+    errorNotification: false,
+    queryOptions: { enabled: isConversationTab, retry: false },
+  });
+  const designatedSettled = supportUsersQuery.isSuccess || supportUsersQuery.isError;
+  const designatedSupportUsers = useMemo<SupportUser[]>(() => {
+    if (!designatedSettled || !supportUsersQuery.isSuccess) return [];
+    const raw = supportUsersResult?.data as unknown;
+    return Array.isArray(raw) ? (raw as SupportUser[]) : [];
+  }, [designatedSettled, supportUsersQuery.isSuccess, supportUsersResult]);
+  const designatedIds = useMemo(
+    () => new Set(designatedSupportUsers.map((u) => u.id)),
+    [designatedSupportUsers],
+  );
+  const noSupportUsersAvailable =
+    designatedSettled &&
+    designatedSupportUsers.filter((u) => u.id !== identity?.id).length === 0;
+
   const { result: convResult, query: convQuery } = useWorkspaceList<Conversation>({
     resource: "conversations",
-    pagination: { pageSize: 20 },
+    pagination: { currentPage: convPage, pageSize: 20 },
     sorters: [{ field: "last_message_at", order: "desc" }],
     filters: convFilters as never,
-    queryOptions: { enabled: tab === "messages" },
+    queryOptions: { enabled: isConversationTab },
   });
 
-  const conversations = (convResult?.data ?? []) as Conversation[];
+  const convSignature = `${workspace?.id ?? ""}|${archivedFilter}|${debouncedQ}`;
+  useEffect(() => {
+    setPageSlices({});
+    setConvPage(1);
+  }, [convSignature]);
+
+  useEffect(() => {
+    if (!isConversationTab || !convResult) return;
+    const rows = (convResult.data ?? []) as Conversation[];
+    setPageSlices((prev) => (prev[convPage] === rows ? prev : { ...prev, [convPage]: rows }));
+  }, [convResult, convPage, convSignature, accumulationResetGen, isConversationTab]);
+
+  // Cache patches (mark-read, own send, live incoming) only rewrite the
+  // active page slice above, so mirror the patched row into every slice
+  // holding it; otherwise earlier slices keep stale unread/preview (R1).
+  useEffect(
+    () =>
+      subscribeConversationPatches((updated) => {
+        setPageSlices((prev) => patchConversationInSlices(prev, updated));
+      }),
+    [],
+  );
+
+  const accumulatedConversations = useMemo(() => {
+    const byId = new Map<string, Conversation>();
+    for (const page of Object.keys(pageSlices).map(Number).sort((a, b) => a - b)) {
+      for (const conversation of pageSlices[page] ?? []) {
+        if (!byId.has(conversation.id)) byId.set(conversation.id, conversation);
+      }
+    }
+    return [...byId.values()];
+  }, [pageSlices]);
+  const fetchedCount = accumulatedConversations.length;
+  const convTotal = convResult?.total;
+  const scanExhausted =
+    designatedSettled &&
+    convQuery.isSuccess &&
+    typeof convTotal === "number" &&
+    fetchedCount >= convTotal;
+
+  const { support: supportConversations, ordinary: ordinaryConversations } = useMemo(
+    () => partitionConversations(accumulatedConversations, identity?.id, designatedIds),
+    [accumulatedConversations, identity?.id, designatedIds],
+  );
+  const conversations =
+    designatedSettled && isConversationTab
+      ? (tab === "support" ? supportConversations : ordinaryConversations).slice(0, 20)
+      : [];
 
   const selectedConversation = useMemo(() => {
-    return conversations.find((c) => c.id === selectedConvId) ?? null;
-  }, [conversations, selectedConvId]);
+    const found = accumulatedConversations.find((c) => c.id === selectedConvId) ?? null;
+    if (!found || !designatedSettled || !isConversationTab) return found;
+    const isSupport = isSupportConversation(found.participants, identity?.id, designatedIds);
+    if (tab === "support" && !isSupport) return null;
+    if (tab === "messages" && isSupport) return null;
+    return found;
+  }, [accumulatedConversations, selectedConvId, designatedSettled, isConversationTab, tab, identity?.id, designatedIds]);
+
+  // Restarting the fill from page 1 clears every accumulated slice, not just
+  // the slice the active query happens to refetch (F1).
+  const resetAccumulation = () => {
+    setPageSlices({});
+    setConvPage(1);
+    setAccumulationResetGen((g) => g + 1);
+  };
+
+  useEffect(() => {
+    if (!isConversationTab || !designatedSettled) return;
+    if (pageSlices[convPage] === undefined) return;
+    if ((pageSlices[convPage]?.length ?? 0) === 0) return;
+    if (typeof convTotal !== "number") return;
+    const namedFound = pendingConvId
+      ? accumulatedConversations.some((c) => c.id === pendingConvId)
+      : false;
+    const sectionMatches = tab === "support" ? supportConversations.length : ordinaryConversations.length;
+    if (
+      shouldFetchNextPage({
+        sectionMatches,
+        fetchedCount,
+        total: convTotal,
+        namedPending: !!pendingConvId,
+        namedFound,
+      })
+    ) {
+      setConvPage((p) => p + 1);
+    }
+  }, [
+    isConversationTab,
+    designatedSettled,
+    pageSlices,
+    convPage,
+    pendingConvId,
+    accumulatedConversations,
+    supportConversations,
+    ordinaryConversations,
+    tab,
+    convTotal,
+    fetchedCount,
+  ]);
+
+  useEffect(() => {
+    if (!pendingConvId || !designatedSettled || !isConversationTab) return;
+    const classification = classifyConversation(
+      accumulatedConversations,
+      pendingConvId,
+      identity?.id,
+      designatedIds,
+    );
+    if (classification) {
+      setTab(classification === "support" ? "support" : "messages");
+      setSelectedConvId(pendingConvId);
+      setPendingConvId(null);
+      return;
+    }
+    if (scanExhausted) setPendingConvId(null);
+  }, [
+    pendingConvId,
+    designatedSettled,
+    isConversationTab,
+    accumulatedConversations,
+    identity?.id,
+    designatedIds,
+    scanExhausted,
+  ]);
 
   const canManageParticipants = useMemo(() => {
     const perms = activeWorkspacePermissions(identity);
@@ -227,7 +394,7 @@ export function InboxPage() {
     resource: "members",
     pagination: { pageSize: 100 },
     errorNotification: false,
-    queryOptions: { enabled: tab === "messages" && !!selectedConvId },
+    queryOptions: { enabled: isConversationTab && !!selectedConvId },
   });
   const mentionTargets: MentionTarget[] = useMemo(
     () =>
@@ -273,7 +440,7 @@ export function InboxPage() {
     // refine's default toast would echo it transiently next to the note.
     errorNotification: false,
     queryOptions: {
-      enabled: !!selectedConvId && tab === "messages",
+      enabled: !!selectedConvId && isConversationTab,
       // Network failures make one attempt; a 4xx never retries anyway.
       retry: false,
     },
@@ -300,7 +467,7 @@ export function InboxPage() {
 
   // Mark read when conversation opened – also clears the grouped notification pointer for that conversation
   useEffect(() => {
-    if (!selectedConvId || tab !== "messages") return;
+    if (!selectedConvId || !isConversationTab) return;
     const conversationId = selectedConvId;
     customMutate(
       {
@@ -314,7 +481,7 @@ export function InboxPage() {
         },
       }
     );
-  }, [selectedConvId]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [selectedConvId, tab]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Notification helpers (old inbox behavior)
   const [selectedNotif, setSelectedNotif] = useState<Notification | null>(null);
@@ -360,6 +527,7 @@ export function InboxPage() {
     if (n.type === "conversation_message" && convId) {
       setTab("messages");
       setSelectedConvId(convId);
+      setPendingConvId(convId);
       return;
     }
     if (n.id === selectedRef.current?.id) return;
@@ -388,7 +556,27 @@ export function InboxPage() {
   };
 
   // Conversation actions
+  const handleTabSwitch = (next: Tab) => {
+    setPendingConvId(null);
+    if (
+      (next === "messages" || next === "support") &&
+      (tab === "messages" || tab === "support") &&
+      next !== tab &&
+      selectedConvId
+    ) {
+      const open = accumulatedConversations.find((c) => c.id === selectedConvId);
+      if (open) {
+        const isSupport = isSupportConversation(open.participants, identity?.id, designatedIds);
+        if ((next === "support" && !isSupport) || (next === "messages" && isSupport)) {
+          setSelectedConvId(null);
+        }
+      }
+    }
+    setTab(next);
+  };
+
   const handleSelectConv = (id: string) => {
+    setPendingConvId(null);
     // Switching (or re-clicking) a conversation loads the thread via the
     // messages query key and marks it read — this also clears any unread
     // that accumulated from messages arriving while the thread was open.
@@ -462,7 +650,10 @@ export function InboxPage() {
       // Sending marks the conversation read server-side — reflect it locally.
       applyConversationRead(conversationId);
       // Mentioned users are joined server-side; the header list is now stale.
-      if (mentioned.length > 0) convQuery.refetch();
+      if (mentioned.length > 0) {
+        resetAccumulation();
+        convQuery.refetch();
+      }
     } catch (err: unknown) {
       removeThreadMessage(conversationId, tempId);
       const msg = errorMessage(err);
@@ -484,6 +675,7 @@ export function InboxPage() {
       {
         onSuccess: () => {
           setConfirmArchiveId(null);
+          resetAccumulation();
           convQuery.refetch();
           invalidate({ resource: "conversations", invalidates: ["list"] });
           if (selectedConvId === conversationId && archived) {
@@ -518,6 +710,7 @@ export function InboxPage() {
             // the bell still need their counters refetched.
             invalidateUnreadCounts();
           }
+          resetAccumulation();
           convQuery.refetch();
           invalidate({ resource: "conversations", invalidates: ["list"] });
           invalidate({ resource: "notifications", invalidates: ["list"] });
@@ -542,6 +735,7 @@ export function InboxPage() {
       {
         onSuccess: () => {
           setEditingTitle(false);
+          resetAccumulation();
           convQuery.refetch();
         },
         onError: (e) => {
@@ -564,8 +758,14 @@ export function InboxPage() {
         title="Inbox"
         tabs={
           <div className="flex w-full items-center gap-2 sm:w-auto">
-            {tab === "messages" && (
-              <Button size="sm" onClick={() => setComposeOpen(true)}>
+            {isConversationTab && (
+              <Button
+                size="sm"
+                onClick={() => {
+                  setComposeMode(tab === "support" ? "support" : "members");
+                  setComposeOpen(true);
+                }}
+              >
                 Compose
               </Button>
             )}
@@ -574,16 +774,25 @@ export function InboxPage() {
                 variant={tab === "messages" ? "secondary" : "ghost"}
                 size="sm"
                 className="h-7 flex-1 justify-center sm:flex-none"
-                onClick={() => setTab("messages")}
+                onClick={() => handleTabSwitch("messages")}
               >
                 <MessageSquare className="mr-1 h-3.5 w-3.5" />
                 Messages
               </Button>
               <Button
+                variant={tab === "support" ? "secondary" : "ghost"}
+                size="sm"
+                className="h-7 flex-1 justify-center sm:flex-none"
+                onClick={() => handleTabSwitch("support")}
+              >
+                <LifeBuoy className="mr-1 h-3.5 w-3.5" />
+                {t("common.inbox.support_tab")}
+              </Button>
+              <Button
                 variant={tab === "notifications" ? "secondary" : "ghost"}
                 size="sm"
                 className="h-7 flex-1 justify-center sm:flex-none"
-                onClick={() => setTab("notifications")}
+                onClick={() => handleTabSwitch("notifications")}
               >
                 <Mail className="mr-1 h-3.5 w-3.5" />
                 Notifications
@@ -593,7 +802,7 @@ export function InboxPage() {
         }
       />
 
-      {tab === "messages" ? (
+      {isConversationTab ? (
         <div className="flex min-h-0 flex-1 overflow-hidden rounded-lg border">
           {/* Left pane */}
           <div
@@ -793,10 +1002,18 @@ export function InboxPage() {
                   </div>
                 );
               })}
-              {conversations.length === 0 && (
+              {conversations.length === 0 && scanExhausted && (
                 <div className="flex flex-1 items-center justify-center p-6">
                   <p className="text-muted-foreground text-sm">
-                    {archivedFilter === "archived" ? "No archived conversations." : "No conversations yet."}
+                    {tab === "support"
+                      ? noSupportUsersAvailable
+                        ? t("common.inbox.support_no_users")
+                        : archivedFilter === "archived"
+                          ? t("common.inbox.support_no_archived_conversations")
+                          : t("common.inbox.support_no_conversations")
+                      : archivedFilter === "archived"
+                        ? "No archived conversations."
+                        : "No conversations yet."}
                   </p>
                 </div>
               )}
@@ -1109,7 +1326,15 @@ export function InboxPage() {
                 <div className="text-center">
                   <MessageSquare className="text-muted-foreground/40 mx-auto h-12 w-12" />
                   <p className="text-muted-foreground mt-3 text-sm">Select a conversation to read</p>
-                  <Button variant="outline" size="sm" className="mt-3" onClick={() => setComposeOpen(true)}>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="mt-3"
+                    onClick={() => {
+                      setComposeMode(tab === "support" ? "support" : "members");
+                      setComposeOpen(true);
+                    }}
+                  >
                     New conversation
                   </Button>
                 </div>
@@ -1265,6 +1490,7 @@ export function InboxPage() {
                         const convId = (selectedNotif.payload as Record<string, unknown>).conversation_id as string;
                         setTab("messages");
                         setSelectedConvId(convId);
+                        setPendingConvId(convId);
                       }}
                     >
                       <MessageSquare className="mr-1 h-3.5 w-3.5" />
@@ -1301,10 +1527,15 @@ export function InboxPage() {
       <ComposeDialog
         open={composeOpen}
         onOpenChange={setComposeOpen}
+        mode={composeMode}
         onCreated={(conv) => {
+          const isSupport = isSupportConversation(conv.participants, identity?.id, designatedIds);
+          setPendingConvId(null);
           setSelectedConvId(conv.id);
-          setTab("messages");
+          setTab(isSupport ? "support" : "messages");
+          resetAccumulation();
           convQuery.refetch();
+          invalidate({ resource: "conversations", invalidates: ["list"] });
         }}
       />
       {selectedConversation && (
@@ -1314,6 +1545,7 @@ export function InboxPage() {
           conversationId={selectedConversation.id}
           participantIds={selectedConversation.participants.map((p) => p.id)}
           onSaved={() => {
+            resetAccumulation();
             convQuery.refetch();
             invalidate({ resource: "conversations", invalidates: ["list"] });
           }}

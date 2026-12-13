@@ -102,7 +102,7 @@ const SIDEBAR_GROUPS: {
     position: "primary",
     items: [
       { id: "sample-page", to: "#", label: "Sample page", icon: FileText, permission: null },
-      { id: "support", to: "#", label: "Support", icon: LifeBuoy, permission: null },
+      { id: "support", to: "/inbox?tab=support", label: "Support", icon: LifeBuoy, permission: null },
     ],
   },
   {
@@ -120,7 +120,20 @@ function SidebarNav() {
   const can = (p: string | null) =>
     p === null || permissions.includes("*") || permissions.includes(p);
   const activeKey = `/${location.pathname.split("/")[1] || ""}`;
-  const isActive = (key: string) => (key === "/" ? location.pathname === "/" : activeKey === key);
+  const isActive = (key: string) => {
+    const [toPath, toQuery] = key.split("?");
+    if (toPath === "/") return location.pathname === "/";
+    if (activeKey !== toPath) return false;
+    const actual = new URLSearchParams(location.search);
+    if (!toQuery) {
+      // The plain Inbox entry owns /inbox itself: ?tab=support belongs to
+      // the Support entry. Any other tab (notifications, or an unknown
+      // value that InboxPage rolls back to Messages) keeps Inbox active (N1).
+      if (toPath !== "/inbox") return true;
+      return actual.get("tab") !== "support";
+    }
+    return [...new URLSearchParams(toQuery)].every(([name, value]) => actual.get(name) === value);
+  };
 
   const { result: convUnreadResult } = useWorkspaceCustom<{ count: number; unread_conversations: number }>({
     url: "conversations/unread-count",

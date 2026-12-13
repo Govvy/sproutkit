@@ -107,6 +107,23 @@ export function removeThreadMessage(conversationId: string, messageId: string): 
   );
 }
 
+const conversationPatchListeners = new Set<(conversation: Conversation) => void>();
+
+/**
+ * Notify when a conversation list entry is patched (mark-read or a message
+ * arriving, from React or the socket). Consumers that keep their own copy
+ * of the list rows (InboxPage page slices) mirror the patched row from
+ * here, since the query-cache patch alone never reaches their snapshot (R1).
+ */
+export function subscribeConversationPatches(
+  listener: (conversation: Conversation) => void,
+): () => void {
+  conversationPatchListeners.add(listener);
+  return () => {
+    conversationPatchListeners.delete(listener);
+  };
+}
+
 /** Patch the conversation list entry (preview, timestamp, unread count). */
 function patchConversationEntry(
   conversationId: string,
@@ -121,6 +138,8 @@ function patchConversationEntry(
       (b.last_message_at ?? "").localeCompare(a.last_message_at ?? ""),
     );
   });
+  const patched = findCachedConversation(conversationId);
+  if (patched) conversationPatchListeners.forEach((listener) => listener(patched));
 }
 
 // ------------------------------------------------------------------ events
