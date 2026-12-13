@@ -163,7 +163,15 @@ export const authProvider: AuthProvider = {
 
   logout: async () => {
     if (tokenStore.getAccess()) {
-      post("/auth/logout", {}).catch(() => null);
+      // Await the server revocation: without a marker to hide a failed
+      // sign-out, the next boot would silently restore the live cookie
+      // session. On failure the sign-out has not happened — surface it and
+      // keep the local session (PC2-02 pinned observable).
+      try {
+        await post("/auth/logout", {});
+      } catch (error) {
+        return { success: false, error: error as Error };
+      }
     }
     cancelPendingRefresh();
     // Read the user id BEFORE clearing: the selection is keyed per user, so
@@ -189,8 +197,6 @@ export const authProvider: AuthProvider = {
 
   onError: async (error) => {
     if ((error as { statusCode?: number })?.statusCode === 401) {
-      // tokenStore.clear() also drops the signed-in marker, so the next
-      // check() short-circuits instead of retrying a dead session.
       tokenStore.clear();
       setActiveWorkspaceId(null);
       clearAllCaches(queryClient);
