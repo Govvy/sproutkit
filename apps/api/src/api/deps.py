@@ -420,6 +420,29 @@ def require_permission(permission: str):
     return checker
 
 
+async def principal_has_permission(
+    db: AsyncSession, principal: AuthPrincipal, workspace_id: str, permission: str
+) -> bool:
+    """Read-only probe mirroring `require_permission`'s branches; never raises
+    for a refusal and never calls `record_key_use` (the authorizing dependency
+    on the request already charged the key). False on any mismatch: no active
+    membership, wrong key workspace, or permission absent (key list for API
+    keys, role list for sessions, both honoring `*`)."""
+    service = WorkspaceService(db)
+    if principal.api_key is not None:
+        api_key = principal.api_key
+        if api_key.workspace_id != workspace_id:
+            return False
+        if await service.get_membership(workspace_id, principal.user.id) is None:
+            return False
+        return "*" in api_key.permissions or permission in api_key.permissions
+    membership = await service.get_membership(workspace_id, principal.user.id)
+    if membership is None:
+        return False
+    _, role = membership
+    return "*" in role.permissions or permission in role.permissions
+
+
 async def can_target_profile_update(
     user_id: str,
     response: Response,

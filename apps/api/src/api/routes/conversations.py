@@ -10,12 +10,13 @@ from src.api.deps import (
     get_container,
     get_current_user,
     get_current_workspace_id,
+    principal_has_permission,
     require_key_permission,
     require_permission,
     resolve_auth_principal,
 )
 from src.api.errors import ApiError, api_error
-from src.core.permissions import MESSAGE_CREATE, MESSAGE_READ, MESSAGE_UPDATE
+from src.core.permissions import MEMBER_READ, MESSAGE_CREATE, MESSAGE_READ, MESSAGE_UPDATE
 from src.db.session import get_db
 from src.schemas.api import (
     ConversationArchive,
@@ -159,6 +160,9 @@ async def create_conversation(
             title=body.title,
             participant_user_ids=body.participant_user_ids,
             initial_message=body.initial_message,
+            creator_has_member_read=await principal_has_permission(
+                db, principal, workspace_id, MEMBER_READ
+            ),
             ip_address=request.client.host if request.client else None,
         )
     except ConversationForbidden as exc:

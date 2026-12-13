@@ -417,6 +417,7 @@ class ConversationService:
         title: str | None,
         participant_user_ids: list[str],
         initial_message: str,
+        creator_has_member_read: bool,
         ip_address: str | None = None,
     ) -> tuple[dict, dict]:
         # Basic validation
@@ -461,6 +462,20 @@ class ConversationService:
         await self._ensure_membership(workspace_id, creator.id)
         # Validate each other participant is active member
         await self._require_active_members(workspace_id, others)
+
+        if not creator_has_member_read:
+            designated_rows = await self._session.execute(
+                select(WorkspaceMember.user_id).where(
+                    WorkspaceMember.workspace_id == workspace_id,
+                    WorkspaceMember.user_id.in_(others),
+                    WorkspaceMember.status.in_(ACTIVE_MEMBERSHIP_STATUSES),
+                    WorkspaceMember.is_support_user.is_(True),
+                )
+            )
+            if set(others) - {row[0] for row in designated_rows.all()}:
+                raise ConversationForbidden(
+                    "missing permission: member:read", code="permission_missing"
+                )
 
         # Resolve title
         clean_title = title.strip() if title and title.strip() else None
