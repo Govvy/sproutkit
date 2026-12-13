@@ -124,8 +124,15 @@ function SidebarNav() {
     const [toPath, toQuery] = key.split("?");
     if (toPath === "/") return location.pathname === "/";
     if (activeKey !== toPath) return false;
-    if (!toQuery) return true;
     const actual = new URLSearchParams(location.search);
+    if (!toQuery) {
+      // The plain Inbox entry owns /inbox itself: ?tab=support belongs to
+      // the Support entry, so Inbox is active only with no tab or the
+      // messages tab (R2).
+      if (toPath !== "/inbox") return true;
+      const tab = actual.get("tab");
+      return tab === null || tab === "messages";
+    }
     return [...new URLSearchParams(toQuery)].every(([name, value]) => actual.get(name) === value);
   };
 

@@ -219,6 +219,23 @@ test.describe("support section in inbox", () => {
     await expect(sidebarSupport).toHaveAttribute("data-active", "true");
   });
 
+  test("R2 exactly one sidebar entry is active on /inbox and on ?tab=support", async ({ page }) => {
+    await mockApi(page, { signedIn: true, lists: { "members/support-users": [] } });
+    const nav = page.getByRole("navigation", { name: "Main" });
+    const sidebarInbox = nav.getByRole("link", { name: /Inbox/ });
+    const sidebarSupport = page.getByRole("link", { name: "Support", exact: true });
+
+    await page.goto("/inbox");
+    await expect(sidebarInbox).toHaveAttribute("data-active", "true");
+    await expect(sidebarSupport).toHaveAttribute("data-active", "false");
+    await expect(nav.locator('[data-active="true"]')).toHaveCount(1);
+
+    await page.goto("/inbox?tab=support");
+    await expect(sidebarSupport).toHaveAttribute("data-active", "true");
+    await expect(sidebarInbox).toHaveAttribute("data-active", "false");
+    await expect(nav.locator('[data-active="true"]')).toHaveCount(1);
+  });
+
   test("AC-6/AC-7 designated DM is in Support only; ordinary DM in Messages only", async ({ page }) => {
     await mockApi(page, {
       signedIn: true,
