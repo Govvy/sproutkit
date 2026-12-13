@@ -111,19 +111,24 @@ async def oauth_callback(
     request: Request,
     db: AsyncSession = Depends(get_db),
 ):
-    # Checks a bucket this module never charges; see the rule in
-    # src/core/security/ratelimit.py.
-    get_auth_limiter().check(f"oauth:{_client_ip(request) or 'unknown'}:{provider_id}")
+    # Failed callbacks charge this bucket; a successful callback (including
+    # the second-factor park) does not. See src/core/security/ratelimit.py.
+    limiter = get_auth_limiter()
+    key = f"oauth:{_client_ip(request) or 'unknown'}:{provider_id}"
+    limiter.check(key)
     container = get_container(request)
     code = request.query_params.get("code")
     state = request.query_params.get("state")
     if not code or not state:
+        limiter.fail(key)
         return _error_redirect("missing code or state")
     try:
         saved = consume_state(container.cache, state)
     except OAuthError:
+        limiter.fail(key)
         return _error_redirect("invalid or expired state")
     if saved.get("provider") != provider_id:
+        limiter.fail(key)
         return _error_redirect("invalid or expired state")
     redirect_uri = saved.get("redirect_uri") or _redirect_uri(request, provider_id)
     try:
@@ -158,6 +163,7 @@ async def oauth_callback(
             _single_line(provider_id),
             _single_line(exc),
         )
+        limiter.fail(key)
         return _error_redirect("sign-in failed")
     service = AuthService(db, container.bus)
     try:
@@ -175,6 +181,7 @@ async def oauth_callback(
             _single_line(provider_id),
             _single_line(exc),
         )
+        limiter.fail(key)
         return _error_redirect("registration is disabled")
     # Join before the 2FA branch and before issue_tokens, as POST /auth/login
     # does. A failed join stays log-only and the 302 happens either way; the
@@ -186,6 +193,7 @@ async def oauth_callback(
         # only HTTPException it raises; anything else must not be masked.
         if exc.status_code != status.HTTP_401_UNAUTHORIZED:
             raise
+        limiter.fail(key)
         return _error_redirect("sign-in failed")
     if user.totp_enabled:
         # Passwordless SSO still honors 2FA: park the user id behind the
@@ -202,6 +210,7 @@ async def oauth_callback(
         )
     except Exception:
         logger.exception("oauth token issue failed user=%s", user.id)
+        limiter.fail(key)
         return _error_redirect("sign-in failed")
     one_time = secrets.token_urlsafe(32)
     container.cache.set(
