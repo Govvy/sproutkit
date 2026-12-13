@@ -7,7 +7,7 @@ from collections.abc import AsyncIterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +23,8 @@ from src.storage.factory import build_storage
 
 logger = logging.getLogger(__name__)
 
+SWEEP_READY_PAGE_SIZE = 100
+SWEEP_LIST_PAGE_SIZE = 100
 SNIFF_WINDOW_BYTES = 8192
 GENERIC_UPLOAD_MAX_BYTES = 10 * 1024 * 1024
 SNIFFABLE_CONTENT_TYPES = frozenset(
@@ -110,6 +112,29 @@ class StoredFileTypeNotAllowed(StoredFileError):
 
 class StoredFilePolicyError(StoredFileError):
     code = "stored_file_policy_invalid"
+
+
+@dataclass
+class StoredFileSweepCounts:
+    expired_removed: int = 0
+    dangling_removed: int = 0
+    orphan_removed: int = 0
+    expired_skipped: int = 0
+    dangling_skipped: int = 0
+    orphan_skipped: int = 0
+
+    @property
+    def total_skipped(self) -> int:
+        return self.expired_skipped + self.dangling_skipped + self.orphan_skipped
+
+
+class SweepDeterminationError(RuntimeError):
+    """Determination aborted before any deletion; carries the partial counts
+    accumulated up to the abort so the run log does not zero them out."""
+
+    def __init__(self, message: str, counts: StoredFileSweepCounts) -> None:
+        super().__init__(message)
+        self.counts = counts
 
 
 def _owner_pair(owner_type: str | None, owner_id: str | None) -> tuple[str | None, str | None]:
@@ -569,3 +594,167 @@ class StoredFileService:
     async def get_file_by_key(self, *, key: str) -> StoredFile | None:
         stmt = select(StoredFile).where(StoredFile.key == key)
         return (await self._session.execute(stmt)).scalar_one_or_none()
+
+    async def list_ready_page(
+        self, *, after: tuple[datetime, str] | None = None, limit: int
+    ) -> list[StoredFile]:
+        stmt = select(StoredFile).where(StoredFile.status == StoredFileStatus.READY.value)
+        if after is not None:
+            after_at, after_id = after
+            stmt = stmt.where(
+                tuple_(StoredFile.created_at, StoredFile.id)
+                > tuple_(ensure_utc(after_at), after_id)
+            )
+        stmt = stmt.order_by(StoredFile.created_at.asc(), StoredFile.id.asc()).limit(limit)
+        return list((await self._session.execute(stmt)).scalars().all())
+
+    async def delete_record_if_current(
+        self,
+        *,
+        file_id: str,
+        status: str | StoredFileStatus,
+        created_before: datetime | None = None,
+    ) -> bool:
+        stmt = delete(StoredFile).where(
+            StoredFile.id == file_id,
+            StoredFile.status == (status.value if isinstance(status, StoredFileStatus) else status),
+        )
+        if created_before is not None:
+            stmt = stmt.where(StoredFile.created_at < ensure_utc(created_before))
+        # synchronize_session=False: the default evaluate strategy compares
+        # the cutoff in Python, and SQLite rows carry naive datetimes.
+        result = await self._session.execute(stmt.execution_options(synchronize_session=False))
+        await self._session.commit()
+        return (result.rowcount or 0) == 1
+
+    async def _get_file_by_id_fresh(self, file_id: str) -> StoredFile | None:
+        stmt = (
+            select(StoredFile)
+            .where(StoredFile.id == file_id)
+            .execution_options(populate_existing=True)
+        )
+        return (await self._session.execute(stmt)).scalar_one_or_none()
+
+    async def sweep_stale_files(
+        self, *, now: datetime, retention_hours: int
+    ) -> StoredFileSweepCounts:
+        """Remove expired pending uploads, dangling ready records, and orphan
+        objects (#1851). Determination for all three categories completes
+        before any deletion; every deletion re-validates its precondition
+        against fresh state. A determination failure raises
+        SweepDeterminationError with zero deletions; a per-item failure
+        skips only that item."""
+        counts = StoredFileSweepCounts()
+        cutoff = (
+            None if retention_hours == 0 else ensure_utc(now) - timedelta(hours=retention_hours)
+        )
+        prefix = self._storage.prefix
+
+        def logical_form(effective_key: str) -> str:
+            if prefix and effective_key.startswith(f"{prefix}/"):
+                return effective_key[len(prefix) + 1 :]
+            return effective_key
+
+        async def has_record(effective_key: str) -> bool:
+            logical = logical_form(effective_key)
+            if await self.get_file_by_key(key=logical) is not None:
+                return True
+            return (
+                logical != effective_key
+                and await self.get_file_by_key(key=effective_key) is not None
+            )
+
+        try:
+            expired: list[tuple[str, str]] = []
+            if cutoff is not None:
+                rows = await self.list_pending_created_before(before=cutoff)
+                expired = [(row.id, row.key) for row in rows]
+
+            dangling_ids: list[str] = []
+            after: tuple[datetime, str] | None = None
+            while True:
+                page = await self.list_ready_page(after=after, limit=SWEEP_READY_PAGE_SIZE)
+                if not page:
+                    break
+                for row in page:
+                    file_id, key = row.id, row.key
+                    try:
+                        await self._storage.head(key)
+                    except StorageNotFound:
+                        dangling_ids.append(file_id)
+                    except Exception:
+                        counts.dangling_skipped += 1
+                last = page[-1]
+                after = (ensure_utc(last.created_at), last.id)
+                if len(page) < SWEEP_READY_PAGE_SIZE:
+                    break
+
+            orphan_keys: list[str] = []
+            cursor: str | None = None
+            while True:
+                page = await self._storage.list(page_size=SWEEP_LIST_PAGE_SIZE, cursor=cursor)
+                for obj in page.items:
+                    if not await has_record(obj.key):
+                        orphan_keys.append(obj.key)
+                next_cursor = page.next_cursor
+                if next_cursor is None:
+                    break
+                if cursor is not None and next_cursor <= cursor:
+                    raise RuntimeError("storage listing cursor did not advance")
+                cursor = next_cursor
+        except Exception as exc:
+            raise SweepDeterminationError("storage cleanup determination failed", counts) from exc
+
+        if cutoff is not None:
+            for file_id, _key in expired:
+                try:
+                    fresh = await self._get_file_by_id_fresh(file_id)
+                    if fresh is None:
+                        continue
+                    if fresh.status != StoredFileStatus.PENDING.value:
+                        continue
+                    if ensure_utc(fresh.created_at) >= cutoff:
+                        continue
+                    await self._storage.delete(fresh.key)
+                    removed = await self.delete_record_if_current(
+                        file_id=file_id,
+                        status=StoredFileStatus.PENDING,
+                        created_before=cutoff,
+                    )
+                except Exception:
+                    counts.expired_skipped += 1
+                    continue
+                if removed:
+                    counts.expired_removed += 1
+
+        for file_id in dangling_ids:
+            try:
+                fresh = await self._get_file_by_id_fresh(file_id)
+                if fresh is None or fresh.status != StoredFileStatus.READY.value:
+                    continue
+                try:
+                    await self._storage.head(fresh.key)
+                except StorageNotFound:
+                    pass
+                else:
+                    continue
+                removed = await self.delete_record_if_current(
+                    file_id=file_id, status=StoredFileStatus.READY
+                )
+            except Exception:
+                counts.dangling_skipped += 1
+                continue
+            if removed:
+                counts.dangling_removed += 1
+
+        for effective_key in orphan_keys:
+            try:
+                if await has_record(effective_key):
+                    continue
+                await self._storage.delete(effective_key)
+            except Exception:
+                counts.orphan_skipped += 1
+                continue
+            counts.orphan_removed += 1
+
+        return counts

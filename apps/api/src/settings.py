@@ -94,6 +94,7 @@ class Settings(BaseSettings):
     storage_public_base_url: str = ""
     storage_max_key_length: int = 1024
     storage_signed_url_ttl_seconds: int = 900
+    storage_abandoned_upload_retention_hours: int = Field(default=24, ge=0)
     # Absolute ceiling capping every upload policy (effective max is the
     # smaller of caller policy and this value). Chunked uploads without a
     # Content-Length spool to temporary disk during multipart parsing,
