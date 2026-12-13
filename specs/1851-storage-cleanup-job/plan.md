@@ -393,6 +393,12 @@ make db-check        # schema unchanged; must stay green
 - **No audit trail.** Per spec Out of Scope, sweep deletions are recorded only by the run's counts
   line; there is no per-file record of what was removed. Rollback after a bad run cannot restore
   from system data (see Rollback).
+- **Overlapping manual runs can double-count an orphan removal (accepted, F3).** The scheduler
+  claims each occurrence atomically, so the normal path is sequential. Two manually triggered
+  overlapping runs could both pass the fresh no-record check for the same object and both count
+  its absent-delete success as removed. No live file is at risk (the fresh check prevents
+  deleting an object that gained a record). Documented here and in the PR instead of adding
+  locking or a pre-delete head.
 
 ## Rollback
 
