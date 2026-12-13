@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { SsoButtons, fetchAuthConfig, type AuthConfig } from "@/components/AuthConfig";
+import { SsoButtons, fetchAuthConfigResult, type AuthConfig } from "@/components/AuthConfig";
 import { afterAuthRedirect, authProvider, seedWorkspace } from "@/providers/authProvider";
 import { API_URL, httpClient } from "@/providers/dataProvider";
 import { identityStore, lastSigninStore, PASSWORD_SIGNIN_METHOD, tokenStore } from "@/utils/storage";
@@ -32,14 +32,16 @@ export function LoginPage() {
   const navigate = useNavigate();
 
   useEffect(() => {
-    // Resolve the badge only against the loaded config: an unloaded config
-    // reads as no providers, which would clear a still-valid stored method.
-    fetchAuthConfig().then((cfg) => {
+    // Resolve the badge only against a successfully loaded config: a failed
+    // fetch reads as no providers, which would clear a still-valid stored
+    // method (resolveBadge retains the key when configLoaded is false).
+    fetchAuthConfigResult().then(({ config: cfg, loaded }) => {
       setConfig(cfg);
       setLastUsed(
         lastSigninStore.resolveBadge({
           passwordEnabled: cfg.password_enabled,
           providerIds: cfg.providers.map((p) => p.id),
+          configLoaded: loaded,
         }),
       );
     });
