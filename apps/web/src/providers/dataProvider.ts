@@ -8,12 +8,13 @@ import type {
 import axios, { type AxiosError, type AxiosRequestConfig } from "axios";
 import dataProviderModule from "@refinedev/simple-rest";
 
-import { tokenStore, workspaceStore, identityStore, getActiveWorkspaceId, sessionHint, returnToStore } from "../utils/storage";
+import { tokenStore, workspaceStore, identityStore, getActiveWorkspaceId, returnToStore } from "../utils/storage";
 import { adminListQuery } from "./adminListQuery";
 import { clearAllCaches, queryClient } from "./queryClient";
 import { hasReadById, resourcePath } from "./resourcePaths";
 import { withRefreshLock } from "./refreshLock";
 import { normalizeSorters } from "./sorters";
+import { isAccessTokenExpired } from "./tokenExpiry";
 
 // Same-origin API path: the vite dev proxy (and nginx in production) forwards
 // /api → backend, so no CORS/absolute-URL issues regardless of how the app is
@@ -21,17 +22,6 @@ import { normalizeSorters } from "./sorters";
 export const API_URL = import.meta.env.VITE_API_URL || "/api/v1";
 
 export const httpClient = axios.create({ withCredentials: true });
-
-/** True when the JWT's `exp` claim has passed (with a small clock-skew buffer). */
-function isAccessTokenExpired(token: string | null): boolean {
-  if (!token) return false;
-  try {
-    const payload = JSON.parse(atob(token.split(".")[1]));
-    return typeof payload.exp === "number" && payload.exp * 1000 <= Date.now() + 10_000;
-  } catch {
-    return false; // unparseable — let the server decide
-  }
-}
 
 httpClient.interceptors.request.use(async (config) => {
   let access = tokenStore.getAccess();
@@ -68,28 +58,36 @@ type RetriableRequest = AxiosRequestConfig & { _retried?: boolean };
 // must serve all concurrent 401 retries — otherwise the second refresh would
 // fail with an already-revoked token and log the user out.
 let refreshPromise: Promise<boolean> | null = null;
+// The access token a settled failed refresh was started under. Re-checking
+// after the guard bounces a dead session to /login must not POST a second
+// refresh in the same boot; a changed token (sign-in, rotation, sign-out)
+// misses the memo and refreshes afresh.
+let failedRefreshFor: string | null | undefined;
 
 export function cancelPendingRefresh() {
   refreshPromise = null;
+  failedRefreshFor = undefined;
 }
 
 /**
  * Shared single-flight session restore: one refresh serves all concurrent
  * callers (boot check + a 401 retry racing would otherwise double-rotate a
- * rotating refresh token and log the user out). Returns false immediately
- * when the signed-in marker is absent, so logged-out boots never POST.
+ * rotating refresh token and log the user out). Always attempts the
+ * refresh: the cookie is HttpOnly, so only the server can say whether a
+ * session is live — a logged-out boot then costs one 401.
  */
 export async function ensureSession(): Promise<boolean> {
-  if (!sessionHint.get()) return false;
   return tryRefresh();
 }
 
 async function tryRefresh(): Promise<boolean> {
+  const capturedAccess = tokenStore.getAccess();
+  if (!refreshPromise && failedRefreshFor === capturedAccess) return false;
   if (!refreshPromise) {
     // The refresh token travels in the HttpOnly cookie (withCredentials) —
     // JS never sees it.
-    const capturedAccess = tokenStore.getAccess();
     refreshPromise = withRefreshLock(async () => {
+      let restored = false;
       try {
         const { data } = await axios.post(
           `${API_URL}/auth/refresh`,
@@ -108,11 +106,13 @@ async function tryRefresh(): Promise<boolean> {
         if (capturedAccess !== null && tokenStore.getAccess() !== capturedAccess) return false;
         if (!data?.access_token) return false;
         tokenStore.setTokens(data.access_token);
+        restored = true;
         return true;
       } catch {
         return false;
       } finally {
         refreshPromise = null;
+        if (!restored) failedRefreshFor = capturedAccess;
       }
     });
   }
@@ -157,7 +157,6 @@ function forceLogout() {
   // Revoked/expired session: drop everything synchronously so no further
   // request can go out with the dead tokens, then bounce to /login. The
   // queryClient listener notifies the live socket via onTokensChanged.
-  // tokenStore.clear() also drops the signed-in marker.
   const hadSession = Boolean(tokenStore.getAccess());
   // Several calls can be in flight when the session dies and each 401 lands
   // here. Only the call that still sees a session acts: a second call would

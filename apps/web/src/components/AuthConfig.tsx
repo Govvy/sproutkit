@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
+import { useTranslation } from "react-i18next";
 
 import { type ConsumedCode, OAUTH_CALLBACK_TIMEOUT_MS, oauthCallbackLoginHref, oauthCodeConsumed } from "./oauth-callback";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { afterAuthRedirect, authProvider, seedWorkspace } from "@/providers/authProvider";
 import { API_URL, httpClient } from "@/providers/dataProvider";
-import { identityStore, tokenStore } from "@/utils/storage";
+import { identityStore, lastSigninStore, tokenStore } from "@/utils/storage";
 import { postCredentials } from "@/utils/credentialPost";
 import { clearAllCaches, queryClient } from "@/providers/queryClient";
 
@@ -38,22 +40,36 @@ export function useAuthConfig(): AuthConfig | null {
   return config;
 }
 
-export function SsoButtons({ providers, disabled }: { providers: AuthConfig["providers"]; disabled?: boolean }) {
+export function SsoButtons({
+  providers,
+  disabled,
+  lastUsedProvider,
+}: {
+  providers: AuthConfig["providers"];
+  disabled?: boolean;
+  /** Provider id badged as last used; login page only, absent elsewhere. */
+  lastUsedProvider?: string | null;
+}) {
+  const { t } = useTranslation();
   if (!providers.length) return null;
   return (
     <div className="flex flex-col gap-2">
       {providers.map((p) => (
-        <Button
-          key={p.id}
-          type="button"
-          variant="outline"
-          disabled={disabled}
-          onClick={() => {
-            window.location.assign(`${API_URL}/auth/oauth/${p.id}/authorize`);
-          }}
-        >
-          Continue with {p.display_name}
-        </Button>
+        <div key={p.id} className="flex items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            className="flex-1"
+            disabled={disabled}
+            onClick={() => {
+              lastSigninStore.setPending(p.id);
+              window.location.assign(`${API_URL}/auth/oauth/${p.id}/authorize`);
+            }}
+          >
+            Continue with {p.display_name}
+          </Button>
+          {lastUsedProvider === p.id && <Badge variant="secondary">{t("common.auth.last_used")}</Badge>}
+        </div>
       ))}
     </div>
   );
@@ -68,6 +84,9 @@ export async function exchangeOAuthCode(code: string): Promise<{ twoFactor?: str
     }),
   );
   if (data.two_factor_required) return { twoFactor: data.challenge_token as string };
+  // Successful exchange completes the parked provider attempt; the 2FA
+  // return above leaves pending in place for the 2FA completion to promote.
+  lastSigninStore.promotePending();
   clearAllCaches(queryClient);
   // Refresh token is in the HttpOnly cookie; only the access token is stored.
   tokenStore.setTokens(data.access_token);
@@ -123,7 +142,7 @@ export function OAuthCallbackPage() {
     }
     consumedCode = { code, session: tokenStore.getAccess() };
     exchangeOAuthCode(code)
-      .then((res) => {
+      .then(async (res) => {
         if (res.twoFactor) {
           window.location.assign(`/login?challenge=${encodeURIComponent(res.twoFactor)}`);
           return;
@@ -136,7 +155,7 @@ export function OAuthCallbackPage() {
         // hard load would drop it and force a /auth/refresh round trip.
         // replace: this URL carries the now-consumed code — Back must not
         // return to it and re-fire the exchange.
-        navigate(afterAuthRedirect(), { replace: true });
+        navigate(await afterAuthRedirect(), { replace: true });
       })
       .catch(() => {
         // Failed exchange: the latch is stale, so drop it and let a repeat visit retry.

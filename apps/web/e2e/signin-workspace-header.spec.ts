@@ -71,18 +71,19 @@ test.describe("sign-in credential requests", () => {
     await seedOutgoingSelection(page);
     const authRequests = recordAuthRequests(page);
     // Registered after mockApi, so it takes precedence over its catch-all.
-    await page.route("**/api/v1/auth/2fa/login", (route) =>
-      route.fulfill({
+    // The verify POST establishes the session (flipped here, on success),
+    // so the /auth/me it is followed by is already authenticated.
+    await page.route("**/api/v1/auth/2fa/login", (route) => {
+      api.signIn();
+      return route.fulfill({
         status: 200,
         contentType: "application/json",
         body: JSON.stringify({ access_token: ACCESS_TOKEN, token_type: "bearer" }),
-      }),
-    );
+      });
+    });
 
     await page.goto("/login?challenge=chal-123");
     await path(page).toBe("/login");
-    // The verify POST and the /auth/me it is followed by both need a session.
-    api.signIn();
     await page.getByLabel("Two-factor code").fill("123456");
     await page.getByRole("button", { name: "Verify" }).click();
 

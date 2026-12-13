@@ -18,13 +18,13 @@ api:
   # resources:
   #   requests: { cpu: 100m, memory: 256Mi }
   #   limits:   { cpu: 500m, memory: 512Mi }
-  oauth:
-    microsoftClientId: ""
-    microsoftClientSecret: ""
-    microsoftAuthority: "https://login.microsoftonline.com/consumers"
-    oktaClientId: ""
-    oktaClientSecret: ""
-    oktaDomain: ""
+  # OAuth providers delivered to the API as the OAUTH_PROVIDERS JSON
+  # variable. Each entry: {id, display_name?, discovery_url?, issuer?,
+  # authorize_url?, token_url?, userinfo_url?, emails_url?, jwks_uri?,
+  # client_id, client_secret, scopes?}. Entries carry client_secret values: supply
+  # them via a private values file or a pre-created secret, never commit
+  # populated values.
+  oauthProviders: []
   readinessProbe:
     path: /api/v1/readyz
   livenessProbe:
@@ -34,7 +34,8 @@ web:
   port: 80
 
 # Existing secrets — set via values or a pre-created secret `sproutkit-secrets`
-# with keys: SECRET_KEY, FERNET_KEYS, DATABASE_URL, NATS_URL
+# with keys: SECRET_KEY, FERNET_KEYS, DATABASE_URL, NATS_URL, OAUTH_PROVIDERS
+# (required when oauthProviders are used)
 existingSecret: ""
 secretKey: "change-me"
 fernetKeys: "change-me"
