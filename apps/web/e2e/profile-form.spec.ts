@@ -92,7 +92,6 @@ async function mockApi(
     if (pathname.endsWith("/auth/logout")) return route.fulfill({ status: 204, body: "" });
     return reply(200, []);
   });
-  await page.addInitScript(() => window.localStorage.setItem("tf_has_session", "1"));
 }
 
 const openGeneral = async (page: Page) => {
