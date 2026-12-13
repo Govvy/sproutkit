@@ -362,3 +362,26 @@ async def test_list_sorts_by_uppercase_order(app_client):
     )
     assert resp.status_code == 200, resp.text
     assert [m["id"] for m in resp.json()] == [sent[1], sent[0], conv["first_message"]["id"]]
+
+
+async def test_text_only_shapes_gain_empty_attachments(app_client):
+    owner, ws, members = await _setup(app_client)
+    conv = await _open_conversation(app_client, owner, ws, members)
+    assert conv["first_message"]["attachments"] == []
+    headers = ws_headers(owner["tokens"], ws["id"])
+
+    resp = await app_client.post(
+        f"/api/v1/conversations/{conv['id']}/messages",
+        json={"body": "plain reply"},
+        headers=headers,
+    )
+    assert resp.status_code == 201, resp.text
+    sent = resp.json()
+    assert sent["attachments"] == []
+    for field in ("id", "conversation_id", "sender_id", "body", "created_at"):
+        assert field in sent
+
+    listed = await app_client.get(f"/api/v1/conversations/{conv['id']}/messages", headers=headers)
+    assert listed.status_code == 200, listed.text
+    assert all(m["attachments"] == [] for m in listed.json())
+    assert {m["body"] for m in listed.json()} == {"hello", "plain reply"}

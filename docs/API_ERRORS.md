@@ -118,6 +118,7 @@ Used when an error is raised without a specific code.
 | `member_not_found` | The member does not exist in this workspace. |
 | `member_not_suspendable` | The member cannot be suspended in their current state. |
 | `member_not_suspended` | The member is not suspended. |
+| `message_attachments_too_many` | The message references more than 10 attachments (HTTP 422). |
 | `message_body_required` | The message body is missing. |
 | `message_not_found` | The message is not in this conversation. |
 | `message_too_long` | The message is too long. |
@@ -172,7 +173,7 @@ Used when an error is raised without a specific code.
 | `storage_not_found` | The object behind a signed storage download URL no longer exists. |
 | `storage_unavailable` | The storage backend cannot be reached or used. |
 | `storage_url_invalid` | The signed storage download URL is invalid, tampered with, or expired. |
-| `stored_file_conflict` | The storage key is already registered. |
+| `stored_file_conflict` | The storage key is already registered, or the file is already bound to another owner. |
 | `stored_file_error` | Stored file request refused (generic). |
 | `stored_file_key_invalid` | The storage key is not valid. |
 | `stored_file_not_found` | The stored file does not exist in the workspace. |

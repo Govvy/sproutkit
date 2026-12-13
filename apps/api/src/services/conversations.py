@@ -12,6 +12,7 @@ from src.events.bus import EventBus
 from src.events.publisher import publish_audit, publish_event
 from src.events.subjects import Subjects
 from src.models.conversation import Conversation, ConversationParticipant, Message
+from src.models.stored_file import StoredFile
 from src.models.user_profile import UserProfile
 from src.models.workspace import (
     ACTIVE_MEMBERSHIP_STATUSES,
@@ -21,6 +22,12 @@ from src.models.workspace import (
 )
 from src.services.notifications import NotificationService
 from src.services.profile_helpers import escape_like, format_display_name
+from src.services.stored_files import (
+    StoredFileError,
+    StoredFileNotFound,
+    StoredFileService,
+)
+from src.storage.base import StorageAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +44,10 @@ class ConversationForbidden(ConversationError):
 
 class ConversationNotFound(ConversationError):
     code = "conversation_not_found"
+
+
+class MessageAttachmentsTooMany(ConversationError):
+    code = "message_attachments_too_many"
 
 
 def _truncate(text: str | None, max_len: int) -> str | None:
@@ -91,9 +102,15 @@ def _message_event_payload(
 
 
 class ConversationService:
-    def __init__(self, session: AsyncSession, bus: EventBus | None = None) -> None:
+    def __init__(
+        self,
+        session: AsyncSession,
+        bus: EventBus | None = None,
+        storage: StorageAdapter | None = None,
+    ) -> None:
         self._session = session
         self._bus = bus
+        self._storage = storage
 
     # ---------------------------------------------------------------- helpers
 
@@ -364,6 +381,7 @@ class ConversationService:
         sender_name: str | None = None,
         sender_avatar: str | None = None,
         sender_email: str | None = None,
+        attachments: list[dict] | None = None,
     ) -> dict:
         return {
             "id": msg.id,
@@ -375,8 +393,18 @@ class ConversationService:
             "sender_email": sender_email,
             "body": msg.body,
             "body_html": msg.body_html,
+            "attachments": attachments or [],
             "created_at": iso_or_none(msg.created_at),
             "updated_at": iso_or_none(msg.updated_at),
+        }
+
+    @staticmethod
+    def _attachment_to_dict(record: StoredFile) -> dict:
+        return {
+            "id": record.id,
+            "size": record.size,
+            "content_type": record.content_type,
+            "sha256": record.sha256,
         }
 
     # ---------------------------------------------------------------- create
@@ -997,6 +1025,22 @@ class ConversationService:
             urows = await self._session.execute(select(User).where(User.id.in_(sender_ids)))
             for u in urows.scalars().all():
                 user_map[u.id] = u
+        attachments_by_message: dict[str, list[dict]] = {}
+        if msgs:
+            arows = await self._session.execute(
+                select(StoredFile)
+                .where(
+                    StoredFile.workspace_id == workspace_id,
+                    StoredFile.owner_type == "message",
+                    StoredFile.owner_id.in_([m.id for m in msgs]),
+                    StoredFile.status == "ready",
+                )
+                .order_by(StoredFile.created_at.asc(), StoredFile.id.asc())
+            )
+            for rec in arows.scalars().all():
+                attachments_by_message.setdefault(rec.owner_id, []).append(
+                    self._attachment_to_dict(rec)
+                )
         result = []
         for m in msgs:
             u = user_map.get(m.sender_id) if m.sender_type == "user" else None
@@ -1006,6 +1050,7 @@ class ConversationService:
                     sender_name=u.display_name if u else m.sender_id,
                     sender_avatar=u.avatar_url if u else None,
                     sender_email=u.email if u else None,
+                    attachments=attachments_by_message.get(m.id, []),
                 )
             )
         return result, total
@@ -1018,6 +1063,7 @@ class ConversationService:
         sender: User,
         body: str,
         mentioned_user_ids: list[str] | None = None,
+        attachment_file_ids: list[str] | None = None,
         ip_address: str | None = None,
     ) -> dict:
         clean = body.strip()
@@ -1034,31 +1080,68 @@ class ConversationService:
         part = await self._get_participant(conversation_id, sender.id)
         if part is None:
             raise ConversationForbidden("you are not a participant of this conversation")
+        if len(attachment_file_ids or []) > 10:
+            raise MessageAttachmentsTooMany("too many attachments")
+        deduped_ids = list(dict.fromkeys(attachment_file_ids or []))
         # A mention pulls the user into the conversation so they get the message.
         mentions = [uid.strip() for uid in (mentioned_user_ids or []) if uid.strip()]
         await self._require_active_members(workspace_id, mentions)
-        await self._add_user_participants(conv, mentions)
-        now = now_utc()
-        preview = _plain_preview(clean)
-        msg = Message(
-            conversation_id=conversation_id,
-            sender_type="user",
-            sender_id=sender.id,
-            sender_user_id=sender.id,
-            sender_agent_id=None,
-            body=clean,
-            body_html=None,
-        )
-        self._session.add(msg)
-        # Update conversation preview
-        conv.last_message_at = now
-        conv.last_message_preview = preview
-        await self._session.flush()
-        # Mark sender as read up to this message
-        part.last_read_at = now
-        part.last_read_message_id = msg.id
-        await self._session.commit()
+        bound: list[StoredFile] = []
+        try:
+            await self._add_user_participants(conv, mentions)
+            now = now_utc()
+            preview = _plain_preview(clean)
+            msg = Message(
+                conversation_id=conversation_id,
+                sender_type="user",
+                sender_id=sender.id,
+                sender_user_id=sender.id,
+                sender_agent_id=None,
+                body=clean,
+                body_html=None,
+            )
+            self._session.add(msg)
+            # Update conversation preview
+            conv.last_message_at = now
+            conv.last_message_preview = preview
+            await self._session.flush()
+            if deduped_ids:
+                file_service = StoredFileService(self._session, self._bus, storage=self._storage)
+                for file_id in deduped_ids:
+                    bound.append(
+                        await file_service.bind_file(
+                            workspace_id=workspace_id,
+                            file_id=file_id,
+                            owner_type="message",
+                            owner_id=msg.id,
+                            actor_user_id=sender.id,
+                            commit=False,
+                        )
+                    )
+            # Mark sender as read up to this message
+            part.last_read_at = now
+            part.last_read_message_id = msg.id
+            await self._session.commit()
+        except StoredFileError:
+            await self._session.rollback()
+            raise
         await self._session.refresh(msg)
+        for record in bound:
+            await self._session.refresh(record)
+            await publish_audit(
+                self._bus,
+                workspace_id=workspace_id,
+                resource_type="stored_file",
+                resource_id=record.id,
+                action="stored_file.bound",
+                actor_user_id=sender.id,
+                details={
+                    "key": record.key,
+                    "owner_type": record.owner_type,
+                    "owner_id": record.owner_id,
+                },
+            )
+        bound_sorted = sorted(bound, key=lambda r: (r.created_at, r.id))
 
         workspace_name = await self._workspace_name(workspace_id)
         # Get all participant user ids
@@ -1075,6 +1158,7 @@ class ConversationService:
             sender_name=sender.display_name,
             sender_avatar=sender.avatar_url,
             sender_email=sender.email,
+            attachments=[self._attachment_to_dict(r) for r in bound_sorted],
         )
 
         # Durable event for notification pointers + transient fan-out for the
@@ -1103,6 +1187,49 @@ class ConversationService:
             ip_address=ip_address,
         )
         return msg_dict
+
+    async def require_message_participant(
+        self, *, workspace_id: str, message_id: str, user_id: str
+    ) -> Message:
+        """Gate for minting a message-bound file (#1850): every miss is absent."""
+        msg = await self._session.get(Message, message_id)
+        if msg is None:
+            raise StoredFileNotFound("stored file not found")
+        conv = await self._session.get(Conversation, msg.conversation_id)
+        if conv is None or conv.workspace_id != workspace_id:
+            raise StoredFileNotFound("stored file not found")
+        if await self._get_participant(conv.id, user_id) is None:
+            raise StoredFileNotFound("stored file not found")
+        return msg
+
+    async def delete_message(
+        self,
+        *,
+        workspace_id: str,
+        message_id: str,
+        actor_user_id: str | None = None,
+    ) -> None:
+        """Delete a message row first, then its bound files (#1850, FR-013).
+
+        Storage failures propagate from ``delete_files_by_owner``; records
+        not yet removed stay bound to the deleted message and retryable.
+        """
+        msg = await self._session.get(Message, message_id)
+        if msg is None:
+            raise ConversationNotFound("message not found")
+        conv = await self._session.get(Conversation, msg.conversation_id)
+        if conv is None or conv.workspace_id != workspace_id:
+            raise ConversationNotFound("message not found")
+        await self._session.delete(msg)
+        await self._session.commit()
+        await StoredFileService(
+            self._session, self._bus, storage=self._storage
+        ).delete_files_by_owner(
+            workspace_id=workspace_id,
+            owner_type="message",
+            owner_id=message_id,
+            actor_user_id=actor_user_id,
+        )
 
     # ---------------------------------------------------------------- unread count
 

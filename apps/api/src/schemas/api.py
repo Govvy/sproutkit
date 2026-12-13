@@ -289,6 +289,7 @@ class MessageCreate(BaseModel):
     body: str = Field(min_length=1, max_length=5000)
     # Mentioned users are added to the conversation so they receive the message.
     mentioned_user_ids: list[str] = Field(default_factory=list, max_length=19)
+    attachment_file_ids: list[str] = Field(default_factory=list, max_length=10)
 
 
 class ConversationRead(BaseModel):
