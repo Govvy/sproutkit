@@ -61,6 +61,12 @@ as `api_version`.
   `{"detail": "internal server error", "code": "internal_error"}` where it was
   plain text. Codes are listed in `docs/API_ERRORS.md`.
 
+- Unauthenticated `GET /api/v1/metrics` outside development no longer returns
+  `200`: it returns `401` with code `unauthorized` when `METRICS_TOKEN` is
+  configured and the credential is missing or wrong, and `404` with code
+  `not_found` when no token is configured. An authorized scrape and the
+  Prometheus output are unchanged.
+
 ## Response headers
 
 Every `/api/*` response carries `X-API-Version`. A request authenticated with
