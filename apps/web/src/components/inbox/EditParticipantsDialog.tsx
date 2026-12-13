@@ -54,6 +54,7 @@ export function EditParticipantsDialog({
   const { result } = useWorkspaceList<Member>({
     resource: "members",
     pagination: { pageSize: 100 },
+    errorNotification: false,
     queryOptions: { enabled: open && !!workspace?.id },
   });
   const members = result?.data ?? [];
