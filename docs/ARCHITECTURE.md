@@ -160,8 +160,9 @@ workflows/*.py         subscribers orchestrated by a small WorkflowRegistry
   backoff retry. See `docs/WEBHOOKS.md`.
 - `NatsEventBus` uses JetStream:
   - One stream (`SPROUTKIT`, limits retention) with subjects `workspaces.>`,
-    `apikeys.>`, `audit.>`, `jobs.>`, `conversations.>`, `notifications.>`
-    plus every durable
+    `apikeys.>`, `audit.>`, `jobs.>`, `conversations.>`
+    plus `notifications.requested` (exact, so the transient
+    `notifications.created` core fan-out is not captured) and every durable
     subject a workflow registers (for example an adopter's `demo.ping`). The
     subject set is reconciled on every start: stored subjects are kept, so
     replicas that register different subjects do not remove each other's.
