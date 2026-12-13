@@ -14,5 +14,8 @@
     "support_compose_recipient_hint": "Select exactly one support user.",
     "support_compose_exactly_one_recipient": "Select exactly one support user",
     "support_compose_no_recipients": "No support users available."
+  },
+  "auth": {
+    "last_used": "Last used"
   }
 }
