@@ -58,7 +58,7 @@ Operators and orchestrators keep using the health and readiness endpoints withou
 
 ### Credential requirement
 
-- **FR-001**: The system MUST support one shared metrics token, configured by the operator through the environment variable `METRICS_TOKEN`. An empty configured value MUST count as not configured.
+- **FR-001**: The system MUST support one shared metrics token, configured by the operator through the environment variable `METRICS_TOKEN`. An empty or whitespace-only configured value MUST count as not configured. Any other configured value MUST be used exactly as configured, without stripping.
 - **FR-002**: When a token is configured, the metrics endpoint MUST grant access only to a request presenting that token as a bearer credential in the Authorization header. The scheme name MUST match case-insensitively; the token MUST match exactly and case-sensitively.
 - **FR-003**: The token comparison MUST be constant-time: it MUST NOT short-circuit on the first differing character.
 - **FR-004**: When a token is configured, a request with no credential, a wrong token, or a malformed Authorization value MUST be refused with status 401 and MUST NOT return any metrics series. Refusals MUST use the standard error response shape for the status.
@@ -93,14 +93,14 @@ Operators and orchestrators keep using the health and readiness endpoints withou
 - **AC-7**: With no token configured in the development environment, a request with no credential receives 200 with the current metrics output (covers FR-007).
 - **AC-8**: With no token configured in a non-development environment, a request with no credential receives 404 and no metrics series (covers FR-008).
 - **AC-9**: With no token configured in a non-development environment, a request presenting any bearer credential still receives 404 and no metrics series (covers FR-008).
-- **AC-10**: An empty configured token value behaves exactly as not configured: open in development (AC-7) and 404 outside development (AC-8) (covers FR-001).
+- **AC-10**: An empty or whitespace-only configured token value behaves exactly as not configured: open in development (AC-7) and 404 outside development (AC-8). Any other value is used exactly as configured, without stripping (covers FR-001).
 - **AC-11**: The health endpoint returns 200 with no credential and the readiness endpoint responds with its existing semantics with no credential, in a non-development environment with a token configured (covers FR-010).
 - **AC-12**: For identical prior traffic, an authorized scrape returns the same series, label values, and content type as the pre-change endpoint (covers FR-011, FR-012).
 - **AC-13**: Operator documentation and the environment-variable template describe `METRICS_TOKEN`, the set/unset behaviour by environment, and Prometheus and OpenTelemetry Collector scrape examples, and contain no real token value (covers FR-013, FR-014). The token comparison is constant-time as required by FR-003; this is verified by code inspection against FR-003, not by a timing measurement.
 
 ## Edge Cases
 
-- A request with duplicate or malformed Authorization headers, an over-long credential, or a token containing spaces or special characters MUST NOT be granted access unless a presented bearer credential exactly equals the configured token; weird inputs are refusals (401 when a token is configured, 404 when none is), never a 500 and never a grant.
+- A request with duplicate or malformed Authorization headers, an over-long credential, or a token containing spaces or special characters MUST NOT be granted access unless a presented bearer credential exactly equals the configured token; weird inputs are refusals (401 when a token is configured, 404 when none is), never a 500 and never a grant. Pinned parser (plan-check F1): exactly one `Authorization` header, a case-insensitive `bearer` scheme, a whitespace-run separator, and exactly one credential token — duplicates and extra trailing tokens are refused even if one value matches.
 - Rotating the token is a configuration change: after the change takes effect, the old token is refused (401 where a credential is required) and the new token grants access (200).
 - Non-GET requests to the metrics endpoint keep the routing behaviour they have today; this change governs reading the endpoint.
 - A grader or health check that scrapes without a credential in a non-development deployment will see refusals until it is given the token; that breakage is intentional and must be called out in operator documentation (FR-014).
@@ -119,5 +119,5 @@ Operators and orchestrators keep using the health and readiness endpoints withou
 - Q: When no token is configured outside development, is the refusal 404 or 401? -> A: 404, so the endpoint behaves as absent until an operator configures a token; 401 is reserved for a wrong or missing credential when a token is configured. (chosen by agent, from the issue proposal's first-listed option and its test line pairing no-token with 401/404)
 - Q: Does the test environment count as development for the open-when-unset rule? -> A: No. Only the exact development environment is exempt; every other environment value, including test and any unknown value, fails closed. Automated tests that need a 200 scrape must configure a token. (chosen by agent, from the issue's "outside development" acceptance line)
 - Q: When a token is configured in development, is a credential still required? -> A: Yes. Configuring a token turns the requirement on in every environment; the development exemption applies only when no token is configured. (chosen by agent, from the issue proposal's unconditional "when set" wording)
-- Q: Does an empty token value count as configured? -> A: No, an empty value counts as not configured. (chosen by agent, so a blanked-out variable cannot silently become an empty-string credential)
+- Q: Does an empty token value count as configured? -> A: No, an empty or whitespace-only value counts as not configured (amended by plan-check F2). Any other value is used exactly as configured, without stripping, so a blanked-out variable cannot silently become an empty-string credential and a padded value does not silently become the unpadded token (chosen by agent)
 - Q: Can a user credential or API key read the endpoint instead of the token? -> A: No. The shared token is the only credential, because scrapers have no user login and a user credential must not become a standing metrics credential. (chosen by agent, from the issue proposal's scraper-credential framing)
