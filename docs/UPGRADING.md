@@ -176,6 +176,13 @@ existing project adds the file and the line `import "./workspaceSettings";` to i
 `apps/web/src/project/index.ts` once, to use `workspaceSettings.register()`. The change is
 additive; projects that do not register a tab need no action.
 
+The post-login landing hook is `projectLandingPath` in
+`apps/web/src/project/landing.ts`, typed `ProjectLandingHook | null` and shipped as `null`.
+Set it to a sync or async function returning a same-origin path to change where sign-in
+lands and what `/` shows for signed-in users; leaving it `null` keeps the current
+behaviour. An existing project adds the stub file once, with the annotated `null` export;
+no other action is needed to keep current behaviour.
+
 ## 5. Importing and updating as a subtree (monorepo prefix)
 
 When the template lives under a subdirectory of a larger repository (for
