@@ -40,7 +40,7 @@ from src.extensions import (
 from src.jobs.capture import install_run_capture, uninstall_run_capture
 from src.jobs.scheduler import JobScheduler
 from src.services.jobs import JobService
-from src.services.oauth import untrusted_emails_urls
+from src.services.oauth import untrusted_emails_urls, validated_oauth_providers
 from src.services.stored_files import GENERIC_UPLOAD_MAX_BYTES
 from src.services.webhook_dispatcher import WebhookDispatcher
 from src.settings import settings
@@ -60,6 +60,10 @@ async def lifespan(app: FastAPI):
     # must not keep the API down for everyone else. The check reads the config
     # only, so a provider whose emails_url is anchored by its discovery document
     # is named here and still accepted at the callback.
+    _valid_providers, provider_rejections = validated_oauth_providers()
+    for rejection in provider_rejections:
+        logger.error("oauth provider rejected: %s", rejection)
+
     untrusted = untrusted_emails_urls()
     if untrusted:
         logger.error(
