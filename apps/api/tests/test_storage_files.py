@@ -743,6 +743,462 @@ async def test_storage_failure_on_upload_and_mint_is_503(app_client, tmp_path, m
     assert await _file_count(ws["id"]) == 1
 
 
+# ------------------------------------------------------------------ #1850 attachments
+
+ZIP_BYTES = b"PK\x03\x04\x00\x00zip-data"
+
+
+async def _me_id(client, tokens) -> str:
+    resp = await client.get("/api/v1/auth/me", headers=auth_headers(tokens))
+    assert resp.status_code == 200, resp.text
+    return resp.json()["id"]
+
+
+async def _open_conv(client, tokens, ws_id, participant_ids):
+    resp = await client.post(
+        "/api/v1/conversations",
+        json={
+            "title": "Attachments",
+            "participant_user_ids": participant_ids,
+            "initial_message": "hello",
+        },
+        headers=ws_headers(tokens, ws_id),
+    )
+    assert resp.status_code == 201, resp.text
+    return resp.json()
+
+
+async def _send(client, tokens, ws_id, conv_id, **payload):
+    payload.setdefault("body", "see attachment")
+    return await client.post(
+        f"/api/v1/conversations/{conv_id}/messages",
+        json=payload,
+        headers=ws_headers(tokens, ws_id),
+    )
+
+
+async def _list_msgs(client, tokens, ws_id, conv_id):
+    resp = await client.get(
+        f"/api/v1/conversations/{conv_id}/messages", headers=ws_headers(tokens, ws_id)
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()
+
+
+async def _snapshot(ws_id, conv_id, file_ids):
+    from src.models.conversation import Conversation, ConversationParticipant, Message
+
+    async with SessionFactory() as session:
+        conv = await session.get(Conversation, conv_id)
+        participants = sorted(
+            r[0]
+            for r in (
+                await session.execute(
+                    select(ConversationParticipant.participant_id).where(
+                        ConversationParticipant.conversation_id == conv_id
+                    )
+                )
+            ).all()
+        )
+        count = (
+            await session.execute(
+                select(func.count()).select_from(Message).where(Message.conversation_id == conv_id)
+            )
+        ).scalar_one()
+        owners = {}
+        for fid in file_ids:
+            row = await session.get(StoredFile, fid) if fid != "not-a-uuid" else None
+            owners[fid] = None if row is None else (row.owner_type, row.owner_id)
+        return {
+            "preview": conv.last_message_preview if conv else None,
+            "last_message_at": str(conv.last_message_at) if conv else None,
+            "participants": participants,
+            "message_count": count,
+            "owners": owners,
+        }
+
+
+async def _add_custom_member(client, owner, ws, email, permissions):
+    headers = ws_headers(owner, ws["id"])
+    role = await client.post(
+        "/api/v1/roles",
+        json={"name": f"custom-{email}", "permissions": permissions},
+        headers=headers,
+    )
+    assert role.status_code == 201, role.text
+    invite = await client.post(
+        "/api/v1/invitations",
+        json={"email": email, "role_id": role.json()["id"]},
+        headers=headers,
+    )
+    assert invite.status_code == 201, invite.text
+    tokens = await register_user(client, email)
+    accepted = await client.post(
+        "/api/v1/invitations/accept",
+        params={"token": invite.json()["token"]},
+        headers=auth_headers(tokens),
+    )
+    assert accepted.status_code == 200, accepted.text
+    return tokens
+
+
+async def test_message_attachment_happy_path_upload_send_mint_download(
+    app_client, tmp_path, monkeypatch
+):
+    _patch_storage(monkeypatch, tmp_path)
+    owner, ws, owner_id = await _owner_and_ws(app_client, "att-owner@example.com")
+    member = await _add_member(app_client, owner, ws, "att-member@example.com", "editor")
+    conv = await _open_conv(app_client, owner, ws["id"], [await _me_id(app_client, member)])
+
+    uploaded = await _upload(app_client, owner, ws["id"])
+    assert uploaded.status_code == 201, uploaded.text
+    record = uploaded.json()
+    count_before = await _file_count(ws["id"])
+
+    sent = await _send(app_client, owner, ws["id"], conv["id"], attachment_file_ids=[record["id"]])
+    assert sent.status_code == 201, sent.text
+    msg = sent.json()
+    assert msg["attachments"] == [
+        {
+            "id": record["id"],
+            "size": record["size"],
+            "content_type": "image/png",
+            "sha256": hashlib.sha256(PNG_BYTES).hexdigest(),
+        }
+    ]
+    assert set(msg["attachments"][0]) == {"id", "size", "content_type", "sha256"}
+    assert await _file_count(ws["id"]) == count_before
+    async with SessionFactory() as session:
+        row = await session.get(StoredFile, record["id"])
+        assert (row.owner_type, row.owner_id) == ("message", msg["id"])
+
+    mint = await _mint(app_client, member, ws["id"], record["id"], json={})
+    assert mint.status_code == 200, mint.text
+    fetched = await app_client.get(mint.json()["url"])
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.content == PNG_BYTES
+    assert fetched.headers["content-type"].startswith("image/png")
+
+
+async def test_message_attachment_failed_sends_are_atomic(app_client, tmp_path, monkeypatch):
+    from src.services.stored_files import StoredFileService
+    from src.storage.factory import build_storage
+
+    _patch_storage(monkeypatch, tmp_path)
+    owner, ws, owner_id = await _owner_and_ws(app_client, "atomic-owner@example.com")
+    member = await _add_member(app_client, owner, ws, "atomic-member@example.com", "editor")
+    member_id = await _me_id(app_client, member)
+    mentioned = await _add_member(app_client, owner, ws, "atomic-mentioned@example.com", "editor")
+    mentioned_id = await _me_id(app_client, mentioned)
+    other_ws = await create_workspace(app_client, owner, name="Atomic Other")
+    conv = await _open_conv(app_client, owner, ws["id"], [member_id])
+
+    bound_rec = (await _upload(app_client, owner, ws["id"])).json()
+    bound_send = await _send(
+        app_client, owner, ws["id"], conv["id"], attachment_file_ids=[bound_rec["id"]]
+    )
+    assert bound_send.status_code == 201, bound_send.text
+
+    foreign = (await _upload(app_client, owner, other_ws["id"])).json()
+    async with SessionFactory() as session:
+        pending = await StoredFileService(session, None, build_storage()).register_file(
+            workspace_id=ws["id"], key=f"{ws['id']}/atomic-pending.png", actor_user_id=owner_id
+        )
+    other_user = (await _upload(app_client, member, ws["id"])).json()
+    zip_rec_resp = await _upload(
+        app_client, owner, ws["id"], ZIP_BYTES, ctype="application/zip", filename="x.zip"
+    )
+    assert zip_rec_resp.status_code == 201, zip_rec_resp.text
+    zip_rec = zip_rec_resp.json()
+    collapse_rec = (await _upload(app_client, owner, ws["id"])).json()
+
+    tracked = [
+        bound_rec["id"],
+        foreign["id"],
+        pending.id,
+        other_user["id"],
+        zip_rec["id"],
+        collapse_rec["id"],
+    ]
+    cases = [
+        ("nonexistent", [str(uuid.uuid4())], 404, "stored_file_not_found"),
+        ("malformed", ["not-a-uuid"], 404, "stored_file_not_found"),
+        ("foreign-workspace", [foreign["id"]], 404, "stored_file_not_found"),
+        ("pending", [pending.id], 404, "stored_file_not_found"),
+        ("other-user", [other_user["id"]], 404, "stored_file_not_found"),
+        ("already-bound", [bound_rec["id"]], 409, "stored_file_conflict"),
+        ("zip", [zip_rec["id"]], 415, "file_type_not_allowed"),
+    ]
+    for label, ids, status, code in cases:
+        before = await _snapshot(ws["id"], conv["id"], tracked)
+        resp = await _send(
+            app_client,
+            owner,
+            ws["id"],
+            conv["id"],
+            attachment_file_ids=ids,
+            mentioned_user_ids=[mentioned_id],
+        )
+        _assert_error(resp, status, code)
+        assert await _snapshot(ws["id"], conv["id"], tracked) == before, label
+
+    # 11 distinct references -> 422, nothing stored (schema raw count).
+    before = await _snapshot(ws["id"], conv["id"], tracked)
+    resp = await _send(
+        app_client,
+        owner,
+        ws["id"],
+        conv["id"],
+        attachment_file_ids=[str(uuid.uuid4()) for _ in range(11)],
+        mentioned_user_ids=[mentioned_id],
+    )
+    _assert_error(resp, 422, "validation_error")
+    assert await _snapshot(ws["id"], conv["id"], tracked) == before
+
+    # PC-02: 11 submitted refs collapsing to 1 distinct -> still 422 (raw count).
+    resp = await _send(
+        app_client,
+        owner,
+        ws["id"],
+        conv["id"],
+        attachment_file_ids=[collapse_rec["id"]] * 11,
+        mentioned_user_ids=[mentioned_id],
+    )
+    _assert_error(resp, 422, "validation_error")
+    assert await _snapshot(ws["id"], conv["id"], tracked) == before
+
+    # ZIP remains an ordinary unowned generic file, still generically mintable.
+    mint = await _mint(app_client, owner, ws["id"], zip_rec["id"], json={})
+    assert mint.status_code == 200, mint.text
+
+    # Duplicate id twice in one send -> exactly one attachment/binding.
+    dup = (await _upload(app_client, owner, ws["id"])).json()
+    sent = await _send(
+        app_client,
+        owner,
+        ws["id"],
+        conv["id"],
+        attachment_file_ids=[dup["id"], dup["id"]],
+        mentioned_user_ids=[mentioned_id],
+    )
+    assert sent.status_code == 201, sent.text
+    assert [a["id"] for a in sent.json()["attachments"]] == [dup["id"]]
+    async with SessionFactory() as session:
+        row = await session.get(StoredFile, dup["id"])
+        assert (row.owner_type, row.owner_id) == ("message", sent.json()["id"])
+
+
+async def test_message_attachment_mint_matrix_participants(app_client, tmp_path, monkeypatch):
+    _patch_storage(monkeypatch, tmp_path)
+    owner, ws, _ = await _owner_and_ws(app_client, "mintmtx-owner@example.com")
+    member = await _add_member(app_client, owner, ws, "mintmtx-member@example.com", "editor")
+    outsider = await _add_member(app_client, owner, ws, "mintmtx-out@example.com", "editor")
+    conv = await _open_conv(app_client, owner, ws["id"], [await _me_id(app_client, member)])
+    record = (await _upload(app_client, owner, ws["id"])).json()
+    sent = await _send(app_client, owner, ws["id"], conv["id"], attachment_file_ids=[record["id"]])
+    assert sent.status_code == 201, sent.text
+
+    mint = await _mint(app_client, member, ws["id"], record["id"], json={})
+    assert mint.status_code == 200, mint.text
+    fetched = await app_client.get(mint.json()["url"])
+    assert fetched.content == PNG_BYTES
+
+    before = await _snapshot(ws["id"], conv["id"], [record["id"]])
+    resp = await _mint(app_client, outsider, ws["id"], record["id"], json={})
+    _assert_error(resp, 404, "stored_file_not_found")
+    assert await _snapshot(ws["id"], conv["id"], [record["id"]]) == before
+
+
+async def test_message_attachment_mint_no_file_read_and_pc01_intersection(
+    app_client, tmp_path, monkeypatch
+):
+    _patch_storage(monkeypatch, tmp_path)
+    owner, ws, _ = await _owner_and_ws(app_client, "pc01-owner@example.com")
+    perms = ["workspace:read", "message:read"]
+    participant = await _add_custom_member(
+        app_client, owner, ws, "pc01-participant@example.com", perms
+    )
+    non_participant_no_read = await _add_custom_member(
+        app_client, owner, ws, "pc01-nonparticipant@example.com", perms
+    )
+    non_participant_editor = await _add_member(
+        app_client, owner, ws, "pc01-editor-out@example.com", "editor"
+    )
+    conv = await _open_conv(app_client, owner, ws["id"], [await _me_id(app_client, participant)])
+    record = (await _upload(app_client, owner, ws["id"])).json()
+    sent = await _send(app_client, owner, ws["id"], conv["id"], attachment_file_ids=[record["id"]])
+    assert sent.status_code == 201, sent.text
+
+    # Participant without file:read: permission refusal, but metadata readable.
+    resp = await _mint(app_client, participant, ws["id"], record["id"], json={})
+    _assert_error(resp, 403, "permission_missing")
+    msgs = await _list_msgs(app_client, participant, ws["id"], conv["id"])
+    sent_msg = next(m for m in msgs if m["body"] == "see attachment")
+    assert sent_msg["attachments"] == [
+        {
+            "id": record["id"],
+            "size": record["size"],
+            "content_type": "image/png",
+            "sha256": record["sha256"],
+        }
+    ]
+
+    # PC-01: same-workspace non-participant WITHOUT file:read -> 403 (permission-first).
+    resp = await _mint(app_client, non_participant_no_read, ws["id"], record["id"], json={})
+    _assert_error(resp, 403, "permission_missing")
+    # Same-workspace non-participant WITH file:read -> 404 absent.
+    resp = await _mint(app_client, non_participant_editor, ws["id"], record["id"], json={})
+    _assert_error(resp, 404, "stored_file_not_found")
+
+
+async def test_message_attachment_mint_mentioned_and_removed_sender(
+    app_client, tmp_path, monkeypatch
+):
+    _patch_storage(monkeypatch, tmp_path)
+    owner, ws, owner_id = await _owner_and_ws(app_client, "removed-owner@example.com")
+    sender = await _add_member(app_client, owner, ws, "removed-sender@example.com", "editor")
+    keeper = await _add_member(app_client, owner, ws, "removed-keeper@example.com", "editor")
+    mentioned = await _add_member(app_client, owner, ws, "removed-mentioned@example.com", "editor")
+    sender_id = await _me_id(app_client, sender)
+    keeper_id = await _me_id(app_client, keeper)
+    mentioned_id = await _me_id(app_client, mentioned)
+    conv = await _open_conv(app_client, owner, ws["id"], [sender_id, keeper_id])
+
+    record = (await _upload(app_client, sender, ws["id"])).json()
+    sent = await _send(
+        app_client,
+        sender,
+        ws["id"],
+        conv["id"],
+        attachment_file_ids=[record["id"]],
+        mentioned_user_ids=[mentioned_id],
+    )
+    assert sent.status_code == 201, sent.text
+
+    # Mentioned-in user is a participant and mints.
+    mint = await _mint(app_client, mentioned, ws["id"], record["id"], json={})
+    assert mint.status_code == 200, mint.text
+    pre_removal_url = mint.json()["url"]
+
+    patch = await app_client.patch(
+        f"/api/v1/conversations/{conv['id']}/participants",
+        json={"participant_user_ids": [owner_id, keeper_id, mentioned_id]},
+        headers=ws_headers(owner, ws["id"]),
+    )
+    assert patch.status_code == 200, patch.text
+
+    before = await _snapshot(ws["id"], conv["id"], [record["id"]])
+    resp = await _mint(app_client, sender, ws["id"], record["id"], json={})
+    _assert_error(resp, 404, "stored_file_not_found")
+    assert await _snapshot(ws["id"], conv["id"], [record["id"]]) == before
+
+    fetched = await app_client.get(pre_removal_url)
+    assert fetched.status_code == 200, fetched.text
+    assert fetched.content == PNG_BYTES
+
+
+async def test_message_attachment_cross_workspace_list_and_mint_unchanged(
+    app_client, tmp_path, monkeypatch
+):
+    _patch_storage(monkeypatch, tmp_path)
+    owner, ws, _ = await _owner_and_ws(app_client, "xws-owner@example.com")
+    member = await _add_member(app_client, owner, ws, "xws-member@example.com", "editor")
+    conv = await _open_conv(app_client, owner, ws["id"], [await _me_id(app_client, member)])
+    record = (await _upload(app_client, owner, ws["id"])).json()
+    sent = await _send(app_client, owner, ws["id"], conv["id"], attachment_file_ids=[record["id"]])
+    assert sent.status_code == 201, sent.text
+
+    foreign = await register_user(app_client, "xws-foreign@example.com")
+    foreign_ws = await create_workspace(app_client, foreign, name="Foreign WS")
+
+    before = await _snapshot(ws["id"], conv["id"], [record["id"]])
+    listed = await app_client.get(
+        f"/api/v1/conversations/{conv['id']}/messages",
+        headers=ws_headers(foreign, foreign_ws["id"]),
+    )
+    assert listed.status_code == 404, listed.text
+    resp = await _mint(app_client, foreign, foreign_ws["id"], record["id"], json={})
+    _assert_error(resp, 404, "stored_file_not_found")
+    assert await _snapshot(ws["id"], conv["id"], [record["id"]]) == before
+    assert await _file_count(ws["id"]) == 1
+    ok = await _mint(app_client, owner, ws["id"], record["id"], json={})
+    assert ok.status_code == 200, ok.text
+
+
+async def test_message_attachment_read_model_order_and_unreferenced(
+    app_client, tmp_path, monkeypatch
+):
+    from sqlalchemy import update as sa_update
+
+    from src.services.stored_files import StoredFileService
+    from src.storage.factory import build_storage
+
+    _patch_storage(monkeypatch, tmp_path)
+    owner, ws, owner_id = await _owner_and_ws(app_client, "read-owner@example.com")
+    member = await _add_member(app_client, owner, ws, "read-member@example.com", "editor")
+    conv = await _open_conv(app_client, owner, ws["id"], [await _me_id(app_client, member)])
+    rec_a = (await _upload(app_client, owner, ws["id"])).json()
+    rec_b = (await _upload(app_client, owner, ws["id"], PDF_BYTES, ctype="application/pdf")).json()
+    stamp = datetime(2026, 1, 1, tzinfo=UTC)
+    async with SessionFactory() as session:
+        await session.execute(
+            sa_update(StoredFile).where(StoredFile.id == rec_a["id"]).values(created_at=stamp)
+        )
+        await session.execute(
+            sa_update(StoredFile)
+            .where(StoredFile.id == rec_b["id"])
+            .values(created_at=stamp + timedelta(days=1))
+        )
+        await session.commit()
+
+    # Reference order is reversed vs upload order; reads order by (created_at, id).
+    sent = await _send(
+        app_client,
+        owner,
+        ws["id"],
+        conv["id"],
+        attachment_file_ids=[rec_b["id"], rec_a["id"]],
+    )
+    assert sent.status_code == 201, sent.text
+    assert [a["id"] for a in sent.json()["attachments"]] == [rec_a["id"], rec_b["id"]]
+    for entry in sent.json()["attachments"]:
+        assert set(entry) == {"id", "size", "content_type", "sha256"}
+
+    text_only = await _send(app_client, owner, ws["id"], conv["id"], body="plain")
+    assert text_only.status_code == 201, text_only.text
+    assert text_only.json()["attachments"] == []
+
+    unref = (await _upload(app_client, owner, ws["id"])).json()
+    async with SessionFactory() as session:
+        svc = StoredFileService(session, None, build_storage())
+        pending = await svc.register_file(
+            workspace_id=ws["id"], key=f"{ws['id']}/read-pending.png", actor_user_id=owner_id
+        )
+        pending_bound = await svc.register_file(
+            workspace_id=ws["id"],
+            key=f"{ws['id']}/read-pending-bound.png",
+            actor_user_id=owner_id,
+            owner_type="message",
+            owner_id=sent.json()["id"],
+        )
+
+    msgs = await _list_msgs(app_client, member, ws["id"], conv["id"])
+    all_ids = [a["id"] for m in msgs for a in m["attachments"]]
+    assert unref["id"] not in all_ids
+    assert pending.id not in all_ids
+    assert pending_bound.id not in all_ids
+    again = await _list_msgs(app_client, member, ws["id"], conv["id"])
+    assert [a["id"] for m in again for a in m["attachments"]] == all_ids
+
+    mint = await _mint(app_client, owner, ws["id"], unref["id"], json={})
+    assert mint.status_code == 200, mint.text
+    resp = await _mint(app_client, owner, ws["id"], pending_bound.id, json={})
+    _assert_error(resp, 404, "stored_file_not_found")
+    async with SessionFactory() as session:
+        row = await session.get(StoredFile, unref["id"])
+        assert (row.owner_type, row.owner_id) == (None, None)
+
+
 async def test_adapter_put_failure_is_503_no_ready_record(app_client, tmp_path, monkeypatch):
     from src.storage.base import StorageUnavailable
     from src.storage.memory import MemoryStorageAdapter
