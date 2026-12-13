@@ -127,11 +127,10 @@ function SidebarNav() {
     const actual = new URLSearchParams(location.search);
     if (!toQuery) {
       // The plain Inbox entry owns /inbox itself: ?tab=support belongs to
-      // the Support entry, so Inbox is active only with no tab or the
-      // messages tab (R2).
+      // the Support entry. Any other tab (notifications, or an unknown
+      // value that InboxPage rolls back to Messages) keeps Inbox active (N1).
       if (toPath !== "/inbox") return true;
-      const tab = actual.get("tab");
-      return tab === null || tab === "messages";
+      return actual.get("tab") !== "support";
     }
     return [...new URLSearchParams(toQuery)].every(([name, value]) => actual.get(name) === value);
   };
