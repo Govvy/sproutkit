@@ -119,6 +119,43 @@ test("a hook result with query and fragment is kept (AC-7)", async () => {
   );
 });
 
+test("a root hook result with query or fragment resolves to the default home (AC-7, R1)", async () => {
+  for (const value of ["/?x=1", "/#y", "/?x=1#y"]) {
+    assert.equal(await resolvePostAuthLanding(() => value), "/", value);
+    assert.equal(
+      await resolveAfterAuthRedirect({ hook: () => value }),
+      "/",
+      value,
+    );
+  }
+});
+
+test("home route shows the dashboard for root hook results with query or fragment (AC-8, R1)", async () => {
+  for (const value of ["/?x=1", "/#y"]) {
+    assert.deepEqual(
+      await resolveHomeRoute({ workspaceCount: 1, hook: () => value }),
+      { type: "dashboard" },
+      value,
+    );
+  }
+  assert.deepEqual(
+    await resolveHomeRoute({
+      workspaceCount: 1,
+      hook: () => "/things?x=1#y",
+    }),
+    { type: "navigate", to: "/things?x=1#y" },
+  );
+});
+
+test("a recorded root destination with query is kept as recorded (AC-4)", async () => {
+  const { hook, calls } = spyHook("/things");
+  assert.equal(
+    await resolveAfterAuthRedirect({ recordedDest: "/?x=1", hook }),
+    "/?x=1",
+  );
+  assert.equal(calls(), 0);
+});
+
 test("home route navigates to the hook path for a workspace user (AC-8)", async () => {
   assert.deepEqual(
     await resolveHomeRoute({ workspaceCount: 1, hook: () => "/things" }),
