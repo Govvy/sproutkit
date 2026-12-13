@@ -21,4 +21,4 @@ Spec: `specs/1864-sso-nonce-state-cookie/spec.md`. Plan: `specs/1864-sso-nonce-s
 
 - [x] T010 [AC-8] repo root — coverage re-check: `grep -rn "STATE_TTL_HINT +" apps/api/tests apps/api/src` shows only intentional invariant-test seeds lacking the new keys; targeted run `cd apps/api && uv run --extra dev pytest tests/test_oauth.py tests/test_oauth_provider.py tests/test_auth_cookie.py -q` green
 - [x] T011 [smoke] apps/api/tests/test_oauth.py — smoke: the extended authorize test exercises the live authorize 302 carrying `nonce=` and the `oauth_state` cookie end to end
-- [ ] T012 [quality gate] repo root — `make api-lint` and `make api-test` green (Makefile :195/:198, mirrored in CI)
+- [x] T012 [quality gate] repo root — `make api-lint` and `make api-test` green (Makefile :195/:198, mirrored in CI)
