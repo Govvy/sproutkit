@@ -186,11 +186,14 @@ Source: ARCHITECTURE.md §4 and §9, `apps/api/src/api/deps.py`, `apps/api/src/c
 - **CONV-AUTH-04** Every authenticated page is a route inside the `/` layout wrapped in
   `<Authenticated fallback={<ToLogin />}>` in `apps/web/src/App.tsx`. Routes outside it are the
   public set: `/login`, `/register`, `/forgot-password`, `/reset-password`,
-  `/invitations/accept`, `/oauth/callback`, `/verify-email`. A route that reads the active
-  workspace sits inside `<RequireWorkspace />`.
+  `/invitations/accept`, `/oauth/callback`, `/verify-email`, and project-declared routes whose
+  `access` is `"public"` (mapped in `App.tsx` from `projectRoutes` with normalized access
+  `"public"`, at their absolute paths). A route that reads the active workspace sits inside
+  `<RequireWorkspace />`.
   Why: one guard for sign-in; the workspace-free routes stay reachable with no workspace.
   Check: `grep -c "<Authenticated" apps/web/src/App.tsx` prints `3` (the `/` layout, `/login`,
-  `/register`); read: a new route outside the `/` layout is in the public set above.
+  `/register`); read: a new route outside the `/` layout is either one of the seven enumerated
+  paths above or mapped from `projectRoutes` with normalized access `"public"`.
 - **CONV-AUTH-05** UI is gated with `useCan`, `<CanAccess>` or the ACL-aware `CreateButton`.
   `accessControlProvider` maps (resource, action) to a backend permission string in
   `PERMISSION_MAP` (`apps/web/src/providers/accessControlProvider.ts`). A new resource that
