@@ -128,6 +128,14 @@ test.describe("zero workspaces on a workspace-scoped route", () => {
     await expect(page.getByRole("link", { name: "Create workspace" })).toHaveCount(0);
   });
 
+  test("a locked-out user opening /workspaces/create lands on /", async ({ page }) => {
+    await mockApi(page, { signedIn: true, identity: lockedOut });
+    await page.goto("/workspaces/create");
+    await path(page).toBe("/");
+    await expect(page.getByRole("button", { name: "Create workspace" })).toHaveCount(0);
+    await expect(page.getByRole("link", { name: "Create workspace" })).toHaveCount(0);
+  });
+
   // The next four fail if the guard is over-broad: these routes carry no
   // workspace data and the CTA has to reach /workspaces/create.
   test("/workspaces/create — the CTA target — stays reachable", async ({ page }) => {
