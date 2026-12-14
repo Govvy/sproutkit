@@ -300,6 +300,7 @@ async def test_role_changed_body_never_names_an_unknown_role():
     from src.events.bus import EventMetadata
     from src.events.subjects import Subjects
     from src.workflows import build_workflows
+    from tests.bus_doubles import RecordingBus
 
     class _CaptureRegistry:
         def __init__(self) -> None:
@@ -309,25 +310,56 @@ async def test_role_changed_body_never_names_an_unknown_role():
             self.handlers[subject] = handler
 
     registry = _CaptureRegistry()
-    build_workflows(registry, None, None)
+    bus = RecordingBus()
+    build_workflows(registry, bus, None)
     handler = registry.handlers[Subjects.WORKSPACE_MEMBER_ROLE_CHANGED]
+    delivery = registry.handlers[Subjects.NOTIFICATIONS_REQUESTED]
 
     async def _emit(*, self_change: bool = False, **roles) -> str:
         # A fresh user per case: two rows created in the same tick have no
         # reliable created_at order.
         user_id = str(uuid.uuid4())
+        workspace_id = str(uuid.uuid4())
+        event_id = f"evt-{user_id}"
         await handler(
             {
-                "workspace_id": str(uuid.uuid4()),
+                "workspace_id": workspace_id,
                 "workspace_name": "Acme Corp",
                 "user_id": user_id,
                 "changed_by_user_id": user_id if self_change else str(uuid.uuid4()),
                 "changed_by_name": "Test U.",
                 **roles,
             },
-            EventMetadata(subject=Subjects.WORKSPACE_MEMBER_ROLE_CHANGED),
+            EventMetadata(
+                subject=Subjects.WORKSPACE_MEMBER_ROLE_CHANGED,
+                event_id=event_id,
+                correlation_id="corr-role",
+            ),
         )
-        return (await _latest_role_change(user_id)).body
+        # PC-02: the handler only publishes now; assert the captured request,
+        # then feed it to delivery and assert the stored row.
+        payload, correlation, _t = bus.by_subject(Subjects.NOTIFICATIONS_REQUESTED)[-1]
+        assert correlation == "corr-role"
+        assert payload["user_ids"] == [user_id]
+        assert payload["workspace_id"] == workspace_id
+        assert payload["type"] == "member_role_changed"
+        assert payload["title"] == "Your role changed in Acme Corp"
+        assert payload["source_event_id"] == event_id
+        assert payload["metadata"]["from_role"] == roles.get("from_role")
+        assert payload["metadata"]["to_role"] == roles.get("to_role")
+        assert payload["metadata"]["changed_by"] == "Test U."
+        assert payload["metadata"]["workspace_id"] == workspace_id
+        await delivery(
+            payload,
+            EventMetadata(
+                subject=Subjects.NOTIFICATIONS_REQUESTED,
+                event_id=event_id,
+                correlation_id="corr-role",
+            ),
+        )
+        row = await _latest_role_change(user_id)
+        assert row.body == payload["body"]
+        return row.body
 
     # A null from_role has no role name to print: say there was one.
     assert await _emit(from_role=None, to_role="owner") == (
@@ -367,6 +399,7 @@ async def test_role_changed_transfer_comes_from_the_reason_not_the_role_name():
     from src.events.bus import EventMetadata
     from src.events.subjects import Subjects
     from src.workflows import build_workflows
+    from tests.bus_doubles import RecordingBus
 
     class _CaptureRegistry:
         def __init__(self) -> None:
@@ -376,23 +409,51 @@ async def test_role_changed_transfer_comes_from_the_reason_not_the_role_name():
             self.handlers[subject] = handler
 
     registry = _CaptureRegistry()
-    build_workflows(registry, None, None)
+    bus = RecordingBus()
+    build_workflows(registry, bus, None)
     handler = registry.handlers[Subjects.WORKSPACE_MEMBER_ROLE_CHANGED]
+    delivery = registry.handlers[Subjects.NOTIFICATIONS_REQUESTED]
 
     async def _emit(**roles) -> str:
         user_id = str(uuid.uuid4())
+        workspace_id = str(uuid.uuid4())
+        event_id = f"evt-{user_id}"
         await handler(
             {
-                "workspace_id": str(uuid.uuid4()),
+                "workspace_id": workspace_id,
                 "workspace_name": "Acme Corp",
                 "user_id": user_id,
                 "changed_by_user_id": user_id,
                 "changed_by_name": "Test U.",
                 **roles,
             },
-            EventMetadata(subject=Subjects.WORKSPACE_MEMBER_ROLE_CHANGED),
+            EventMetadata(
+                subject=Subjects.WORKSPACE_MEMBER_ROLE_CHANGED,
+                event_id=event_id,
+                correlation_id="corr-role-2",
+            ),
         )
-        return (await _latest_role_change(user_id)).body
+        payload, correlation, _t = bus.by_subject(Subjects.NOTIFICATIONS_REQUESTED)[-1]
+        assert correlation == "corr-role-2"
+        assert payload["user_ids"] == [user_id]
+        assert payload["workspace_id"] == workspace_id
+        assert payload["type"] == "member_role_changed"
+        assert payload["title"] == "Your role changed in Acme Corp"
+        assert payload["source_event_id"] == event_id
+        assert payload["metadata"]["from_role"] == roles.get("from_role")
+        assert payload["metadata"]["to_role"] == roles.get("to_role")
+        assert payload["metadata"]["changed_by"] == "Test U."
+        await delivery(
+            payload,
+            EventMetadata(
+                subject=Subjects.NOTIFICATIONS_REQUESTED,
+                event_id=event_id,
+                correlation_id="corr-role-2",
+            ),
+        )
+        row = await _latest_role_change(user_id)
+        assert row.body == payload["body"]
+        return row.body
 
     # A workspace whose owner row is named `Owner` transfers like any other:
     # the reason decides, the name does not.

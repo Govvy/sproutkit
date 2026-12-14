@@ -32,6 +32,9 @@ STREAM_SUBJECTS = [
     f"{Subjects.AUDIT}.>",
     f"{Subjects.JOBS}.>",
     f"{Subjects.CONVERSATIONS}.>",
+    # Exact subject, not `notifications.>`: a wildcard would also capture the
+    # transient core-published `notifications.created` fan-out into the stream.
+    Subjects.NOTIFICATIONS_REQUESTED,
 ]
 MAX_DELIVER = 10
 ACK_WAIT_SECONDS = 30.0
