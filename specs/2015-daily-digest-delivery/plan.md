@@ -4,6 +4,11 @@ Spec: `specs/2015-daily-digest-delivery/spec.md` (Clarified, AC-1..AC-12, FR-001
 Base: `e586bbb` on `auto/2015` (spec commit, based on `origin/dev` `8f2fdf8`, which includes
 merged #2012/#2014).
 Area: `area:api-events` (`.agents/areas/api-events.md` read; area context present, not missing).
+Conventions touched/deviated: `CONV-EVT-01` (deviated by the direct call, decisions 1/8;
+deviation recorded per decision 8, tasks T012/T013).
+Revise round 2 (plan-check F1/F2): deviation-record tasks added. D-ID D-13 verified next-free
+against `origin/dev` `7828fdb` at revise time (DECISIONS tail ends at D-12, header range
+`D-07 to D-12`); the builder re-checks the next free D-ID on rebased dev at build time.
 
 ## Approach
 
@@ -103,7 +108,7 @@ Area: `area:api-events` (`.agents/areas/api-events.md` read; area context presen
    programming errors in the send path as silent per-user skips, contradicting FR-008's
    "unexpected exception … MUST propagate". This interpretation — "send reports failure"
    means returns `False`; a raising send is an unexpected exception that aborts, as today —
-   is flagged in Risks for plan-check confirmation.
+   is flagged in Risks; plan-check round 1 adjudicated this reading confirmed (no finding).
 6. **Placement: new method immediately after `_deliver_one`, before `list_for_user`
    (`services/notifications.py:409-411`).** All delivery entry points sit together
    (`deliver_requested` `:257`, `_deliver_one` `:314`), and the insertion is disjoint from
@@ -161,14 +166,28 @@ Area: `area:api-events` (`.agents/areas/api-events.md` read; area context presen
      (class def), `models/__init__.py` (re-export). `send_email` calls appear only in
      `services/notifications.py:386`, `jobs/builtin.py:193` (removed), `workflows/__init__.py:292`,
      `api/routes/auth.py:76,241`, plus the definition `email/factory.py:44`.
-8. **Docs: one paragraph in `docs/ARCHITECTURE.md` (AC-12, FR-011).** The claim to correct is
-   at `docs/ARCHITECTURE.md:145-154` ("Domain services notify users only through
-   `notifications.requested` …"). Append the digest exception there: the scheduled daily
-   digest job invokes `NotificationService.send_daily_digests` directly with the job session;
-   it publishes no `notifications.requested` request and creates no notification row. The
+8. **Docs: the ARCHITECTURE exception plus the CONV-EVT-01 deviation record (AC-12, FR-011).**
+   Three records, because `CONVENTIONS.md:8-10` makes that file prevail over
+   `ARCHITECTURE.md` on rules, `:22-24` requires a DECISIONS entry naming the rule ID and
+   reason for any rule-breaking change ("Without the entry the change is not mergeable";
+   changing DECISIONS.md needs the maintainer, ADMISSION §5 item 1), and `:355-356` requires
+   a DECISIONS entry to add a Known deviation:
+   (a) `docs/ARCHITECTURE.md:145-154` ("Domain services notify users only through
+   `notifications.requested` …"): append the digest exception — the scheduled daily digest
+   job invokes `NotificationService.send_daily_digests` directly with the job session; it
+   publishes no `notifications.requested` request and creates no notification row. The
    event-contract table row for `notifications.requested` (`docs/ARCHITECTURE.md:202`)
-   describes that subject itself and stays accurate — no edit. `CONV-EVT-01`
-   (`docs/architecture/CONVENTIONS.md:38-44`) is in tension with a direct call; see Risks.
+   describes that subject itself and stays accurate — no edit.
+   (b) `docs/product/DECISIONS.md` entry D-13 (next free ID; inserted after D-12, before
+   `## Open — not decided`), in the D-10/D-12 format (`**Accepted:** pending — accepted when
+   the maintainer merges the PR that adds it`, Decision, Means citing the Known-deviations
+   row): the direct invocation deviates from `CONV-EVT-01` (`CONVENTIONS.md:38-44`) because
+   publishing per recipient would create a notification row, require a workspace and
+   resolve per-type channels (spec Clarifications Q1), while the digest is a global, no-row
+   aggregate owned by delivery code and invoked directly by the job; no row is created. The
+   header status range (`DECISIONS.md:7`) is extended `D-07 to D-12` → `D-07 to D-13`.
+   (c) A Known-deviations row under `CONV-EVT-01` in `CONVENTIONS.md` citing D-13 (tasks
+   T012/T013; T011 stays as (a)). See Risks for the maintainer gate and PR-body requirement.
 
 ## Files confirmed
 
@@ -230,6 +249,13 @@ All confirmed with `ls`/`grep`/read or an AST inventory script at `e586bbb`:
   `docs/architecture/CONVENTIONS.md:38-44` (`CONV-EVT-01`), no digest mention anywhere in
   `CONVENTIONS.md`. `.agents/areas/api-events.md` covers `jobs/**`, `services/notifications.py`,
   `email/**`, `workflows/**`.
+- Deviation-record targets (verified on `origin/dev` `7828fdb` at revise time):
+  `docs/product/DECISIONS.md` D-10 (`:160-172`) and D-12 (`:193-206`) precedent entries
+  (Accepted pending / Decision / Means, Means citing the Known-deviations row); header
+  status range `:7` reads `D-07 to D-12` (tail is D-12; `## Open — not decided` at `:210`);
+  `docs/architecture/CONVENTIONS.md` Known deviations table `:353-368` (row format
+  `| Rule | Deviation |`; CONV-EVT-02 row `:360` is the EVT-area precedent; no CONV-EVT-01
+  row today); deviation requirement `:22-24`; new-deviation requirement `:355-356`.
 
 ## Data and contract changes
 
@@ -293,7 +319,10 @@ direct-handler `JobContext` pattern, and keep patching `src.email.factory.send_e
   reference in an unlisted module → offender naming that rel path and line; (b) `send_email`
   call in an unlisted function → offender; (c) `email_factory.send_email` attribute call
   outside `_send_verification`/`forgot_password` → offender; (d) `send_email` call inside a
-  synthetic `on_invitation_created` in `workflows/__init__.py` source → no offender.
+  synthetic `on_invitation_created` in `workflows/__init__.py` source → no offender; (e) aliased
+  import binding in an unlisted module/function — `from src.email.factory import send_email as
+  mail` (and the aliased `NotificationPreference` import form) → offender naming that rel path
+  and line (pins the import-binding detector branch claimed in decision 7).
 - **AC-11 (regression):** existing digest/preference suites pass unchanged in patch targets;
   run `test_notification_preferences.py`, `test_notifications_requested.py`,
   `test_conversation_message_durable.py`, `test_conversation_message_live.py` (the #2014
@@ -304,19 +333,26 @@ direct-handler `JobContext` pattern, and keep patching `src.email.factory.send_e
 
 ## Risks
 
-- **Failure-split interpretation (confirm at plan-check).** FR-008/AC-5 say a failed send
-  (reports failure) is isolated and an unexpected exception *outside the send* aborts. The
-  plan reads "reports failure" as `send_email` returning `False` (its only failure mode,
-  `email/factory.py:50-55`) and adds no try/except, so a *raising* send also aborts — today's
-  behaviour. If the intended reading is `_deliver_one`-style isolation of a raising send
-  (`services/notifications.py:385-398`), the change is one try/except in the new method and
-  the abort test's injection point moves to `token_for`. Production behaviour is identical
-  either way (real factory never raises); only fake/test behaviour differs.
-- **CONV-EVT-01 tension.** `docs/architecture/CONVENTIONS.md:38-44` requires side effects to
-  be requested by publishing an event. The spec's Clarifications Q1 explicitly chose the
-  direct call and FR-011 requires only the `docs/ARCHITECTURE.md` exception wording. No
-  `DECISIONS.md` entry is tasked (spec does not ask for one); if plan-check wants the
-  deviation recorded there, that is a spec-level addition, not a silent plan change.
+- **Failure-split interpretation (confirmed by plan-check round 1, no finding).** FR-008/AC-5
+  say a failed send (reports failure) is isolated and an unexpected exception *outside the
+  send* aborts. The plan reads "reports failure" as `send_email` returning `False` (its only
+  failure mode, `email/factory.py:50-55`) and adds no try/except, so a *raising* send also
+  aborts — today's behaviour. If the intended reading is `_deliver_one`-style isolation of a
+  raising send (`services/notifications.py:385-398`), the change is one try/except in the new
+  method and the abort test's injection point moves to `token_for`. Production behaviour is
+  identical either way (real factory never raises); only fake/test behaviour differs.
+- **CONV-EVT-01 deviation, recorded and maintainer-gated.**
+  `docs/architecture/CONVENTIONS.md:38-44` requires side effects to be requested by publishing
+  an event; the job instead calls `NotificationService.send_daily_digests` directly (spec
+  Clarifications Q1, decision 1). The
+  deviation record is tasked, not left to the spec decision alone: DECISIONS entry D-13 (T012,
+  D-10/D-12 format, header range extended) plus a Known-deviations row under `CONV-EVT-01`
+  (T013), keeping the `docs/ARCHITECTURE.md` exception (T011, FR-011). Per
+  `CONVENTIONS.md:22-24` the change is not mergeable without the entry, and changing
+  `DECISIONS.md` needs the maintainer (ADMISSION §5 item 1): the PR body Conventions section
+  must name the `CONV-EVT-01` deviation and D-13, and merge of that part is maintainer-gated.
+  D-13 is the next free ID verified at revise time against `origin/dev` `7828fdb` (tail D-12);
+  the builder re-checks on rebased dev.
 - **Token-commit point.** `token_for` commits unconditionally (`services/notifications.py:642`),
   as `_digest_unsub_url` did (`jobs/builtin.py:127`). Mid-loop commits expire ORM objects;
   the moved code is safe because user ids and per-user item lists are materialised lists
