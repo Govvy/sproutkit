@@ -14,6 +14,7 @@ Conventions:
 - All routes live under `/api/v1`; responses carry `X-API-Version` (`docs/API_VERSIONING.md`).
 - New permission strings are added in `core/permissions.py`; the web `PERMISSION_MAP` in `apps/web/src/providers/accessControlProvider.ts` mirrors them.
 - Environment variables are declared in `settings.py` and `.env.example`.
+- SSO provider guides and the configuration reference are in `docs/auth/**` (owned by `area:docs-agents`); `.env.example` comments there must agree with those documents.
 
 Pitfalls:
 - `deps.py` and `settings.py` are imported by many modules; changes affect all routers.
