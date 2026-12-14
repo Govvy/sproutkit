@@ -1,7 +1,7 @@
 import { expect, type Page } from "playwright/test";
 
 import { test } from "./fixtures";
-import { ACCESS_TOKEN, mockApi } from "./mock-api";
+import { ACCESS_TOKEN, IDENTITY, mockApi } from "./mock-api";
 
 /**
  * The request that starts a sign-in must not carry the outgoing session's
@@ -107,5 +107,114 @@ test.describe("sign-in credential requests", () => {
     // The code is single-use: a second POST would race the first and report an
     // expired code, so exactly one exchange must leave the callback page.
     expect(authRequests.filter((r) => r.path === "/api/v1/auth/oauth/token")).toHaveLength(1);
+  });
+});
+
+/**
+ * Cold-load variants (#1913, PC-1/PC-2): the credential-POST tests above cover
+ * sign-in paths, where resetSessionState clears the outgoing selection. A
+ * cold load has no such reset: the interceptor's store fallback and the
+ * workspace context's auto-select read localStorage directly, so a previous
+ * session's selection reaches the wire on workspace-free pages too.
+ */
+const STALE_WORKSPACE = "ws-outgoing";
+
+function seedSelection(
+  page: Page,
+  { userId, workspaceId, identityWorkspaces }: {
+    userId: string;
+    workspaceId: string;
+    identityWorkspaces: { id: string; name: string; slug: string; role: string }[];
+  },
+) {
+  return page.addInitScript(
+    ({ userId, workspaceId, identityWorkspaces }) => {
+      window.localStorage.setItem(
+        "tf_identity",
+        JSON.stringify({ id: userId, email: "previous@example.com", workspaces: identityWorkspaces }),
+      );
+      window.localStorage.setItem(`tf_workspace_id:${userId}`, workspaceId);
+    },
+    { userId, workspaceId, identityWorkspaces },
+  );
+}
+
+function recordApiRequests(page: Page) {
+  const requests: { path: string; workspace: string | undefined }[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname.startsWith("/api/v1/")) {
+      requests.push({ path: url.pathname, workspace: request.headers()["x-workspace-id"] });
+    }
+  });
+  return requests;
+}
+
+test.describe("cold-load workspace header", () => {
+  test("AC-9: a signed-in no-workspace user on the user page sends no stale header", async ({
+    page,
+  }) => {
+    const noWorkspaces = { ...IDENTITY, workspaces: [], single_workspace: false };
+    await mockApi(page, { signedIn: true, identity: noWorkspaces });
+    await seedSelection(page, {
+      userId: IDENTITY.id,
+      workspaceId: STALE_WORKSPACE,
+      identityWorkspaces: [],
+    });
+    const requests = recordApiRequests(page);
+
+    await page.goto("/project-demo-user");
+    await expect(page.getByRole("heading", { name: "Project Demo User Page" })).toBeVisible();
+
+    // /auth/me is the named request the settled identity load sends.
+    await expect
+      .poll(() => requests.filter((r) => r.path === "/api/v1/auth/me").length)
+      .toBeGreaterThanOrEqual(1);
+    expect(requests.filter((r) => r.workspace === STALE_WORKSPACE)).toEqual([]);
+  });
+
+  test("AC-10 (PC-1): a signed-out visitor on the public page sends no header even when the cached identity lists the stale workspace", async ({
+    page,
+  }) => {
+    await mockApi(page, { signedIn: false });
+    await seedSelection(page, {
+      userId: OUTGOING_USER,
+      workspaceId: STALE_WORKSPACE,
+      identityWorkspaces: [
+        { id: STALE_WORKSPACE, name: "Outgoing Corp", slug: "outgoing-corp", role: "owner" },
+      ],
+    });
+    const requests = recordApiRequests(page);
+
+    await page.goto("/project-demo-public");
+    await expect(page.getByRole("heading", { name: "Project Demo Public Page" })).toBeVisible();
+
+    // The public demo loads /auth/config (useAuthConfig): the named request
+    // that proves whether the stale selection reached the wire.
+    await expect
+      .poll(() => requests.filter((r) => r.path === "/api/v1/auth/config").length)
+      .toBeGreaterThanOrEqual(1);
+    expect(requests.filter((r) => r.workspace !== undefined)).toEqual([]);
+  });
+
+  test("PC-2: a seeded valid selection still sends the workspace header on cold load", async ({
+    page,
+  }) => {
+    await mockApi(page, { signedIn: true });
+    await seedSelection(page, {
+      userId: IDENTITY.id,
+      workspaceId: "ws-1",
+      identityWorkspaces: [{ id: "ws-1", name: "Acme Corp", slug: "acme-corp", role: "owner" }],
+    });
+    const requests = recordApiRequests(page);
+
+    await page.goto("/project-demo-user");
+    await expect(page.getByRole("heading", { name: "Project Demo User Page" })).toBeVisible();
+
+    await expect
+      .poll(() =>
+        requests.some((r) => r.path === "/api/v1/auth/me" && r.workspace === "ws-1"),
+      )
+      .toBe(true);
   });
 });
