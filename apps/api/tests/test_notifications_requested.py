@@ -403,6 +403,147 @@ async def test_redelivery_delivers_not_yet_delivered_recipients():
     assert await _count(second_id) == 1
 
 
+# --- #2014 conversation_message: no-immediate-email delivery rule (T001/T002) --
+
+CONV = "conversation_message"
+
+
+def _conv_payload(user_ids, **overrides) -> dict:
+    return _payload(type=CONV, user_ids=user_ids, **overrides)
+
+
+async def test_conversation_message_channel_matrix(app_client, monkeypatch):
+    sent: list = []
+
+    async def _send(msg):
+        sent.append(msg)
+        return True
+
+    monkeypatch.setattr(factory, "send_email", _send)
+    tokens = await register_user(app_client, "conv-email2014@example.com")
+    me = await _me(app_client, tokens)
+    sent.clear()
+    off_id, inapp_id, nopref_id = (str(uuid.uuid4()) for _ in range(3))
+    await _set_channel(off_id, "off", type=CONV)
+    await _set_channel(inapp_id, "in-app", type=CONV)
+    await _set_channel(me["id"], "email", type=CONV)
+    bus = await _deliver(_conv_payload([off_id, inapp_id, nopref_id, me["id"]]))
+    assert await _rows(off_id, CONV) == []
+    assert await _count(inapp_id, CONV) == 1
+    assert await _count(nopref_id, CONV) == 1
+    assert await _count(me["id"], CONV) == 1
+    assert sent == []
+    assert bus.audit() == []
+
+
+async def test_conversation_message_email_missing_user_keeps_row_no_audit():
+    ghost = str(uuid.uuid4())
+    await _set_channel(ghost, "email", type=CONV)
+    bus = await _deliver(_conv_payload([ghost]))
+    assert await _count(ghost, CONV) == 1
+    assert bus.audit() == []
+
+
+async def test_conversation_message_email_no_address_keeps_row_no_audit(app_client):
+    tokens = await register_user(app_client, "conv-noaddr2014@example.com")
+    me = await _me(app_client, tokens)
+    async with SessionFactory() as session:
+        user = await session.get(User, me["id"])
+        user.email = ""
+        await session.commit()
+    await _set_channel(me["id"], "email", type=CONV)
+    bus = await _deliver(_conv_payload([me["id"]]))
+    assert await _count(me["id"], CONV) == 1
+    assert bus.audit() == []
+
+
+async def test_conversation_message_existing_row_redelivery_no_email_or_audit(
+    app_client, monkeypatch
+):
+    sent: list = []
+
+    async def _send(msg):
+        sent.append(msg)
+        return True
+
+    monkeypatch.setattr(factory, "send_email", _send)
+    tokens = await register_user(app_client, "conv-redeliver2014@example.com")
+    me = await _me(app_client, tokens)
+    await _set_channel(me["id"], "email", type=CONV)
+    sent.clear()
+    bus = RecordingBus()
+    payload = _conv_payload([me["id"]])
+    await _deliver(payload, bus=bus)
+    await _deliver(payload, bus=bus)
+    assert await _count(me["id"], CONV) == 1
+    assert sent == []
+    assert bus.audit() == []
+
+
+async def test_conversation_message_existing_row_missing_and_no_address_no_audit(app_client):
+    ghost = str(uuid.uuid4())
+    await _set_channel(ghost, "email", type=CONV)
+    tokens = await register_user(app_client, "conv-redeliver-noaddr@example.com")
+    me = await _me(app_client, tokens)
+    async with SessionFactory() as session:
+        user = await session.get(User, me["id"])
+        user.email = ""
+        await session.commit()
+    await _set_channel(me["id"], "email", type=CONV)
+    bus = RecordingBus()
+    payload = _conv_payload([ghost, me["id"]])
+    await _deliver(payload, bus=bus)
+    await _deliver(payload, bus=bus)
+    assert await _count(ghost, CONV) == 1
+    assert await _count(me["id"], CONV) == 1
+    assert bus.audit() == []
+
+
+async def test_conversation_message_channel_change_to_email_between_attempts_no_email(
+    app_client, monkeypatch
+):
+    sent: list = []
+
+    async def _send(msg):
+        sent.append(msg)
+        return True
+
+    monkeypatch.setattr(factory, "send_email", _send)
+    tokens = await register_user(app_client, "conv-channelchange@example.com")
+    me = await _me(app_client, tokens)
+    await _set_channel(me["id"], "in-app", type=CONV)
+    bus = RecordingBus()
+    payload = _conv_payload([me["id"]])
+    await _deliver(payload, bus=bus)
+    await _set_channel(me["id"], "email", type=CONV)
+    sent.clear()
+    await _deliver(payload, bus=bus)
+    assert await _count(me["id"], CONV) == 1
+    assert sent == []
+    assert bus.audit() == []
+
+
+async def test_conversation_message_off_then_email_creates_row_no_email_or_audit(monkeypatch):
+    sent: list = []
+
+    async def _send(msg):
+        sent.append(msg)
+        return True
+
+    monkeypatch.setattr(factory, "send_email", _send)
+    user_id = str(uuid.uuid4())
+    await _set_channel(user_id, "off", type=CONV)
+    bus = RecordingBus()
+    payload = _conv_payload([user_id])
+    await _deliver(payload, bus=bus)
+    assert await _rows(user_id, CONV) == []
+    await _set_channel(user_id, "email", type=CONV)
+    await _deliver(payload, bus=bus)
+    assert await _count(user_id, CONV) == 1
+    assert sent == []
+    assert bus.audit() == []
+
+
 # --- AC-9 concurrent duplicates, single process (T004) -----------------------
 
 
@@ -813,6 +954,37 @@ def test_guard_member_handlers_do_not_create_resolve_or_send():
                     )
                 if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
                     assert sub.func.id not in {"send_email"}, node.name
+    # #2014 (F2): the conversation handler must have no session at all after
+    # migration — no preference read, no direct write, no delivery access.
+    source = (SRC / "workflows/__init__.py").read_text()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "on_conversation_message":
+            segment = ast.get_source_segment(source, node) or ""
+            for name in ("NotificationPreference", "SessionFactory"):
+                assert name not in segment, f"on_conversation_message references {name}"
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+                    assert sub.func.attr not in {
+                        "create",
+                        "create_many",
+                        "resolve_channel",
+                        "send_email",
+                    }, f"on_conversation_message calls .{sub.func.attr} at line {sub.lineno}"
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                    assert sub.func.id not in {
+                        "send_email",
+                        "NotificationPreference",
+                        "SessionFactory",
+                    }, node.name
+                if isinstance(sub, ast.Name):
+                    assert sub.id not in {"NotificationPreference", "SessionFactory"}, (
+                        f"on_conversation_message references {sub.id} at line {sub.lineno}"
+                    )
+                if isinstance(sub, ast.Attribute):
+                    assert sub.attr not in {"NotificationPreference", "SessionFactory"}, (
+                        f"on_conversation_message references .{sub.attr} at line {sub.lineno}"
+                    )
+            break
 
 
 async def test_delivery_of_unregistered_type_succeeds_but_preference_write_rejected():
