@@ -362,11 +362,21 @@ class AuthService:
         """Detach an OAuth identity, refusing to strand a passwordless account."""
         from src.models.oauth import OAuthAccount
 
+        # Lock the user row first so concurrent unlinks serialize: a blocked
+        # loser re-reads identities and password_hash after the winner commits.
+        # populate_existing refreshes the row require_session_user already
+        # loaded into this session; otherwise it would return stale attrs.
+        stmt = (
+            select(User)
+            .where(User.id == user_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        user = (await self._session.execute(stmt)).scalar_one_or_none()
         link = await self._session.get(OAuthAccount, link_id)
         if link is None or link.user_id != user_id:
             raise AuthError("linked account not found", code="oauth_identity_not_found")
         remaining = [row for row in await self.list_oauth_identities(user_id) if row.id != link.id]
-        user = await self._session.get(User, user_id)
         has_password_method = (
             user is not None and bool(user.password_hash) and settings.auth_password_enabled
         )
