@@ -59,6 +59,7 @@ import { workspaceSettings } from "./pages/settings/workspace/registry";
 import { settingsRoutes } from "./pages/settings/types";
 import { returnToStore } from "./utils/storage";
 import { projectResources, projectRoutes } from "./project";
+import { partitionProjectRoutes, toAbsolutePath } from "./lib/projectAccess";
 import { resolveHomeRoute, type HomeRouteDecision } from "./lib/postAuthLanding";
 import { projectLandingPath } from "./project/landing";
 
@@ -147,6 +148,10 @@ function HomeRoute() {
 }
 
 export function App() {
+  // Project routes choose their guard by access (default "workspace"):
+  // see lib/projectAccess.ts. Each bucket maps to one existing guard group
+  // below; invalid/absent access lands in the workspace bucket (fail-closed).
+  const projectRouteBuckets = partitionProjectRoutes(projectRoutes);
   return (
     <ThemeProvider>
       <BrowserRouter>
@@ -256,12 +261,20 @@ export function App() {
                     RequireWorkspace group above. */}
                 <Route path="roles" element={<Navigate to="/settings/workspace/roles" replace />} />
                 <Route path="jobs" element={<Navigate to="/settings/workspace/jobs" replace />} />
-                {/* Project-owned pages. Workspace-free project pages must map
-                    outside RequireWorkspace; everything here needs a workspace. */}
-                {projectRoutes.map((r) => (
+                {/* Project-owned pages with workspace access (the default):
+                    everything here needs a workspace. "user"/"public"
+                    project pages map to the groups below/outside instead. */}
+                {projectRouteBuckets.workspace.map((r) => (
                   <Route key={r.path} path={r.path} element={r.element} />
                 ))}
               </Route>
+              {/* Project pages declared access: "user" — signed-in only.
+                  Inside the authenticated layout (so a signed-out visitor
+                  records a return-to) but outside RequireWorkspace, next to
+                  the other workspace-free signed-in routes. */}
+              {projectRouteBuckets.user.map((r) => (
+                <Route key={r.path} path={r.path} element={r.element} />
+              ))}
               <Route path="settings/profile" element={<ProfileSettingsLayout />}>
                 <Route index element={<Navigate to="general" replace />} />
                 <Route path="general" element={<ProfileGeneralSection />} />
@@ -292,6 +305,12 @@ export function App() {
                 </div>
               }
             />
+            {/* Project pages declared access: "public" — no session needed.
+                Inside WorkspaceProvider (which renders children signed out)
+                but outside the authenticated layout, at absolute paths. */}
+            {projectRouteBuckets.public.map((r) => (
+              <Route key={r.path} path={toAbsolutePath(r.path)} element={r.element} />
+            ))}
             {/* Unreachable guard: both splats score the same, so the "/" layout's nested
                 path="*" (declared first) wins and renders NotFoundPage — moving this route
                 above "/" would flip that. Authenticated's fallback sends a signed-out
