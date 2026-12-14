@@ -51,9 +51,10 @@ const memberList = (page: Page, total: number) =>
       }),
   );
 
-// single_workspace hides the whole danger zone, so the transfer block needs it off.
+// The mock default identity is single-workspace (mock-api.ts): the owner
+// still sees the transfer block there, only delete is hidden.
 const signIn = (page: Page) =>
-  mockApi(page, { signedIn: true, identity: { ...IDENTITY, single_workspace: false } });
+  mockApi(page, { signedIn: true, identity: { ...IDENTITY, single_workspace: true } });
 
 const trigger = (page: Page) => page.getByRole("combobox", { name: "New owner" });
 

@@ -41,11 +41,22 @@ httpClient.interceptors.request.use(async (config) => {
   // Single source of truth: the in-memory active id, synchronously
   // committed by login / switch / logout alongside the persisted store.
   // The store reads are boot fallbacks only (fresh page load before the
-  // context hydrates) — never a re-derivation that can disagree.
-  const cached = identityStore.get() as { id?: string } | null;
-  const workspaceId =
-    getActiveWorkspaceId() ?? workspaceStore.get(cached?.id) ?? workspaceStore.get();
-  if (workspaceId) {
+  // context hydrates) — never a re-derivation that can disagree. A store
+  // fallback is sent only when the cached identity still lists that
+  // workspace: a previous session's selection must not scope this user's
+  // requests. No header at all without an access token — a signed-out cold
+  // load can carry a stale in-memory id committed from the cached identity,
+  // and a workspace header without a session is never valid.
+  const cached = identityStore.get() as
+    | { id?: string; workspaces?: { id: string }[] }
+    | null;
+  const storedFallback = workspaceStore.get(cached?.id) ?? workspaceStore.get();
+  const storedValid =
+    storedFallback && cached?.workspaces?.some((w) => w.id === storedFallback)
+      ? storedFallback
+      : null;
+  const workspaceId = getActiveWorkspaceId() ?? storedValid;
+  if (workspaceId && access) {
     config.headers = config.headers ?? {};
     config.headers["X-Workspace-ID"] = workspaceId;
   }

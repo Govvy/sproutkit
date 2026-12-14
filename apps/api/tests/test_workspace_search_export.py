@@ -74,7 +74,7 @@ async def _me_id(client, tokens):
     return resp.json()["id"]
 
 
-async def _setup(app_client):
+async def _setup(app_client, other_first_name="Test", other_last_name="User"):
     client = app_client
     tokens = await register_user(client, "searcher@example.com")
     ws = await create_workspace(client, tokens, name="Search Co")
@@ -82,7 +82,9 @@ async def _setup(app_client):
     # Seed searchable content: conversation + invitation.
     roles = (await client.get("/api/v1/roles", headers=h)).json()
     viewer = next(r for r in roles if r["name"] == "viewer")
-    other_tokens = await register_user(client, "teammate@example.com")
+    other_tokens = await register_user(
+        client, "teammate@example.com", first_name=other_first_name, last_name=other_last_name
+    )
     from tests.conftest import auth_headers as _ah
 
     other_id = await _me_id(client, other_tokens)
@@ -214,6 +216,33 @@ async def test_conversation_list_escapes_like_wildcards(app_client):
     resp = await client.get("/api/v1/conversations", params={"q": "%"}, headers=h)
     assert resp.status_code == 200, resp.text
     assert resp.json() == []
+
+
+async def test_conversation_list_search_by_participant_last_name(app_client):
+    client, h, ws, conv = await _setup(
+        app_client, other_first_name="Priya", other_last_name="Quixoticz"
+    )
+    by_last = await client.get("/api/v1/conversations", params={"q": "Quixoticz"}, headers=h)
+    assert by_last.status_code == 200, by_last.text
+    assert conv["id"] in {c["id"] for c in by_last.json()}
+
+    # Title-only and preview-only matches still return the conversation.
+    for term in ("Quarterly", "zebra"):
+        found = await client.get("/api/v1/conversations", params={"q": term}, headers=h)
+        assert found.status_code == 200, (term, found.text)
+        assert conv["id"] in {c["id"] for c in found.json()}, term
+
+
+async def test_search_finds_member_by_last_name(app_client):
+    client, h, ws, conv = await _setup(
+        app_client, other_first_name="Priya", other_last_name="Quixoticz"
+    )
+    resp = await client.get("/api/v1/workspaces/search", params={"q": "Quixoticz"}, headers=h)
+    assert resp.status_code == 200, resp.text
+    assert any(
+        r["type"] == "member" and "teammate@example.com" in r.get("snippet", "")
+        for r in resp.json()["results"]
+    )
 
 
 async def test_export_strips_superuser_and_rejects_bad_format(app_client):

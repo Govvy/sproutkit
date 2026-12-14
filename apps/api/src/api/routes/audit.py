@@ -87,6 +87,8 @@ async def list_audit_logs(
                 AuditLogEntry.action.ilike(like),
                 User.display_name.ilike(like),
                 User.email.ilike(like),
+                UserProfile.first_name.ilike(like),
+                UserProfile.last_name.ilike(like),
             ]
             try:
                 uuid.UUID(q)

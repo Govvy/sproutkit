@@ -104,13 +104,13 @@ export function WorkspacesSection() {
                       {formatDate(w.joined_at)}
                     </TableCell>
                     <TableCell className="text-right">
-                      {!isOwnerRoleName(w.role) ? (
+                      {isOwnerRoleName(w.role) ? (
+                        <span className="text-muted-foreground text-xs">Owner cannot leave</span>
+                      ) : identity?.single_workspace !== true ? (
                         <Button variant="outline" size="sm" onClick={() => setLeaving(w)}>
                           Leave
                         </Button>
-                      ) : (
-                        <span className="text-muted-foreground text-xs">Owner cannot leave</span>
-                      )}
+                      ) : null}
                     </TableCell>
                   </TableRow>
                 ))}
