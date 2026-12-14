@@ -322,15 +322,17 @@ export function GeneralSection() {
 
       <WorkspaceExportCard />
 
-      {!singleWorkspace && (
+      {(!singleWorkspace || isOwner) && (
         <>
           <Separator />
           <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-4 flex flex-col gap-4">
             <div>
               <h4 className="font-semibold text-destructive">Danger zone</h4>
-              <p className="text-muted-foreground mt-1 text-sm">
-                Deleting a workspace is permanent and irreversible.
-              </p>
+              {!singleWorkspace && (
+                <p className="text-muted-foreground mt-1 text-sm">
+                  Deleting a workspace is permanent and irreversible.
+                </p>
+              )}
             </div>
 
             {isOwner && (
@@ -424,6 +426,7 @@ export function GeneralSection() {
               </div>
             )}
 
+            {!singleWorkspace && (
             <div className="grid grid-cols-1 gap-3 border-t border-destructive/30 pt-4 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-start">
               <div>
                 <h4 className="font-semibold text-destructive">Delete workspace</h4>
@@ -520,6 +523,7 @@ export function GeneralSection() {
                 )}
               </div>
             </div>
+            )}
           </div>
         </>
       )}
