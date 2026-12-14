@@ -280,7 +280,10 @@ test.describe("connected accounts card", () => {
     );
     await page.goto("/users/user-9/settings/security");
 
-    await expect(page.getByText("Active sessions")).toBeVisible();
+    // exact: the settled empty row ("No active sessions.") also contains
+    // this substring, so a substring match strict-mode-violates once the
+    // sessions query lands — a race the pending window used to hide.
+    await expect(page.getByText("Active sessions", { exact: true })).toBeVisible();
     await expect(page.getByText("Connected accounts")).toHaveCount(0);
   });
 

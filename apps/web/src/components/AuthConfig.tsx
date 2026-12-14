@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { afterAuthRedirect, authProvider, seedWorkspace } from "@/providers/authProvider";
 import { API_URL, httpClient } from "@/providers/dataProvider";
-import { identityStore, lastSigninStore, resetSessionState, tokenStore } from "@/utils/storage";
+import { getActiveWorkspaceId, identityStore, lastSigninStore, resetSessionState, setActiveWorkspaceId, tokenStore, workspaceStore } from "@/utils/storage";
 import { clearAllCaches, queryClient } from "@/providers/queryClient";
 
 export type AuthConfig = {
@@ -98,6 +98,16 @@ export async function exchangeOAuthCode(
     linked?: boolean;
     provider?: string;
   };
+  // Clear the outgoing workspace header state before the POST, as
+  // postCredentials did: the interceptor reads the active id plus the
+  // identity-keyed store fallback synchronously, so an uncleared exchange
+  // would carry the outgoing user's X-Workspace-ID. The held identity and
+  // workspace selection are snapshotted first and restored for a linked
+  // outcome below, so that outcome still attaches to the intact session.
+  const heldIdentity = identityStore.get();
+  const heldActiveWorkspace = getActiveWorkspaceId();
+  const heldLegacyWorkspace = workspaceStore.get();
+  resetSessionState();
   try {
     ({ data } = await httpClient.post(`${API_URL}/auth/oauth/token`, {
       code,
@@ -112,7 +122,12 @@ export async function exchangeOAuthCode(
   // the outgoing session state here, once, before the 2FA return below (the
   // 2FA return itself does no reset; pending sign-in method survives a reset).
   const outcome = oauthExchangeOutcome(data);
-  if (outcome.linked) return { linkedProvider: outcome.provider };
+  if (outcome.linked) {
+    if (heldIdentity) identityStore.set(heldIdentity);
+    if (heldActiveWorkspace) setActiveWorkspaceId(heldActiveWorkspace);
+    if (heldLegacyWorkspace) workspaceStore.set(heldLegacyWorkspace);
+    return { linkedProvider: outcome.provider };
+  }
   resetSessionState();
   if (data.two_factor_required) return { twoFactor: data.challenge_token as string };
   // Successful exchange completes the parked provider attempt; the 2FA
