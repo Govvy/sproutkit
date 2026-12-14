@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 DIGEST_TYPE = "*"
 DIGEST_EXCLUDED_TYPES = ("conversation_message",)
+NO_IMMEDIATE_EMAIL_TYPES: frozenset[str] = frozenset({"conversation_message"})
 CHANNELS = ("in-app", "email", "off")
 DEFAULT_CHANNEL = "in-app"
 # Preferences may only be written for a registered type, so nobody can fill a
@@ -164,8 +165,7 @@ class NotificationService:
 
         All rows share one commit; the realtime publishes are issued
         concurrently after it, so callers never pay per-notification
-        round-trips. Used by the conversation-message workflow, where a group
-        conversation would otherwise mean one transaction per participant.
+        round-trips.
         `source_event_id` drops the recipients this event already notified
         (see `create`).
 
@@ -340,7 +340,7 @@ class NotificationService:
         if existing:
             # Already delivered: no second row/fan-out/email. Only the
             # no_recipient/no_email audit may repeat (audit store dedupes).
-            if channel == "email":
+            if channel == "email" and n_type not in NO_IMMEDIATE_EMAIL_TYPES:
                 recipient = await self._session.get(User, user_id)
                 if recipient is None or not recipient.email:
                     await self._audit_email_failure(
@@ -363,7 +363,7 @@ class NotificationService:
             correlation_id=correlation_id,
             source_event_id=source_event_id,
         )
-        if channel != "email":
+        if channel != "email" or n_type in NO_IMMEDIATE_EMAIL_TYPES:
             return
         from src.email.factory import send_email
         from src.email.templates import notification_email

@@ -16,7 +16,7 @@ Registered subscriptions (subject → handler, fanout flag):
     apikeys.created                 → security/monitoring hook (TODO)
     apikeys.revoked                 → security/monitoring hook (TODO)
     jobs.execute                    → execute one scheduled-job run
-    conversations.message.created   → persist notification pointers (bulk)
+    conversations.message.created   → request notification delivery (per recipient)
     notifications.requested         → deliver a requested notification (per-recipient channel)
 
   Fanout (every replica receives the event, realtime push):
@@ -408,12 +408,14 @@ def build_workflows(
         await connection_manager.push(user_id=user_id, payload=payload)
 
     async def on_conversation_message(payload: dict, metadata) -> None:
-        """Durable consumer: persist notification pointers in one bulk transaction.
+        """Durable consumer: publish one delivery request for the selected recipients.
 
-        Realtime thread push is NOT done here — the durable consumer is
-        load-balanced (one replica), while `ConnectionManager` sessions are
-        per-process. The thread push happens in `on_conversation_message_live`
-        (fanout) so every replica forwards to its own sessions.
+        Channel resolution (including the `off` drop) happens at delivery
+        time, not here. Realtime thread push is NOT done here — the durable
+        consumer is load-balanced (one replica), while `ConnectionManager`
+        sessions are per-process. The thread push happens in
+        `on_conversation_message_live` (fanout) so every replica forwards to
+        its own sessions.
         """
         workspace_id = payload.get("workspace_id")
         conversation_id = payload.get("conversation_id")
@@ -429,53 +431,26 @@ def build_workflows(
         recipients = [uid for uid in participant_ids if uid != sender_id or sender_type != "user"]
         if not recipients:
             return
-        # Honor per-user channel prefs: `off` recipients get no pointer row.
-        # conversation_message pointers never get immediate email (surfaced
-        # via thread unread counts instead); digests exclude them too.
-        from src.models.core import NotificationPreference
-
-        async with SessionFactory() as _pref_session:
-            pref_rows = (
-                (
-                    await _pref_session.execute(
-                        select(NotificationPreference).where(
-                            NotificationPreference.user_id.in_(recipients),
-                            NotificationPreference.type == "conversation_message",
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
-        off = {p.user_id for p in pref_rows if p.channel == "off"}
-        recipients = [uid for uid in recipients if uid not in off]
-        if not recipients:
-            return
         title = payload.get("title") or payload.get("workspace_name") or "New message"
         workspace_name = payload.get("workspace_name", "workspace")
-        async with SessionFactory() as session:
-            await NotificationService(session, bus).create_many(
-                [
-                    {
-                        "user_id": uid,
-                        "workspace_id": workspace_id,
-                        "type": "conversation_message",
-                        "title": title,
-                        "body": payload.get("body_preview", ""),
-                        "metadata": {
-                            "workspace_id": workspace_id,
-                            "workspace_name": workspace_name,
-                            "conversation_id": conversation_id,
-                            "message_id": payload.get("message_id"),
-                            "sender_id": sender_id,
-                            "sender_name": payload.get("sender_name", "Someone"),
-                        },
-                    }
-                    for uid in recipients
-                ],
-                correlation_id=metadata.correlation_id,
-                source_event_id=metadata.event_id,
-            )
+        await request_notification(
+            bus,
+            workspace_id=workspace_id,
+            user_ids=recipients,
+            type="conversation_message",
+            title=title,
+            body=payload.get("body_preview", ""),
+            metadata={
+                "workspace_id": workspace_id,
+                "workspace_name": workspace_name,
+                "conversation_id": conversation_id,
+                "message_id": payload.get("message_id"),
+                "sender_id": sender_id,
+                "sender_name": payload.get("sender_name", "Someone"),
+            },
+            correlation_id=metadata.correlation_id,
+            source_event_id=metadata.event_id,
+        )
 
     async def on_conversation_message_live(payload: dict, metadata) -> None:
         """Fanout consumer: push the message thread update to local sessions.
