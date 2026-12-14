@@ -2337,6 +2337,85 @@ def test_validated_providers_rejects_wrongly_shaped_policy_keys(monkeypatch):
         assert key in joined
 
 
+def test_validated_providers_rejects_restrictions_that_normalize_to_empty(monkeypatch):
+    # #2034 (PR #2032 R1): a non-empty restriction list whose entries all
+    # normalize away ('@', '.', whitespace around them) must reject the
+    # entry instead of silently becoming unrestricted. Explicit [] is
+    # different: spec edge case "empty-list values behave as absent" and
+    # .env.example ("absent or empty means unrestricted") keep it valid.
+    bad_cases = [
+        ("empty-at-domains", {"allowed_email_domains": ["@"]}, "allowed_email_domains"),
+        ("empty-dot-domains", {"allowed_email_domains": ["."]}, "allowed_email_domains"),
+        ("empty-space-at-domains", {"allowed_email_domains": [" @ "]}, "allowed_email_domains"),
+        ("empty-at-hd", {"allowed_hd": ["@"]}, "allowed_hd"),
+        ("empty-at-space-hd", {"allowed_hd": [" @ "]}, "allowed_hd"),
+        (
+            "bad-orgs-blank-url",
+            {"allowed_github_orgs": ["acme"], "orgs_url": "   "},
+            "allowed_github_orgs",
+        ),
+    ]
+    entries = [_valid_entry("good")]
+    entries += [_valid_entry(pid, **overrides) for pid, overrides, _key in bad_cases]
+    monkeypatch.setattr(settings, "oauth_providers", json.dumps(entries))
+    valid, rejections = oauth_svc.validated_oauth_providers()
+    assert [p.id for p in valid] == ["good"]
+    assert len(rejections) == len(bad_cases)
+    joined = "\n".join(rejections)
+    assert _SENTINEL not in joined
+    for pid, _overrides, key in bad_cases:
+        assert pid in joined
+        assert key in joined
+
+
+def test_validated_providers_mixed_and_empty_restriction_entries_valid(monkeypatch):
+    # Mixed entries: entries that normalize away are dropped, the rest keep
+    # the provider restricted. Absent keys and explicit [] are unrestricted
+    # by design (spec: empty-list values behave as absent). allowed_tids and
+    # allowed_github_orgs keep strip/lower cleaning only, so '@' stays a
+    # non-empty (fail-closed) value; no new normalization is invented here.
+    entries = [
+        _valid_entry(
+            "mixed",
+            allowed_email_domains=["@", "example.com"],
+            allowed_hd=[" @ ", "hd.example"],
+        ),
+        _valid_entry(
+            "empty-lists",
+            allowed_email_domains=[],
+            allowed_hd=[],
+            allowed_tids=[],
+            allowed_github_orgs=[],
+        ),
+        _valid_entry("blank-orgs-url-only", orgs_url="   "),
+        _valid_entry("tid-at", allowed_tids=["@"]),
+        _valid_entry(
+            "org-at",
+            allowed_github_orgs=["@"],
+            orgs_url="https://idp.example/user/orgs",
+        ),
+        _valid_entry("plain"),
+    ]
+    monkeypatch.setattr(settings, "oauth_providers", json.dumps(entries))
+    valid, rejections = oauth_svc.validated_oauth_providers()
+    assert rejections == []
+    assert [p.id for p in valid] == [e["id"] for e in entries]
+    mixed = oauth_svc.get_provider("mixed")
+    assert mixed.allowed_email_domains == ("example.com",)
+    assert mixed.allowed_hd == ("hd.example",)
+    empty = oauth_svc.get_provider("empty-lists")
+    assert empty.allowed_email_domains == ()
+    assert empty.allowed_hd == ()
+    assert empty.allowed_tids == ()
+    assert empty.allowed_github_orgs == ()
+    assert oauth_svc.get_provider("blank-orgs-url-only").orgs_url is None
+    assert oauth_svc.get_provider("tid-at").allowed_tids == ("@",)
+    assert oauth_svc.get_provider("org-at").allowed_github_orgs == ("@",)
+    plain = oauth_svc.get_provider("plain")
+    assert plain.allowed_email_domains == ()
+    assert plain.allowed_hd == ()
+
+
 class _OrgsClient:
     """Callable-handler httpx stand-in for direct fetch_org_logins tests."""
 
