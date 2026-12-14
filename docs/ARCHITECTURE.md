@@ -151,7 +151,9 @@ workflows/*.py         subscribers orchestrated by a small WorkflowRegistry
   email where the channel is `email`. The stored row is then fanned out
   over the distinct transient `notifications.created` subject for realtime
   WebSocket push. Notifications persist until the user acknowledges them
-  (`PATCH /notifications/{id}` → `acknowledged_at`).
+  (`PATCH /notifications/{id}` → `acknowledged_at`). Exception: the scheduled daily digest
+  job invokes `NotificationService.send_daily_digests` directly with the job session; it
+  publishes no `notifications.requested` request and creates no notification row (D-13).
 - **Job subjects** (`jobs.*`): `jobs.execute` (durable) — published when a
   scheduled job should run; consumed by the framework-level job scheduler.
 - **Outbound webhooks**: every durable domain handler chains a fan-out

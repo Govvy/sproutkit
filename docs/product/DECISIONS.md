@@ -4,7 +4,7 @@
 > ID. Changing one needs the maintainer
 > ([ADMISSION.md §5](ADMISSION.md#5-what-needs-the-maintainer)).
 >
-> **Status:** Proposed. D-01 to D-06 are already agreed; D-07 to D-12 are accepted by merging the PR
+> **Status:** Proposed. D-01 to D-06 are already agreed; D-07 to D-13 are accepted by merging the PR
 > that adds each. This file becomes their canonical record when merged. Open items are at the
 > bottom and are **not** decided.
 
@@ -204,6 +204,22 @@ a JSON array and sets `X-Total-Count`.
 [CONVENTIONS.md](../architecture/CONVENTIONS.md) Known deviations, alongside the
 conversations list, the designated-support listing (D-10) and the linked-identities
 listing (D-11), which have the same shape.
+
+---
+
+## D-13 — The scheduled daily digest calls delivery code directly
+
+**Accepted:** pending — accepted when the maintainer merges the PR that adds it
+
+**Decision:** the scheduled daily digest job deviates from CONV-EVT-01: instead of
+publishing a `notifications.requested` request, the job calls
+`NotificationService.send_daily_digests` directly with the job session. Publishing per
+recipient would create a notification row, require a workspace and resolve per-type
+channels, while the digest is a global, no-row aggregate owned by delivery code and
+invoked directly by the job; no row is created.
+
+**Means:** the deviation is recorded under CONV-EVT-01 in
+[CONVENTIONS.md](../architecture/CONVENTIONS.md) Known deviations.
 
 ---
 
