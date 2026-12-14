@@ -23,7 +23,11 @@ from src.events.publisher import publish_audit
 from src.models.core import Notification
 from src.models.workspace import Workspace
 from src.schemas.api import NotificationAck, NotificationPreferencesUpdate
-from src.services.notifications import NotificationService, preferences_response
+from src.services.notifications import (
+    NOTIFICATION_TYPES,
+    NotificationService,
+    preferences_response,
+)
 from src.services.serializers import notification_to_dict
 
 logger = logging.getLogger(__name__)
@@ -114,6 +118,18 @@ async def get_preferences(
     return preferences_response(await NotificationService(db).get_preferences(user.id))
 
 
+@router.get("/types")
+async def list_notification_types(
+    response: Response,
+    user=Depends(get_current_user),
+    principal=Depends(resolve_auth_principal),
+    _=Depends(require_key_permission(NOTIFICATION_READ)),
+):
+    entries = [{"key": key, "label": label} for key, label in NOTIFICATION_TYPES.items()]
+    response.headers["X-Total-Count"] = str(len(entries))
+    return entries
+
+
 @router.put("/preferences")
 async def update_preferences(
     body: NotificationPreferencesUpdate,
@@ -127,7 +143,7 @@ async def update_preferences(
         try:
             await service.upsert_channels(user.id, body.channels)
         except ValueError as exc:
-            # upsert_channels owns type/channel validation (see KNOWN_TYPES).
+            # upsert_channels owns type/channel validation (see NOTIFICATION_TYPES).
             raise ApiError(
                 status.HTTP_422_UNPROCESSABLE_ENTITY,
                 str(exc),

@@ -203,7 +203,7 @@ async def update_user_notification_preferences(
         try:
             await service.upsert_channels(target_id, body.channels)
         except ValueError as exc:
-            # upsert_channels owns type/channel validation (see KNOWN_TYPES).
+            # upsert_channels owns type/channel validation (see NOTIFICATION_TYPES).
             raise ApiError(
                 status.HTTP_422_UNPROCESSABLE_ENTITY,
                 str(exc),
