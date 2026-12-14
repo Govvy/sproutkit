@@ -147,6 +147,7 @@ Used when an error is raised without a specific code.
 | `oauth_state_invalid` | The sign-in state is invalid or expired. |
 | `ownership_transfer_already_owner` | The caller already owns the workspace. |
 | `ownership_transfer_target_inactive` | The new owner must be an active member. |
+| `password_already_set` | The account already has a password; use change-password instead. |
 | `password_invalid` | The password is wrong. |
 | `password_login_disabled` | Password sign-in is turned off. |
 | `password_owner_protected` | The workspace owner's password cannot be changed here. |
