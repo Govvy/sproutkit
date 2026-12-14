@@ -30,10 +30,12 @@ from src.api.routes.auth import (
 )
 from src.core.dates import iso_or_none
 from src.core.security.cookies import (
+    OAUTH_LINK_BROWSER_COOKIE_NAME,
     OAUTH_STATE_COOKIE_NAME,
     browser_flow,
     clear_oauth_state_cookie,
     require_csrf,
+    set_oauth_link_browser_cookie,
     set_oauth_state_cookie,
     set_refresh_cookie,
 )
@@ -163,6 +165,7 @@ def _cleared(response: Response) -> Response:
 @router.post("/identities/link-token", status_code=201)
 async def oauth_link_token(
     request: Request,
+    response: Response,
     user=Depends(require_session_user),
 ):
     """Mint the single-use ticket the settings page hands to /authorize."""
@@ -172,7 +175,9 @@ async def oauth_link_token(
     # victim's session.
     require_csrf(request)
     container = get_container(request)
-    return {"link_token": mint_link_token(container.cache, user.id)}
+    token, browser_secret = mint_link_token(container.cache, user.id)
+    set_oauth_link_browser_cookie(response, browser_secret, request=request)
+    return {"link_token": token}
 
 
 @router.get("/identities")
@@ -233,7 +238,11 @@ async def oauth_authorize(provider_id: str, request: Request):
     raw_link = request.query_params.get("link")
     if raw_link:
         try:
-            link_user_id = consume_link_token(container.cache, raw_link)
+            link_user_id = consume_link_token(
+                container.cache,
+                raw_link,
+                request.cookies.get(OAUTH_LINK_BROWSER_COOKIE_NAME),
+            )
         except OAuthError:
             return _link_error_redirect("invalid or expired link token")
     try:

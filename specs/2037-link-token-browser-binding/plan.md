@@ -173,7 +173,7 @@ implementation.
 
 Smoke test: start the documented dev stack on spare ports and check health:
 `USE_SQLITE=1 make dev API_PORT=8017 WEB_PORT=5273` (foreground, with
-`timeout`), then `curl http://localhost:8017/healthz` expecting 200 and the
+`timeout`), then `curl http://localhost:8017/api/v1/healthz` expecting 200 and the
 app importing cleanly; terminate the whole process group afterwards and
 confirm the ports are free. (Commands from `AGENTS.md` dev-stack ports
 section and the `Makefile` `dev` target.)
