@@ -285,7 +285,24 @@ async def oauth_callback(
             first_name=identity["first_name"],
             last_name=identity["last_name"],
             allow_signup=provider.allow_signup,
+            email_verified=identity["email_verified"],
         )
+    except OAuthError as exc:
+        logger.warning(
+            "oauth callback failed provider=%s: %s",
+            _single_line(provider_id),
+            _single_line(exc),
+        )
+        await _audit_oauth_exit(
+            container,
+            request,
+            provider_id=provider_id,
+            action="user.oauth_sign_in_failed",
+            reason="failure",
+            identity=identity,
+        )
+        limiter.fail(key)
+        return _cleared(_error_redirect("sign-in failed"))
     except AuthError as exc:
         logger.info(
             "oauth signup rejected provider=%s: %s",

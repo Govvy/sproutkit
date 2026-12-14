@@ -138,19 +138,23 @@ def _fake_httpx(
 def github_on(monkeypatch):
     monkeypatch.setattr(settings, "oauth_providers", json.dumps([GITHUB]))
     monkeypatch.setattr(settings, "auth_allow_registration", True)
+    monkeypatch.setattr(settings, "oauth_auto_link_verified_email_only", True)
     yield
     monkeypatch.setattr(settings, "oauth_providers", "")
     monkeypatch.setattr(settings, "auth_allow_registration", True)
+    monkeypatch.setattr(settings, "oauth_auto_link_verified_email_only", True)
 
 
 @pytest.fixture
 def oauth_on(monkeypatch):
     monkeypatch.setattr(settings, "oauth_providers", json.dumps(PROVIDERS))
     monkeypatch.setattr(settings, "auth_allow_registration", True)
+    monkeypatch.setattr(settings, "oauth_auto_link_verified_email_only", True)
     monkeypatch.setattr(settings, "auth_password_enabled", True)
     yield
     monkeypatch.setattr(settings, "oauth_providers", "")
     monkeypatch.setattr(settings, "auth_allow_registration", True)
+    monkeypatch.setattr(settings, "oauth_auto_link_verified_email_only", True)
     monkeypatch.setattr(settings, "auth_password_enabled", True)
 
 
@@ -370,7 +374,14 @@ async def test_unknown_provider_404(app_client, oauth_on):
 
 
 def _mock_oauth(
-    monkeypatch, *, sub="sub-1", email=SSO_EMAIL, jwks_uri=None, userinfo=None, claims=None
+    monkeypatch,
+    *,
+    sub="sub-1",
+    email=SSO_EMAIL,
+    jwks_uri=None,
+    userinfo=None,
+    claims=None,
+    email_verified=True,
 ):
     async def fake_discovery(provider, cache):
         return {
@@ -389,11 +400,18 @@ def _mock_oauth(
 
     async def fake_userinfo(provider, doc, access_token):
         if userinfo is not None:
-            return dict(userinfo)
-        return {"sub": sub, "email": email, "name": "Sso User"}
+            payload = dict(userinfo)
+        else:
+            payload = {"sub": sub, "email": email, "name": "Sso User"}
+        if "email_verified" not in payload and email_verified is not None:
+            payload["email_verified"] = email_verified
+        return payload
 
     async def fake_claims(provider, doc, id_token, cache, *, expected_nonce=None):
-        return dict(claims)
+        payload = dict(claims)
+        if "email_verified" not in payload and email_verified is not None:
+            payload["email_verified"] = email_verified
+        return payload
 
     monkeypatch.setattr(oauth_svc, "_discovery", fake_discovery)
     import src.api.routes.oauth as oauth_routes
@@ -439,11 +457,13 @@ def oidc_on(monkeypatch):
             json.dumps([{**DISCOVERY, "emails_url": emails_url}]),
         )
         monkeypatch.setattr(settings, "auth_allow_registration", True)
+        monkeypatch.setattr(settings, "oauth_auto_link_verified_email_only", True)
 
     _set(DISCOVERY["emails_url"])
     yield _set
     monkeypatch.setattr(settings, "oauth_providers", "")
     monkeypatch.setattr(settings, "auth_allow_registration", True)
+    monkeypatch.setattr(settings, "oauth_auto_link_verified_email_only", True)
 
 
 _BROWSER_TOKEN = "browser-token-abc"
@@ -660,6 +680,14 @@ async def test_oauth_2fa_user_is_joined(app_client, oauth_on, monkeypatch):
     assert enabled.status_code == 200, enabled.text
     backup_code = enabled.json()["backup_codes"][0]
     monkeypatch.setattr(settings, "single_workspace", True)
+    # A verified provider assertion may link only a locally verified password
+    # account; mark this one verified so the callback reaches the 2FA path.
+    from src.core.dates import now_utc
+
+    async with SessionFactory() as s:
+        account = (await s.execute(select(User).where(User.email == SSO_EMAIL))).scalar_one()
+        account.email_verified_at = now_utc()
+        await s.commit()
 
     _mock_oauth(monkeypatch, email=SSO_EMAIL)
     _, resp = await _callback(app_client, monkeypatch)
@@ -830,6 +858,14 @@ async def test_oauth_callback_2fa_park_leaves_budget_unchanged(app_client, oauth
         headers=auth_headers(sso),
     )
     assert enabled.status_code == 200, enabled.text
+    # The verified provider assertion may link only a locally verified
+    # password account; mark this one verified so the callback reaches the park.
+    from src.core.dates import now_utc
+
+    async with SessionFactory() as s:
+        account = (await s.execute(select(User).where(User.email == SSO_EMAIL))).scalar_one()
+        account.email_verified_at = now_utc()
+        await s.commit()
 
     _mock_oauth(monkeypatch, email=SSO_EMAIL)
     first = await _bogus_callback(app_client)
@@ -927,6 +963,227 @@ async def test_oauth_existing_user_logs_in_when_registration_disabled(
     before = await _user_count()
     _, second = await _callback(app_client, monkeypatch, state="s2")
     assert second.status_code == 302
+    assert "/oauth/callback?code=" in second.headers["location"]
+    assert await _user_count() == before
+
+
+def test_oauth_auto_link_verified_only_defaults_true():
+    assert type(settings).model_fields["oauth_auto_link_verified_email_only"].default is True
+
+
+@pytest.mark.parametrize("flag", [True, "true", "TRUE", 1, "yes"])
+def test_normalize_identity_email_verified_affirmative(flag):
+    identity = oauth_svc.normalize_identity(
+        provider_id="p",
+        claims=None,
+        userinfo={"sub": "1", "email": "a@example.com", "email_verified": flag},
+    )
+    assert identity["email_verified"] is True
+
+
+@pytest.mark.parametrize("flag", [False, "false", "FALSE", 0, "0", "no", "", None])
+def test_normalize_identity_email_verified_non_affirmative(flag):
+    identity = oauth_svc.normalize_identity(
+        provider_id="p",
+        claims=None,
+        userinfo={"sub": "1", "email": "a@example.com", "email_verified": flag},
+    )
+    assert identity["email_verified"] is False
+
+
+def test_normalize_identity_email_verified_missing_is_unverified():
+    identity = oauth_svc.normalize_identity(
+        provider_id="p", claims=None, userinfo={"sub": "1", "email": "a@example.com"}
+    )
+    assert identity["email_verified"] is False
+
+
+def test_normalize_identity_claims_email_owns_the_verified_flag():
+    # The signed claims supplied the email, so a userinfo flag for a different
+    # action does not carry over; the paired claims flag does.
+    identity = oauth_svc.normalize_identity(
+        provider_id="p",
+        claims={"sub": "1", "email": "claims@example.com"},
+        userinfo={"sub": "1", "email": "info@example.com", "email_verified": True},
+    )
+    assert identity["email"] == "claims@example.com"
+    assert identity["email_verified"] is False
+    identity = oauth_svc.normalize_identity(
+        provider_id="p",
+        claims={"sub": "1", "email": "claims@example.com", "email_verified": True},
+        userinfo={"sub": "1", "email": "info@example.com", "email_verified": False},
+    )
+    assert identity["email_verified"] is True
+
+
+async def test_fetch_userinfo_emails_list_supply_marks_verified(monkeypatch):
+    _fake_httpx(
+        monkeypatch,
+        user={"id": 4242, "login": "octocat", "email": None},
+        emails=[{"email": "octo@example.com", "primary": True, "verified": True}],
+    )
+    data = await oauth_svc.fetch_userinfo(_github_config(), {}, "at")
+    assert data["email"] == "octo@example.com"
+    assert data["email_verified"] is True
+
+
+async def test_fetch_userinfo_profile_email_verified_when_listed(monkeypatch):
+    _fake_httpx(
+        monkeypatch,
+        user={"id": 4242, "login": "octocat", "email": "octo@example.com"},
+        emails=[{"email": "Octo@Example.com", "primary": True, "verified": True}],
+    )
+    data = await oauth_svc.fetch_userinfo(_github_config(), {}, "at")
+    assert data["email"] == "octo@example.com"
+    assert data["email_verified"] is True
+
+
+async def test_fetch_userinfo_profile_email_unverified_when_not_listed(monkeypatch):
+    _fake_httpx(
+        monkeypatch,
+        user={"id": 4242, "login": "octocat", "email": "octo@example.com"},
+        emails=[{"email": "other@example.com", "primary": True, "verified": True}],
+    )
+    data = await oauth_svc.fetch_userinfo(_github_config(), {}, "at")
+    assert data["email"] == "octo@example.com"
+    assert not data.get("email_verified")
+
+
+async def test_fetch_userinfo_profile_email_without_emails_url_has_no_signal(monkeypatch):
+    _fake_httpx(
+        monkeypatch,
+        user={"id": 4242, "login": "octocat", "email": "octo@example.com"},
+        emails=None,
+    )
+    data = await oauth_svc.fetch_userinfo(replace(_github_config(), emails_url=None), {}, "at")
+    assert data["email"] == "octo@example.com"
+    assert not data.get("email_verified")
+
+
+_GENERIC = "http://localhost:5173/login?error=sign-in%20failed"
+
+
+async def _subject_link_exists(subject: str) -> bool:
+    async with SessionFactory() as s:
+        row = (
+            await s.execute(select(OAuthAccount).where(OAuthAccount.subject == subject))
+        ).scalar_one_or_none()
+        return row is not None
+
+
+@pytest.mark.parametrize("flag", [False, None], ids=["explicit-unverified", "missing-signal"])
+async def test_oauth_unverified_refused_for_existing_account(
+    app_client, oauth_on, monkeypatch, flag
+):
+    _mock_oauth(monkeypatch)
+    _, first = await _callback(app_client, monkeypatch, state="v1")
+    assert "/oauth/callback?code=" in first.headers["location"]
+    before = await _user_count()
+    _mock_oauth(monkeypatch, sub="sub-2", email_verified=flag)
+    _, resp = await _callback(app_client, monkeypatch, state="v2")
+    assert resp.headers["location"] == _GENERIC
+    assert await _user_count() == before
+    assert not await _subject_link_exists("sub-2")
+
+
+@pytest.mark.parametrize("flag", [False, None], ids=["explicit-unverified", "missing-signal"])
+async def test_oauth_unverified_provisioning_refused(app_client, oauth_on, monkeypatch, flag):
+    _mock_oauth(monkeypatch, email="new-nosignal@example.com", email_verified=flag)
+    before = await _user_count()
+    _, resp = await _callback(app_client, monkeypatch, state="v3")
+    assert resp.headers["location"] == _GENERIC
+    assert await _user_count() == before
+
+
+async def test_oauth_unverified_with_registration_disabled_is_generic(
+    app_client, oauth_on, monkeypatch
+):
+    _mock_oauth(monkeypatch, email="blocked-new@example.com", email_verified=False)
+    monkeypatch.setattr(settings, "auth_allow_registration", False)
+    before = await _user_count()
+    _, resp = await _callback(app_client, monkeypatch, state="v4")
+    assert resp.headers["location"] == _GENERIC
+    assert "registration" not in resp.headers["location"]
+    assert await _user_count() == before
+
+
+async def test_oauth_unverified_refusal_charges_budget(app_client, oauth_on, monkeypatch):
+    monkeypatch.setattr(settings, "auth_rate_limit_max_attempts", 1)
+    _mock_oauth(monkeypatch, email="charged-unverified@example.com", email_verified=False)
+
+    async def attempt():
+        _, resp = await _callback(app_client, monkeypatch)
+        return resp
+
+    await _assert_failure_charged(attempt)
+
+
+async def test_oauth_verified_cannot_claim_unverified_password_account(
+    app_client, oauth_on, monkeypatch
+):
+    await register_user(app_client, "victim@example.com")
+    _mock_oauth(monkeypatch, sub="claimant", email="victim@example.com")
+    _, resp = await _callback(app_client, monkeypatch, state="v5")
+    assert resp.headers["location"] == _GENERIC
+    assert not await _subject_link_exists("claimant")
+    login = await app_client.post(
+        "/api/v1/auth/login", json={"email": "victim@example.com", "password": "Password123!"}
+    )
+    assert login.status_code == 200, login.text
+
+
+async def test_oauth_permissive_unverified_links_existing_account(
+    app_client, oauth_on, monkeypatch
+):
+    monkeypatch.setattr(settings, "oauth_auto_link_verified_email_only", False)
+    _mock_oauth(monkeypatch)
+    _, first = await _callback(app_client, monkeypatch, state="v6")
+    assert "/oauth/callback?code=" in first.headers["location"]
+    before = await _user_count()
+    _mock_oauth(monkeypatch, sub="sub-2", email_verified=False)
+    _, resp = await _callback(app_client, monkeypatch, state="v7")
+    assert "/oauth/callback?code=" in resp.headers["location"]
+    assert await _user_count() == before
+    assert await _subject_link_exists("sub-2")
+
+
+async def test_oauth_permissive_verified_claims_unverified_password_account(
+    app_client, oauth_on, monkeypatch
+):
+    await register_user(app_client, "victim2@example.com")
+    monkeypatch.setattr(settings, "oauth_auto_link_verified_email_only", False)
+    _mock_oauth(monkeypatch, sub="claimant2", email="victim2@example.com")
+    _, resp = await _callback(app_client, monkeypatch, state="v8")
+    assert "/oauth/callback?code=" in resp.headers["location"]
+    assert await _subject_link_exists("claimant2")
+
+
+async def test_oauth_superadmin_unverified_creates_nothing_verified_creates_superuser(
+    app_client, oauth_on, monkeypatch
+):
+    monkeypatch.setattr(settings, "superadmin_email", "boss@example.com")
+    _mock_oauth(monkeypatch, sub="boss-sub", email="boss@example.com", email_verified=False)
+    before = await _user_count()
+    _, resp = await _callback(app_client, monkeypatch, state="v9")
+    assert resp.headers["location"] == _GENERIC
+    assert await _user_count() == before
+    _mock_oauth(monkeypatch, sub="boss-sub", email="boss@example.com")
+    _, resp = await _callback(app_client, monkeypatch, state="v10")
+    assert "/oauth/callback?code=" in resp.headers["location"]
+    async with SessionFactory() as s:
+        boss = (await s.execute(select(User).where(User.email == "boss@example.com"))).scalar_one()
+    assert boss.is_superuser is True
+
+
+async def test_oauth_already_linked_returning_sign_in_with_missing_signal_succeeds(
+    app_client, oauth_on, monkeypatch
+):
+    _mock_oauth(monkeypatch)
+    _, first = await _callback(app_client, monkeypatch, state="v11")
+    assert "/oauth/callback?code=" in first.headers["location"]
+    before = await _user_count()
+    _mock_oauth(monkeypatch, email_verified=None)
+    _, second = await _callback(app_client, monkeypatch, state="v12")
     assert "/oauth/callback?code=" in second.headers["location"]
     assert await _user_count() == before
 
@@ -1364,11 +1621,13 @@ def github_with_emails_url(monkeypatch):
             settings, "oauth_providers", json.dumps([{**GITHUB, "emails_url": url}])
         )
         monkeypatch.setattr(settings, "auth_allow_registration", True)
+        monkeypatch.setattr(settings, "oauth_auto_link_verified_email_only", True)
 
     _set(GITHUB["emails_url"])
     yield _set
     monkeypatch.setattr(settings, "oauth_providers", "")
     monkeypatch.setattr(settings, "auth_allow_registration", True)
+    monkeypatch.setattr(settings, "oauth_auto_link_verified_email_only", True)
 
 
 # A provider that serialises the flag as a non-empty string is not thereby
@@ -1569,7 +1828,13 @@ async def test_discovery_doc_anchors_cross_host_userinfo_endpoint(app_client, oi
     )
     calls = _fake_httpx(
         monkeypatch,
-        user={"id": 4242, "sub": "4242", "email": "octo@example.com", "name": "Octo"},
+        user={
+            "id": 4242,
+            "sub": "4242",
+            "email": "octo@example.com",
+            "email_verified": True,
+            "name": "Octo",
+        },
         emails=None,
     )
     _, resp = await _callback(app_client, monkeypatch, state="o2", provider="oidcidp")
@@ -1693,17 +1958,67 @@ async def test_emails_url_plain_http_is_refused(app_client, github_with_emails_u
     assert await _user_count() == before
 
 
-async def test_github_public_email_skips_emails_endpoint(app_client, github_on, monkeypatch):
+async def test_github_public_email_verified_in_emails_list_signs_in(
+    app_client, github_on, monkeypatch
+):
+    # Profile email wins as the selected address; the email list is still
+    # consulted, only to establish that the selected address is verified.
     calls = _fake_httpx(
         monkeypatch,
         user={"id": 4242, "login": "octocat", "email": "octo@example.com", "name": "The Octocat"},
-        emails=None,
+        emails=[
+            {"email": "octo@example.com", "primary": False, "verified": True},
+            {"email": "primary@example.com", "primary": True, "verified": True},
+        ],
     )
     before = await _user_count()
     _, resp = await _callback(app_client, monkeypatch, state="g3", provider="github")
     assert resp.status_code == 302
     assert "/oauth/callback?code=" in resp.headers["location"]
-    assert not [c for c in calls if c.endswith("/emails")]
+    assert [c for c in calls if c.endswith("/emails")]
+    assert await _user_count() == before + 1
+    assert await _account_email(app_client, resp) == "octo@example.com"
+
+
+async def test_github_public_email_not_verified_in_emails_list_is_refused(
+    app_client, github_on, monkeypatch
+):
+    _fake_httpx(
+        monkeypatch,
+        user={"id": 4242, "login": "octocat", "email": "octo@example.com", "name": "The Octocat"},
+        emails=[
+            {"email": "octo@example.com", "primary": True, "verified": False},
+            {"email": "other@example.com", "primary": False, "verified": True},
+        ],
+    )
+    before = await _user_count()
+    _, resp = await _callback(app_client, monkeypatch, state="g3b", provider="github")
+    assert resp.headers["location"] == "http://localhost:5173/login?error=sign-in%20failed"
+    assert await _user_count() == before
+
+
+async def test_github_public_email_without_emails_url_refused_strict_allowed_permissive(
+    app_client, github_on, monkeypatch
+):
+    # No emails_url: no verified signal can be established for a profile
+    # email, so strict refuses and the permissive value restores sign-in.
+    monkeypatch.setattr(
+        settings,
+        "oauth_providers",
+        json.dumps([{k: v for k, v in GITHUB.items() if k != "emails_url"}]),
+    )
+    _fake_httpx(
+        monkeypatch,
+        user={"id": 4242, "login": "octocat", "email": "octo@example.com", "name": "The Octocat"},
+        emails=None,
+    )
+    before = await _user_count()
+    _, resp = await _callback(app_client, monkeypatch, state="g3c", provider="github")
+    assert resp.headers["location"] == "http://localhost:5173/login?error=sign-in%20failed"
+    assert await _user_count() == before
+    monkeypatch.setattr(settings, "oauth_auto_link_verified_email_only", False)
+    _, resp = await _callback(app_client, monkeypatch, state="g3d", provider="github")
+    assert "/oauth/callback?code=" in resp.headers["location"]
     assert await _user_count() == before + 1
 
 
@@ -1711,7 +2026,7 @@ async def test_github_subject_is_numeric_account_id(app_client, github_on, monke
     _fake_httpx(
         monkeypatch,
         user={"id": 4242, "login": "octocat", "email": "octo@example.com"},
-        emails=None,
+        emails=[{"email": "octo@example.com", "primary": True, "verified": True}],
     )
     _, first = await _callback(app_client, monkeypatch, state="g4", provider="github")
     assert first.status_code == 302
@@ -1719,7 +2034,7 @@ async def test_github_subject_is_numeric_account_id(app_client, github_on, monke
     _fake_httpx(
         monkeypatch,
         user={"id": 4242, "login": "octo-renamed", "email": "renamed@example.com"},
-        emails=None,
+        emails=[{"email": "renamed@example.com", "primary": True, "verified": True}],
     )
     before = await _user_count()
     _, second = await _callback(app_client, monkeypatch, state="g5", provider="github")
@@ -2314,7 +2629,7 @@ async def test_oauth_github_org_restrictions(app_client, github_on, monkeypatch)
     calls = _fake_httpx(
         monkeypatch,
         user=user,
-        emails=None,
+        emails=[{"email": "octo@example.com", "primary": True, "verified": True}],
         org_pages=[([{"login": "other-org"}], {})],
     )
     _, resp = await _callback(app_client, monkeypatch, state="org1", provider="github")
@@ -2324,7 +2639,7 @@ async def test_oauth_github_org_restrictions(app_client, github_on, monkeypatch)
     calls = _fake_httpx(
         monkeypatch,
         user=user,
-        emails=None,
+        emails=[{"email": "octo@example.com", "primary": True, "verified": True}],
         org_pages=[
             (
                 [{"login": "other-org"}],
@@ -2340,7 +2655,7 @@ async def test_oauth_github_org_restrictions(app_client, github_on, monkeypatch)
     calls = _fake_httpx(
         monkeypatch,
         user=user,
-        emails=None,
+        emails=[{"email": "octo@example.com", "primary": True, "verified": True}],
         org_pages=[([{"login": "acme"}], {})],
         orgs_status=403,
     )
@@ -2351,7 +2666,11 @@ async def test_oauth_github_org_restrictions(app_client, github_on, monkeypatch)
         "oauth_providers",
         json.dumps([{**gh, "allowed_email_domains": ["nope.example"]}]),
     )
-    calls = _fake_httpx(monkeypatch, user=user, emails=None)
+    calls = _fake_httpx(
+        monkeypatch,
+        user=user,
+        emails=[{"email": "octo@example.com", "primary": True, "verified": True}],
+    )
     _, resp = await _callback(app_client, monkeypatch, state="org4", provider="github")
     assert resp.headers["location"] == "http://localhost:5173/login?error=sign-in%20failed"
     assert not [c for c in calls if "/orgs" in c]
@@ -2369,7 +2688,12 @@ async def test_oauth_org_rejection_and_fetch_failure_audits_no_leak(
     monkeypatch.setattr(settings, "oauth_providers", json.dumps([gh]))
     user = {"id": 777, "login": "octocat", "email": "org-audit@example.com"}
     bus = _swap_recording_bus(monkeypatch)
-    _fake_httpx(monkeypatch, user=user, emails=None, org_pages=[([{"login": "other-org"}], {})])
+    _fake_httpx(
+        monkeypatch,
+        user=user,
+        emails=[{"email": "org-audit@example.com", "primary": True, "verified": True}],
+        org_pages=[([{"login": "other-org"}], {})],
+    )
     _, resp = await _callback(app_client, monkeypatch, state="oa1", provider="github")
     assert "sign-in%20failed" in resp.headers["location"]
     audits = _rejection_audits(bus)
@@ -2381,7 +2705,7 @@ async def test_oauth_org_rejection_and_fetch_failure_audits_no_leak(
     _fake_httpx(
         monkeypatch,
         user=user,
-        emails=None,
+        emails=[{"email": "org-audit@example.com", "primary": True, "verified": True}],
         org_pages=[([{"login": "acme-org"}], {})],
         orgs_status=403,
     )

@@ -160,16 +160,20 @@ class AuthService:
         first_name: str | None = None,
         last_name: str | None = None,
         allow_signup: bool | None = None,
+        email_verified: bool = False,
     ) -> User:
         """Find or create a user for an OAuth identity.
 
-        Links by (provider, subject) first so identity survives email changes;
-        falls back to the provider's unverified email claim on first connect,
-        so multiple providers sharing an email link to the same user. New
-        users are rejected when registration is off for this provider —
-        the `allow_signup` argument when given, else the global
+        Links by (provider, subject) first so identity survives email changes.
+        On first connect, the email fallback links to an existing user only
+        under the auto-link policy in settings: by default the provider must
+        affirmatively assert a verified email, and a local password account
+        whose email is not verified cannot be claimed by email; the
+        permissive value restores linking on any asserted email. New users
+        are rejected when registration is off for this provider — the
+        `allow_signup` argument when given, else the global
         AUTH_ALLOW_REGISTRATION — before any insert. Existing accounts are
-        not affected by either value."""
+        not affected by the signup values."""
         from src.models.oauth import OAuthAccount
 
         stmt = select(OAuthAccount).where(
@@ -193,6 +197,10 @@ class AuthService:
                     details={"email": user.email, "provider": provider},
                 )
                 return user
+        if settings.oauth_auto_link_verified_email_only and not email_verified:
+            from src.services.oauth import OAuthError
+
+            raise OAuthError("email is not verified", code="oauth_email_not_verified")
         # Derive first/last from display_name if not provided (OAuth often gives display_name)
         if not first_name and not last_name and display_name:
             first_name, last_name = self._split_display_name(display_name)
@@ -200,6 +208,15 @@ class AuthService:
             display_name or email.split("@")[0]
         )
         user = await self.get_by_email(email)
+        if (
+            settings.oauth_auto_link_verified_email_only
+            and user is not None
+            and user.password_hash
+            and user.email_verified_at is None
+        ):
+            from src.services.oauth import OAuthError
+
+            raise OAuthError("account email is not verified", code="oauth_account_email_unverified")
         if user is None:
             effective_allow_signup = (
                 settings.auth_allow_registration if allow_signup is None else allow_signup
