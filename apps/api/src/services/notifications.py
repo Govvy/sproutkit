@@ -23,15 +23,28 @@ DIGEST_TYPE = "*"
 DIGEST_EXCLUDED_TYPES = ("conversation_message",)
 CHANNELS = ("in-app", "email", "off")
 DEFAULT_CHANNEL = "in-app"
-# Preferences may only be written for a type the notification workflows emit,
-# so nobody can fill a member's table with rows nothing ever reads.
-KNOWN_TYPES = (
-    "workspace_invitation",
-    "member_joined",
-    "member_role_changed",
-    "member_removed",
-    *DIGEST_EXCLUDED_TYPES,
-)
+# Preferences may only be written for a registered type, so nobody can fill a
+# member's table with rows nothing ever reads. The registry is live: listing
+# and preference validation consult it at call time, so a type registered
+# later in the process becomes listed and writable with no other change.
+NOTIFICATION_TYPES: dict[str, str] = {}
+
+
+def register_notification_type(key: str, label: str) -> str:
+    existing = NOTIFICATION_TYPES.get(key)
+    if existing is not None:
+        if existing != label:
+            raise ValueError(f"notification type {key} already registered")
+        return key
+    NOTIFICATION_TYPES[key] = label
+    return key
+
+
+register_notification_type("workspace_invitation", "Workspace invitations")
+register_notification_type("member_joined", "New members")
+register_notification_type("member_role_changed", "Role changes")
+register_notification_type("member_removed", "Removed members")
+register_notification_type("conversation_message", "Conversation message")
 
 
 def unsubscribe_url_for(token: str, type: str, frontend_url: str) -> str:
@@ -566,7 +579,7 @@ class NotificationService:
         Raises ValueError on an unknown type or channel."""
         rows: list[NotificationPreference] = []
         for type, channel in channels.items():
-            if type not in KNOWN_TYPES:
+            if type not in NOTIFICATION_TYPES:
                 raise ValueError(f"unknown type {type!r}")
             if channel not in CHANNELS:
                 raise ValueError(f"invalid channel {channel!r}")
