@@ -17,6 +17,7 @@ from src.events.publisher import publish_audit
 from src.models.api_key import ApiKey
 from src.models.audit import AuditLogEntry
 from src.models.core import Invitation, Notification
+from src.models.oauth import OAuthAccount
 from src.models.user_profile import UserProfile
 from src.models.workspace import (
     ACTIVE_MEMBERSHIP_STATUSES,
@@ -379,6 +380,10 @@ class ProfileService:
         # stored secrets? per workspace, not user, skip
         # Delete profile explicitly (FK cascade would handle, but explicit for sqlite)
         await self._session.execute(delete(UserProfile).where(UserProfile.user_id == user_id))
+        # SQLite test DB has no FK pragma enforcement, so the cascade never
+        # fires there; left-behind rows would block re-sign-in on
+        # uq_oauth_provider_subject.
+        await self._session.execute(delete(OAuthAccount).where(OAuthAccount.user_id == user_id))
         # For conversations, handle participant cleanup: set user_id null?
         # But we can delete participations
         # Not required for MVP; leave.
@@ -448,6 +453,10 @@ class ProfileService:
             )
         await self._session.execute(
             delete(UserProfile).where(UserProfile.user_id == target_user_id)
+        )
+        # Explicit for SQLite (no FK pragma enforcement in tests; see delete_account).
+        await self._session.execute(
+            delete(OAuthAccount).where(OAuthAccount.user_id == target_user_id)
         )
         from src.models.conversation import ConversationParticipant
 

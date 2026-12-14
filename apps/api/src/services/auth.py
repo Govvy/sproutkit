@@ -285,6 +285,109 @@ class AuthService:
         )
         return user
 
+    # ------------------------------------------------- oauth identity links
+
+    async def list_oauth_identities(self, user_id: str) -> list:
+        from src.models.oauth import OAuthAccount
+
+        stmt = (
+            select(OAuthAccount)
+            .where(OAuthAccount.user_id == user_id)
+            .order_by(OAuthAccount.created_at, OAuthAccount.id)
+        )
+        return list((await self._session.execute(stmt)).scalars().all())
+
+    async def link_oauth_identity(
+        self, *, user_id: str, provider: str, subject: str, email: str | None
+    ):
+        """Attach an OAuth identity to an already-authenticated user.
+
+        Decided only by `user_id` (bound server-side at authorize start):
+        never looks the identity up by email, so it attaches to the session
+        user even when the provider email matches a different account. An
+        identity bound to a different user is rejected, never stolen."""
+        from src.models.oauth import OAuthAccount
+
+        user = await self._session.get(User, user_id)
+        if user is None:
+            raise AuthError("account not found", code="oauth_identity_not_found")
+        if not user.is_active:
+            raise AuthError("account is disabled", code="account_inactive")
+        stmt = select(OAuthAccount).where(
+            OAuthAccount.provider == provider, OAuthAccount.subject == subject
+        )
+        existing = (await self._session.execute(stmt)).scalar_one_or_none()
+        if existing is not None:
+            if existing.user_id != user_id:
+                raise AuthError(
+                    "this sign-in is already linked to another account",
+                    code="oauth_identity_linked",
+                )
+            if email and not existing.email:
+                existing.email = email
+                await self._session.commit()
+            return existing
+        link = OAuthAccount(user_id=user_id, provider=provider, subject=subject, email=email)
+        self._session.add(link)
+        from sqlalchemy.exc import IntegrityError
+
+        try:
+            await self._session.commit()
+        except IntegrityError:
+            await self._session.rollback()
+            existing = (await self._session.execute(stmt)).scalar_one_or_none()
+            if existing is not None and existing.user_id != user_id:
+                raise AuthError(
+                    "this sign-in is already linked to another account",
+                    code="oauth_identity_linked",
+                ) from None
+            if existing is None:
+                raise
+            if email and not existing.email:
+                existing.email = email
+                await self._session.commit()
+            return existing
+        await publish_audit(
+            self._bus,
+            workspace_id=None,
+            resource_type="user",
+            resource_id=user_id,
+            action="user.oauth_linked",
+            actor_user_id=user_id,
+            details={"provider": provider},
+        )
+        return link
+
+    async def unlink_oauth_identity(self, *, user_id: str, link_id: str) -> None:
+        """Detach an OAuth identity, refusing to strand a passwordless account."""
+        from src.models.oauth import OAuthAccount
+
+        link = await self._session.get(OAuthAccount, link_id)
+        if link is None or link.user_id != user_id:
+            raise AuthError("linked account not found", code="oauth_identity_not_found")
+        remaining = [row for row in await self.list_oauth_identities(user_id) if row.id != link.id]
+        user = await self._session.get(User, user_id)
+        has_password_method = (
+            user is not None and bool(user.password_hash) and settings.auth_password_enabled
+        )
+        if not remaining and not has_password_method:
+            raise AuthError(
+                "set a password before unlinking your only sign-in method",
+                code="oauth_last_sign_in_method",
+            )
+        provider = link.provider
+        await self._session.delete(link)
+        await self._session.commit()
+        await publish_audit(
+            self._bus,
+            workspace_id=None,
+            resource_type="user",
+            resource_id=user_id,
+            action="user.oauth_unlinked",
+            actor_user_id=user_id,
+            details={"provider": provider},
+        )
+
     def _is_superadmin_email(self, email: str) -> bool:
         """The SUPERADMIN_EMAIL account bootstraps as superuser on registration."""
         configured = settings.superadmin_email.strip().lower()

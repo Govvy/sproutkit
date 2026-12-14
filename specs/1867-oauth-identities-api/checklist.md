@@ -1,0 +1,15 @@
+# Checklist: Identities API for SSO account linking and unlinking (#1867)
+Spec: `specs/1867-oauth-identities-api/spec.md`. Plan: `specs/1867-oauth-identities-api/plan.md`.
+
+- [x] CHK001 — Does every issue AC map to a spec AC? Yes: link multiple (AC-1), unlink/last-method (AC-2), API key 401/403 (AC-3), already-linked-to-other (AC-4), audit (AC-5), deletion cleanup in test DB setup (AC-6); AC-7/8/9 derive from the list, link-token, and ownership requirements in the issue body.
+- [x] CHK002 — Does every FR map to at least one AC? Yes: FR-001/002→AC-1/8, FR-003→AC-1/4, FR-004/005→AC-7, FR-006→AC-2/9, FR-007→AC-2, FR-008→AC-9, FR-009→AC-3, FR-010→AC-4, FR-011→AC-5, FR-012→AC-6, FR-013→AC-2/4/9 via status/code assertions.
+- [x] CHK003 — Is every AC testable as written? Yes: each names an observable outcome (status, code, row presence, audit action, user count, token fields); T002–T006 write one test group per AC before implementation.
+- [x] CHK004 — Does every task name an AC or a polish purpose? Yes: T001–T015 carry AC tags, T016–T017 are marked Polish (smoke and quality gate).
+- [x] CHK005 — Is the spec free of file names and code, with clarifications decided? Yes: `spec.md` names no source files or functions (endpoint paths and audit action names are the observable contract), Status is Clarified, zero `[NEEDS CLARIFICATION]` markers, dependency handling recorded.
+- [x] CHK006 — Are all plan file paths verified to exist (or marked new)? Yes: every path was read/grepped on `dev` at 8208ef9d; the only new paths are the migration file (via `make db-new`) and `apps/api/tests/test_oauth_linking.py`.
+- [x] CHK007 — Does the plan avoid touching files owned by dependencies or siblings? Yes: no `main.py`/`settings.py`/`deps.py` edit, no web files (#1871), no cookie/nonce re-implementation (#1864) or email-gate changes (#1863); integration points are additive only.
+- [x] CHK008 — Is the last-sign-in-method definition measurable in tests? Yes: three cases (no password, password + disabled, password + enabled) in T003, driven by `settings.auth_password_enabled` monkeypatching already used in `test_oauth.py`.
+- [x] CHK009 — Is AC-6 verifiable in the test database setup specifically? Yes: T001 verifies no FK pragma exists and schema comes from `create_all`, so only the explicit delete in T012 can pass T006; a control identity guards against over-deletion.
+- [x] CHK010 — Are rollback and migration downgrade safe? Yes: plan states code-first rollback with the additive nullable column retained, downgrade drops display data only, and deploy order (new code needs the column, old code does not).
+- [x] CHK011 — Are open points for plan-check explicit and non-blocking for writing the plan? Yes: four listed (build_authorize_url contract under #1864, CONV-API-02 list deviation, 409/404 status choices, unlink CSRF absence); each is a small, localised change if the checker rules otherwise.
+- [x] CHK012 — Is `blocked` handling correct? Yes: spec and plan record that #1863/#1864 must merge first; the plan's build-time precondition re-verifies their surfaces, and label removal stays with the orchestrator (plan hand-off keeps `blocked`).
