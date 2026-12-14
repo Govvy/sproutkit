@@ -60,11 +60,14 @@ test("menu predicate: workspace/absent/invalid access keeps today's named-permis
   }
 });
 
-test("menu predicate: workspace-kind item naming a permission stays hidden with no workspace (AC-11)", () => {
+test("menu predicate: workspace-kind item stays hidden with no workspace, permission or not (AC-11)", () => {
   const ctx = { hasWorkspace: false, permissions: [] };
   assert.equal(projectMenuItemVisible({ permission: "member:read" }, ctx), false);
   assert.equal(projectMenuItemVisible({ access: "workspace", permission: "member:read" }, ctx), false);
   assert.equal(projectMenuItemVisible({ access: "bogus", permission: "member:read" }, ctx), false);
+  assert.equal(projectMenuItemVisible({ permission: null }, ctx), false);
+  assert.equal(projectMenuItemVisible({ access: "workspace", permission: null }, ctx), false);
+  assert.equal(projectMenuItemVisible({ access: "bogus", permission: null }, ctx), false);
 });
 
 test("menu predicate: user/public items pass with no workspace regardless of named permission (AC-11/AC-13)", () => {

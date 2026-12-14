@@ -38,8 +38,8 @@ export function toAbsolutePath(path: string): string {
 }
 
 /**
- * Menu visibility for a project item. "workspace" (and absent/invalid) keeps
- * today's named-permission rule exactly. "user"/"public" items pass for a
+ * Menu visibility for a project item. "workspace" (and absent/invalid) items
+ * need a workspace and keep today's named-permission rule. "user"/"public" items pass for a
  * user holding no workspace (no workspace permission exists to satisfy);
  * with a workspace, the named-permission rule still decides. UI visibility
  * only — the server remains the authority for every endpoint.
@@ -50,7 +50,7 @@ export function projectMenuItemVisible(
 ): boolean {
   const named = (p: string | null) =>
     p === null || ctx.permissions.includes("*") || ctx.permissions.includes(p);
-  if (normalizeProjectAccess(item.access) === "workspace") return named(item.permission);
+  if (normalizeProjectAccess(item.access) === "workspace") return ctx.hasWorkspace && named(item.permission);
   if (!ctx.hasWorkspace) return true;
   return named(item.permission);
 }
