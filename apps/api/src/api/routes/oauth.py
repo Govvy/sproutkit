@@ -20,17 +20,19 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.api.deps import get_container
+from src.api.deps import get_container, require_session_user, uuid_or_404
 from src.api.errors import ApiError, api_error
 from src.api.routes.auth import (
     _client_ip,
     _join_single_workspace_best_effort,
     _user_agent,
 )
+from src.core.dates import iso_or_none
 from src.core.security.cookies import (
     OAUTH_STATE_COOKIE_NAME,
     browser_flow,
     clear_oauth_state_cookie,
+    require_csrf,
     set_oauth_state_cookie,
     set_refresh_cookie,
 )
@@ -43,10 +45,12 @@ from src.services.oauth import (
     _single_line,
     build_authorize_url,
     claims_from_id_token,
+    consume_link_token,
     consume_state,
     exchange_code,
     fetch_userinfo,
     get_provider,
+    mint_link_token,
     normalize_identity,
 )
 
@@ -77,8 +81,10 @@ ALLOWED_OAUTH_ERRORS = frozenset(
     {
         "missing code or state",
         "invalid or expired state",
+        "invalid or expired link token",
         "sign-in failed",
         "registration is disabled",
+        "this sign-in is already linked to another account",
     }
 )
 
@@ -96,6 +102,62 @@ def _cleared(response: Response) -> Response:
     return response
 
 
+@router.post("/identities/link-token", status_code=201)
+async def oauth_link_token(
+    request: Request,
+    user=Depends(require_session_user),
+):
+    """Mint the single-use ticket the settings page hands to /authorize."""
+    get_auth_limiter().check(f"oauth:{_client_ip(request) or 'unknown'}:link")
+    # Minting the ticket commits the caller to the link and the flow ends in
+    # a redirect, so a cross-site POST here would be invisible to the
+    # victim's session.
+    require_csrf(request)
+    container = get_container(request)
+    return {"link_token": mint_link_token(container.cache, user.id)}
+
+
+@router.get("/identities")
+async def oauth_identities(
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+    user=Depends(require_session_user),
+):
+    """OAuth identities linked to the signed-in user, fixed server order."""
+    rows = await AuthService(db).list_oauth_identities(user.id)
+    response.headers["X-Total-Count"] = str(len(rows))
+    return [
+        {
+            "id": row.id,
+            "provider": row.provider,
+            "email": row.email,
+            "created_at": iso_or_none(row.created_at),
+        }
+        for row in rows
+    ]
+
+
+@router.delete("/identities/{link_id}", status_code=204)
+async def oauth_unlink(
+    link_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    user=Depends(require_session_user),
+):
+    container = get_container(request)
+    uuid_or_404(link_id, "OAuth identity")
+    try:
+        await AuthService(db, container.bus).unlink_oauth_identity(user_id=user.id, link_id=link_id)
+    except AuthError as exc:
+        status_code = (
+            status.HTTP_409_CONFLICT
+            if exc.code == "oauth_last_sign_in_method"
+            else status.HTTP_404_NOT_FOUND
+        )
+        raise api_error(status_code, exc) from None
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 @router.get("/{provider_id}/authorize")
 async def oauth_authorize(provider_id: str, request: Request):
     from src.services.oauth import _discovery
@@ -106,10 +168,24 @@ async def oauth_authorize(provider_id: str, request: Request):
         provider = get_provider(provider_id)
     except OAuthError as exc:
         raise api_error(status.HTTP_404_NOT_FOUND, exc) from None
+    # ?link=<token> attaches the identity to an already-signed-in user
+    # instead of running the sign-in branch in the callback. The token is
+    # consumed here, at authorization start, so a replay cannot reuse it.
+    link_user_id = None
+    raw_link = request.query_params.get("link")
+    if raw_link:
+        try:
+            link_user_id = consume_link_token(container.cache, raw_link)
+        except OAuthError:
+            return _error_redirect("invalid or expired link token")
     try:
         doc = await _discovery(provider, container.cache)
         url, browser_token = build_authorize_url(
-            provider, doc, container.cache, _redirect_uri(request, provider_id)
+            provider,
+            doc,
+            container.cache,
+            _redirect_uri(request, provider_id),
+            link_user_id=link_user_id,
         )
     except OAuthError as exc:
         raise api_error(status.HTTP_502_BAD_GATEWAY, exc) from None
@@ -191,6 +267,35 @@ async def oauth_callback(
         limiter.fail(key)
         return _cleared(_error_redirect("sign-in failed"))
     service = AuthService(db, container.bus)
+    link_user_id = saved.get("link_user_id")
+    if link_user_id:
+        # Link mode: decided only by the server-side state entry, before
+        # upsert_oauth_user, so the flow never reaches email-based lookup or
+        # auto-linking, creates no user, and issues no tokens. Every failure
+        # funnels through _error_redirect: the already-linked message is
+        # allowlisted, anything else (missing/inactive target) masks to the
+        # generic "sign-in failed". Exactly one limiter.fail() per failure.
+        try:
+            await service.link_oauth_identity(
+                user_id=link_user_id,
+                provider=identity["provider"],
+                subject=identity["subject"],
+                email=identity["email"],
+            )
+        except AuthError as exc:
+            logger.info(
+                "oauth link rejected provider=%s: %s",
+                _single_line(provider_id),
+                _single_line(exc),
+            )
+            limiter.fail(key)
+            return _cleared(_error_redirect(str(exc)))
+        one_time = secrets.token_urlsafe(32)
+        container.cache.set(
+            CODE_TTL_HINT + one_time,
+            {"type": "linked", "provider": provider_id},
+        )
+        return _cleared(RedirectResponse(_frontend_callback(one_time), status_code=302))
     try:
         user = await service.upsert_oauth_user(
             provider=identity["provider"],
@@ -264,6 +369,8 @@ async def oauth_token(
         raise ApiError(
             status.HTTP_400_BAD_REQUEST, "invalid or expired code", code="oauth_code_invalid"
         )
+    if entry.get("type") == "linked":
+        return {"linked": True, "provider": entry.get("provider")}
     if entry.get("type") == "2fa":
         from src.services.two_factor import TwoFactorService
 
