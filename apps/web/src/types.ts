@@ -212,6 +212,11 @@ export type NotificationPreferences = {
   digest_enabled: boolean;
 };
 
+export type NotificationType = {
+  key: string;
+  label: string;
+};
+
 export type Notification = {
   id: string;
   workspace_id: string;
