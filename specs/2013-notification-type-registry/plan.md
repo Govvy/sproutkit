@@ -7,7 +7,9 @@ Clarifications). Issue #2013 body AC-1..AC-5 are superseded by the spec's
 AC-1..AC-8 where they differ (label strings, delivery gating, endpoint path
 and auth are settled in the spec). Conventions touched:
 `CONV-API-01` (additive route under `/api/v1`), `CONV-API-02` (bare JSON
-array; see deviation note in Risks), `CONV-API-04` (existing route error
+array + `X-Total-Count` still set; no `parse_query`/`apply_query`, no pagination
+— deviation recorded as DECISIONS D-11 + Known deviations row, tasks T016/T017;
+see Risks), `CONV-API-04` (existing route error
 shape `422` + code `notification_preference_invalid`, unchanged),
 `CONV-AUTH-01`/`CONV-AUTH-03` (no `get_current_workspace_id` on the new
 handler; API keys authorized only through `require_key_permission` in
@@ -123,11 +125,14 @@ handler; API keys authorized only through `require_key_permission` in
    ```python
    @router.get("/types")
    async def list_notification_types(
+       response: Response,
        user=Depends(get_current_user),
        principal=Depends(resolve_auth_principal),
        _=Depends(require_key_permission(NOTIFICATION_READ)),
    ):
-       return [{"key": key, "label": label} for key, label in NOTIFICATION_TYPES.items()]
+       entries = [{"key": key, "label": label} for key, label in NOTIFICATION_TYPES.items()]
+       response.headers["X-Total-Count"] = str(len(entries))
+       return entries
    ```
 
    Dependencies are identical to `GET /preferences` (:107-114):
@@ -147,18 +152,32 @@ handler; API keys authorized only through `require_key_permission` in
    registration order (FR-012), matching this router's bare-response
    convention (`list_notifications` returns a bare list :92;
    `preferences_response` a bare dict :114). No pagination parameters are
-   declared or applied. No new service helper: the handler is a one-line
-   list comprehension over the live dict, so a later registration is visible
-   on the next request without any cache to invalidate.
+   declared or applied. The handler still sets `X-Total-Count` to
+   `str(len(entries))` (same pattern as `members.py:128`; `Response` is
+   already imported at `routes/notifications.py:5` and the header is already
+   in `expose_headers` at `main.py:202-203`, so no `main.py` change), as in
+   the D-10 precedent — bare-array body and no-pagination behaviour are
+   unchanged (FR-012/FR-013). Checked against the spec: FR-012/FR-013 and
+   AC-4 constrain the body, pagination and workspace scoping and say nothing
+   about response headers, so setting `X-Total-Count` does not contradict the
+   spec and `spec.md` is unchanged. No new service helper: the handler is a
+   list comprehension over the live dict plus the header, so a later
+   registration is visible on the next request without any cache to invalidate.
 
-6. **Test isolation for registry mutation — snapshot/restore fixture plus
-   unique keys.** The registry is process-global mutable state. Tests that
-   register throwaway types (AC-6) use a fixture in
-   `test_notification_preferences.py` that snapshots
-   `dict(NOTIFICATION_TYPES)` on entry and on teardown does
+6. **Test isolation for registry mutation — shared snapshot/restore fixture
+   in `conftest.py` plus unique keys.** The registry is process-global
+   mutable state. Tests that register throwaway types (AC-6) use the
+   `notification_types_snapshot` fixture defined in
+   `apps/api/tests/conftest.py` (the shared fixtures module, alongside
+   `app`/`app_client` at :175/:187 — confirmed present at `69923452`): it
+   snapshots `dict(NOTIFICATION_TYPES)` on entry and on teardown does
    `clear()` + `update(snapshot)` (same dict object, original order
-   restored), and each such test registers a unique key
-   (`zz_throwaway_2013…` namespace). This mirrors the permission-registry
+   restored). Both `test_notification_preferences.py` and
+   `test_profile_update.py` request the fixture by name — pytest supplies
+   `conftest.py` fixtures to every test module in the directory without an
+   import, so the twin-route test (T008) needs no import or copy. Each such
+   test registers a unique key (`zz_throwaway_2013…` namespace). This mirrors
+   the permission-registry
    precedent in `test_roles.py:355-384`
    (`test_guarded_permissions_accepts_external_register_permission` removes
    its probe permission from `PERMISSION_DEFINITIONS` and both catalog lists
@@ -175,13 +194,16 @@ Confirmed with `ls`/`grep`/`read` at `69923452` (line numbers below).
 | File | Change |
 |---|---|
 | `apps/api/src/services/notifications.py` | Replace `KNOWN_TYPES` (:26-34) with `NOTIFICATION_TYPES` dict + `register_notification_type` + five import-time registration calls (decisions 1-2). `DIGEST_TYPE`/`DIGEST_EXCLUDED_TYPES`/`CHANNELS`/`DEFAULT_CHANNEL` unchanged. `upsert_channels` :569 consults the live dict; error types/messages/order unchanged. Delivery section (:244-397, :552-560) untouched. |
-| `apps/api/src/api/routes/notifications.py` | Import `NOTIFICATION_TYPES` (:26 import line area); add `GET /types` handler after `get_preferences` (:114) with the exact deps of `GET /preferences` (decision 5). Update stale `KNOWN_TYPES` comment at :130. |
+| `apps/api/src/api/routes/notifications.py` | Import `NOTIFICATION_TYPES` (:26 import line area); add `GET /types` handler after `get_preferences` (:114) with the exact deps of `GET /preferences` plus `response: Response`, setting `X-Total-Count=str(len(entries))` (decision 5; `Response` already imported :5, header already exposed `main.py:202-203`). Update stale `KNOWN_TYPES` comment at :130. |
 | `apps/api/src/api/routes/profiles.py` | Comment only (:206): `KNOWN_TYPES` → registry wording. Behaviour unchanged; `upsert_channels` call at :204 already shared. |
-| `apps/api/tests/test_notification_preferences.py` | Registry unit tests (AC-1, AC-2), endpoint + auth-matrix tests (AC-4), live-registration tests (AC-6), sentinel/preference-shape pins (AC-3 own route, AC-8). Snapshot/restore fixture. |
+| `apps/api/tests/test_notification_preferences.py` | Registry unit tests (AC-1, AC-2), endpoint + auth-matrix tests (AC-4), live-registration tests (AC-6), sentinel/preference-shape pins (AC-3 own route, AC-8). Uses the shared `conftest.py` snapshot/restore fixture (decision 6). |
 | `apps/api/tests/test_notifications_requested.py` | AC-5 delivery-ungated test reusing `_payload`/`_deliver`/`_rows` (:44-77). |
-| `apps/api/tests/test_profile_update.py` | Twin-route throwaway-writable test (AC-3/AC-6 via other-member route), using existing `_add_member` (:46) / `ws_headers` helpers and mirroring :315/:330. |
+| `apps/api/tests/test_profile_update.py` | Twin-route throwaway-writable test (AC-3/AC-6 via other-member route), using existing `_add_member` (:46) / `ws_headers` helpers and mirroring :315/:330. Uses the shared `conftest.py` `notification_types_snapshot` fixture by name (no import; decision 6). |
+| `apps/api/tests/conftest.py` | Shared `notification_types_snapshot` fixture (decision 6): snapshot `dict(NOTIFICATION_TYPES)`, `clear()` + `update(snapshot)` on teardown. Requested by name from both test modules above; no other `conftest.py` change. |
+| `docs/product/DECISIONS.md` | D-11 entry (next ID after D-10) in D-10 format recording the CONV-API-02 deviation for `GET /notifications/types` (task T016). |
+| `docs/architecture/CONVENTIONS.md` | Extend the CONV-API-02 Known deviations row (:361, beside the D-10/support-users mention) with the `/notifications/types` deviation citing D-11 (task T017). |
 
-Explicitly not changed: `core/permissions.py` (mirror reference only),
+Explicitly not changed: `src/main.py` (`X-Total-Count` already in `expose_headers` :202-203), `core/permissions.py` (mirror reference only),
 `api/deps.py`, `api/routes/profiles.py` behaviour (`require_target_profile_update`
 guard at `deps.py:510-524` unchanged), schemas, models, migrations, web app
 (the #2016 follow-up owns the web switch, spec Out of Scope).
@@ -198,8 +220,9 @@ guard at `deps.py:510-524` unchanged), schemas, models, migrations, web app
   the two route comments and `upsert_channels`, all in this change).
 - **New additive endpoint** `GET /api/v1/notifications/types` (router mounted
   under `/api/v1` per CONV-API-01): bare JSON array of `{"key", "label"}`
-  objects in registration order, no pagination, no workspace scoping of the
-  result; authenticated session user, or API key holding
+  objects in registration order, `X-Total-Count` header set to the entry
+  count (already exposed in `main.py:202-203`), no pagination, no workspace
+  scoping of the result; authenticated session user, or API key holding
   `notification:read` under the inherited `require_key_permission` rules.
 - **Unchanged:** `GET`/`PUT /notifications/preferences` and the
   `/users/{user_id}/notification-preferences` twin keep the
@@ -233,14 +256,14 @@ both routes checked at :344-351), digest tests (:174, :215).
   `unknown type '<key>'` (pins today's mapping, `routes/notifications.py:129-135`);
   invalid channel 422 (existing test); registered type 200 round-trip
   (existing test). Twin route — existing unknown-type/channel 422 tests
-  (:330/:315) plus a new test: throwaway type registered under the fixture
-  is writable via `PUT /users/{id}/notification-preferences` (200, and the
+  (:330/:315) plus a new test: throwaway type registered under the shared
+  `conftest.py` fixture is writable via `PUT /users/{id}/notification-preferences` (200, and the
   target's own `GET /notifications/preferences` shows the channel, mirroring
   :310-312).
 - **AC-4 (endpoint + auth matrix):** session user → 200 bare array equal to
-  AC-2 entries, each object with only `key`/`label`, no `X-Total-Count`
-  dependency and no workspace header sent (proves no
-  `get_current_workspace_id`); unauthenticated → 401
+  AC-2 entries, each object with only `key`/`label`, `X-Total-Count`
+  header equal to `"5"` (`str(len(entries))`), and no workspace header sent
+  (proves no `get_current_workspace_id`); unauthenticated → 401
   `credentials_missing`; API key minted with `notification:read`
   (`POST /api/v1/api-keys`, precedent `test_profile_update.py:515-523`) +
   matching `X-Workspace-ID` → 200; same key without the header → 400
@@ -255,7 +278,8 @@ both routes checked at :344-351), digest tests (:174, :215).
   creates exactly one row for that type (`_count(user, type)`), while
   `upsert_channels` for the same type raises `ValueError("unknown type …")`.
   Ghost-uuid recipients are the established pattern (:256-260).
-- **AC-6 (live registration):** under the restore fixture, register a unique
+- **AC-6 (live registration):** under the shared `conftest.py`
+  `notification_types_snapshot` fixture, register a unique
   throwaway key+label; `GET /types` ends with `{"key": …, "label": …}`;
   `PUT /notifications/preferences {"channels": {throwaway: "email"}}` → 200
   and `_prefs` shows it; registering the same key with a different label
@@ -313,13 +337,22 @@ import-level smoke (fresh interpreter `import`-time registration).
   depending on execution order. Mitigation is decision 6 (snapshot/restore +
   unique keys + subprocess for AC-7); implementers must not add a
   non-fixture registration test.
-- **CONV-API-02 deviation (recorded, spec wins).** CONV-API-02 expects list
-  routes to parse/apply a `QuerySpec` and send `X-Total-Count`. `/types` is
-  a fixed, tiny, global registry, not a DB collection: FR-012/FR-013 require
-  a bare array with no pagination, following the `/preferences` bare-response
-  precedent in the same router. No `X-Total-Count`, no query parsing. If a
-  reviewer requires literal CONV-API-02 compliance, that contradicts FR-013;
-  the spec's Clarified decision governs.
+- **CONV-API-02 deviation (D-11 recorded in this PR; maintainer-gated).**
+  CONV-API-02 expects list routes to parse/apply a `QuerySpec` with
+  `parse_query`/`apply_query`, send `X-Total-Count`, and paginate. `/types`
+  is a fixed, tiny, global registry, not a DB collection: FR-012/FR-013
+  require a bare `[{key,label}]` array with no pagination and no workspace
+  scoping. Following the D-10 precedent for `GET /members/support-users`
+  (`DECISIONS.md:160-172`, `CONVENTIONS.md:361`, `members.py:128`), the
+  deviation is recorded in this PR — not only here: a new DECISIONS entry
+  D-11 (next ID after D-10, D-10 format) naming CONV-API-02 (task T016) and
+  a CONV-API-02 Known deviations row extension beside the D-10 row (task
+  T017) — and the handler still sets `X-Total-Count` to the entry count
+  (decision 5). Per `CONVENTIONS.md:22-25` and ADMISSION §5 item 1, changing
+  `DECISIONS.md` needs the maintainer: this plan and the PR-body Conventions
+  section name the CONV-API-02 deviation and the D-11 entry explicitly, the
+  deviation entry lands in this PR per the D-10 precedent, and the
+  maintainer approves it at merge (D-11 `Accepted: pending` until then).
 - **API-key callers need `X-Workspace-ID`** (inherited from
   `require_key_permission`, `deps.py:321,326-331`): a valid `notification:read`
   key without the header gets 400, not the listing. Identical to
