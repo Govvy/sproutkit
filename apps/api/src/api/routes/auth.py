@@ -535,7 +535,8 @@ async def set_password(
     (IP, email) limiter checked before any write, a two-factor code when
     TOTP is on, every session revoked on success. Refused while password
     sign-in is disabled (the reset route's explicit 403 gate) and when the
-    account already has a password (409 from the service guard)."""
+    account already has a password (409 here, before any code is consumed;
+    the service guard stays as backstop)."""
     key = _limit_key(request, user.email)
     get_auth_limiter().check(key)
     if not settings.auth_password_enabled:
@@ -547,6 +548,12 @@ async def set_password(
     service = AuthService(db, container.bus)
     fresh = await db.get(type(user), user.id)
     current = fresh or user
+    if current.password_hash is not None:
+        raise ApiError(
+            status.HTTP_409_CONFLICT,
+            "password already set",
+            code="password_already_set",
+        )
     if current.totp_enabled:
         if not body.code:
             raise ApiError(

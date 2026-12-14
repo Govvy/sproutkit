@@ -340,3 +340,45 @@ async def test_two_factor_user_needs_code(app_client):
         headers=headers,
     )
     assert resp.status_code == 204, resp.text
+
+
+async def test_already_set_refusal_does_not_consume_totp_code(app_client):
+    """R1 (review 6324158581): a refused already-set attempt must not burn a
+    valid single-use backup code — the same code still works afterwards."""
+    from src.core.security.totp import current_code, secret_from_base32
+
+    client = app_client
+    tokens = await register_user(client, "set11@example.com")
+    headers = auth_headers(tokens)
+    setup = await client.post("/api/v1/auth/2fa/setup", headers=headers)
+    assert setup.status_code == 200, setup.text
+    b32 = setup.json()["otpauth_uri"].split("secret=")[1].split("&")[0]
+    code = current_code(secret_from_base32(b32))
+    enabled = await client.post(
+        "/api/v1/auth/2fa/enable",
+        json={"setup_token": setup.json()["setup_token"], "code": code},
+        headers=headers,
+    )
+    assert enabled.status_code == 200, enabled.text
+    backup = enabled.json()["backup_codes"][0]
+
+    # Password already set: valid backup code -> 409, and the code survives.
+    resp = await client.post(
+        "/api/v1/auth/set-password",
+        json={"new_password": "Attempted1!", "code": backup},
+        headers=headers,
+    )
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["code"] == "password_already_set", resp.text
+
+    # The same single-use code still works on change-password.
+    resp = await client.post(
+        "/api/v1/auth/change-password",
+        json={
+            "current_password": "Password123!",
+            "new_password": "Newpass123!",
+            "code": backup,
+        },
+        headers=headers,
+    )
+    assert resp.status_code == 204, resp.text
