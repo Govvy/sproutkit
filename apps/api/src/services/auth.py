@@ -751,19 +751,21 @@ class AuthService:
         )
         return user
 
-    async def change_password(
+    async def _write_new_password(
         self,
         user: User,
         new_password: str,
         *,
+        action: str,
         ip_address: str | None = None,
         actor_user_id: str | None = None,
         workspace_id: str | None = None,
     ) -> User:
-        """Set a new password hash and revoke every refresh session.
+        """Hash the new password, revoke every refresh session, audit.
 
         Unlike revoke_other_sessions the current session dies too — the
-        caller must force a re-login. Same write pair reset_password does."""
+        caller must force a re-login. Same write pair reset_password does;
+        hash -> revoke-all -> commit -> audit order is load-bearing."""
         user.password_hash = PasswordHasher.hash(new_password)
         await self._session.execute(
             update(RefreshToken)
@@ -779,11 +781,50 @@ class AuthService:
             workspace_id=workspace_id,
             resource_type="user",
             resource_id=user.id,
-            action="user.password_changed",
+            action=action,
             actor_user_id=actor_user_id or user.id,
             ip_address=ip_address,
         )
         return user
+
+    async def change_password(
+        self,
+        user: User,
+        new_password: str,
+        *,
+        ip_address: str | None = None,
+        actor_user_id: str | None = None,
+        workspace_id: str | None = None,
+    ) -> User:
+        return await self._write_new_password(
+            user,
+            new_password,
+            action="user.password_changed",
+            ip_address=ip_address,
+            actor_user_id=actor_user_id,
+            workspace_id=workspace_id,
+        )
+
+    async def set_password(
+        self,
+        user: User,
+        new_password: str,
+        *,
+        ip_address: str | None = None,
+    ) -> User:
+        """Set a first password on a passwordless account (issue #1872).
+
+        The guard lives here so a stolen session cannot use this path to
+        bypass the current-password check on an account that already has a
+        password — that account keeps using change_password."""
+        if user.password_hash is not None:
+            raise AuthError("password already set", code="password_already_set")
+        return await self._write_new_password(
+            user,
+            new_password,
+            action="user.password_set",
+            ip_address=ip_address,
+        )
 
     async def request_verification(self, user: User) -> str:
         raw = self._mint_token(user.id, VERIFY_PURPOSE, VERIFY_TOKEN_TTL)

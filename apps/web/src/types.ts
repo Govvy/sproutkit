@@ -112,6 +112,8 @@ export type Identity = {
   single_workspace?: boolean;
   /** Bootstrap superuser (SUPERADMIN_EMAIL): manages global scheduled jobs. */
   is_superuser?: boolean;
+  /** True when the account has a password (own-session /me only). */
+  password_set?: boolean;
   profile?: UserProfile;
 };
 

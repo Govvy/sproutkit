@@ -42,6 +42,16 @@
       "link_error_already_linked": "This sign-in is already linked to another account.",
       "link_error_invalid_token": "This link has expired or was already used. Start linking again.",
       "link_error_generic": "Linking failed. Try again."
+    },
+    "set_password": {
+      "title": "Set password",
+      "description": "Set a password for this account. All sessions are revoked — sign in again afterwards with the new password or your provider.",
+      "new_password": "New password",
+      "confirm_password": "Confirm new password",
+      "two_factor_code": "Two-factor code",
+      "submit": "Set password",
+      "mismatch": "Passwords do not match.",
+      "failed": "Could not set the password."
     }
   }
 }
