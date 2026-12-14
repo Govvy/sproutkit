@@ -10,7 +10,7 @@ One area per label `area:<name>`. Each area file lists paths, entry points, conv
 | [web-app](web-app.md) | `area:web-app` | `apps/web/src/**`, `apps/web/{package.json,package-lock.json,vite.config.ts,tsconfig.json,index.html}` | Refine + shadcn/ui SPA and its unit tests |
 | [web-e2e](web-e2e.md) | `area:web-e2e` | `apps/web/e2e/**`, `apps/web/playwright*.ts` | Playwright specs against a mocked API |
 | [infra-ci](infra-ci.md) | `area:infra-ci` | `infra/**`, `.github/**`, `Makefile`, `scripts/{dev.py,nats.sh}`, `.pre-commit-config.yaml`, `package.json`, `package-lock.json` | Dev tooling, CI, Docker, Helm, Terraform |
-| [docs-agents](docs-agents.md) | `area:docs-agents` | `docs/*.md` (except `MIGRATIONS.md`, `WEBHOOKS.md`), `README.md`, `AGENTS.md`, `UPDATES.md`, `.agents/**`, `.codesight/**`, `.claude/**`, `plans/**`, `_bmad-output/**`, `review-artifacts/**` | Documentation and agent tooling |
+| [docs-agents](docs-agents.md) | `area:docs-agents` | `docs/*.md` (except `MIGRATIONS.md`, `WEBHOOKS.md`), `docs/auth/**`, `README.md`, `AGENTS.md`, `UPDATES.md`, `.agents/**`, `.codesight/**`, `.claude/**`, `plans/**`, `_bmad-output/**`, `review-artifacts/**` | Documentation and agent tooling |
 
 ## Tests
 

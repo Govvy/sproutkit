@@ -29,7 +29,9 @@ api:
   # restrictions, add "read:org" to the entry's scopes yourself; no code
   # appends it. Entries carry client_secret values: supply
   # them via a private values file or a pre-created secret, never commit
-  # populated values.
+  # populated values. The globals AUTH_ALLOW_REGISTRATION,
+  # AUTH_PASSWORD_ENABLED and OAUTH_AUTO_LINK_VERIFIED_EMAIL_ONLY have no
+  # values field; supply a non-default value through the secret.
   oauthProviders: []
   readinessProbe:
     path: /api/v1/readyz
