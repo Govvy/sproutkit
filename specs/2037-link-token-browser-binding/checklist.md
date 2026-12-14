@@ -1,0 +1,13 @@
+# Checklist: Bind the identity link token to the minting browser (#2037)
+
+- [x] CHK001 Is every AC measurable by a named test or an explicit regression run? Yes — T001–T005 map each AC to a service test, a route test with real cookie jars, or a named existing test; AC-7 is asserted by comparing failure locations.
+- [x] CHK002 Does every FR have at least one AC? Yes — FR-001→AC-1, FR-002→AC-2/AC-3, FR-003→AC-4, FR-004→AC-5/AC-6, FR-005→AC-7, FR-006→AC-8, FR-007→AC-9, FR-008→AC-10.
+- [x] CHK003 Does every AC appear in at least one task? Yes — AC-1:T002/T006/T008, AC-2:T001/T003/T007, AC-3:T001/T003/T007, AC-4:T001/T003/T007, AC-5:T001/T007, AC-6:T001/T007, AC-7:T003/T008, AC-8:T004/T008, AC-9:T005, AC-10:T002.
+- [x] CHK004 Is the "no frontend change" claim evidence-based? Yes — `startLink` and `httpClient` (`withCredentials: true`, same `API_URL` constant for mint POST and authorize navigation) were read at `origin/dev 91c5fec9`; the reasoning (host-only cookie, cookie Path covering authorize, Lax allowing top-level GET) is stated in the plan.
+- [x] CHK005 Are data/contract changes stated, including "none" where true? Yes — body/status unchanged, additive `Set-Cookie` only, no persisted data/migration/config/dependency changes, pre-deploy token behaviour named.
+- [x] CHK006 Is rollback defined and safe without a data migration? Yes — code-only revert; new cache entries remain readable by old code; leftover cookie inert and short-lived.
+- [x] CHK007 Are the touched CONV-* IDs listed with the deviation check done? Yes — CONV-API-01/03/04/07 and CONV-AUTH-01/02/03 addressed in the plan header; no `DECISIONS.md` deviation needed since no rule is deviated from.
+- [x] CHK008 Is there a smoke test beyond unit tests? Yes — T010 boots the documented dev stack on spare ports and checks `/healthz`, with process-group cleanup.
+- [x] CHK009 Were all file paths/functions confirmed with `ls`/`grep`? Yes — mint/consume callers grepped across `apps/api/src` (routes + tests only), cookie helpers and `Response`-param pattern read in `cookies.py`/`auth.py`, test helpers (`_assert_link_error_redirect`, `csrf_headers`, `app_client`) read in the test files.
+- [x] CHK010 Are the design alternatives and the chosen one's rationale recorded for plan-check? Yes — cookie-echo vs independent hashed secret compared in the plan, including the active-attacker case that disqualifies the echo design; fail-without-consume and last-mint-wins recorded as spec clarifications.
+- [x] CHK011 Does the plan keep the change to one PR area with no renames or project-owned paths (Admission Gate 2)? Yes — `Area: api`, four named files inside `apps/api/src` + tests, no migration, release-note line tasked in T011.
