@@ -3,7 +3,7 @@ SHELL := /bin/bash
 
 SUDO := $(shell [ "$$(id -u)" -eq 0 ] 2>/dev/null && echo "" || echo sudo)
 
-.PHONY: help setup check-node dev api api-install api-migrate api-seed api-test api-lint web web-install web-build web-test web-typecheck web-test-e2e hooks-install db-check upgrade-check label-contract db-squash db-new db-new-project db-history infra-up infra-down nats-up nats-down nats-status nats-logs release-notes release-candidate upstream-pull
+.PHONY: help setup check-node dev api api-install api-migrate api-seed api-test api-lint web web-install web-build web-test web-typecheck web-test-e2e hooks-install db-check upgrade-check label-contract check-settings-env db-squash db-new db-new-project db-history infra-up infra-down nats-up nats-down nats-status nats-logs release-notes release-candidate upstream-pull
 
 # USE_SQLITE=1 (env or `make <target> USE_SQLITE=1`): use the per-checkout
 # sqlite dev DB (apps/api/dev.db) instead of embedded postgres. Exported so it
@@ -38,6 +38,7 @@ help:
 	@echo "  make hooks-install install pre-commit hooks (uv tool install pre-commit first)"
 	@echo "  make db-check     migration hygiene: template + project heads, models match migrations"
 	@echo "  make upgrade-check  upgrade every tag in scripts/upgrade-tags.txt to this tree (needs git tags)"
+	@echo "  make check-settings-env  fail when a setting has no .env.example entry"
 	@echo "  make label-contract  (fleet) fleet label contract: .agents/ labels match docs/FLEET.md"
 	@echo "  make release-notes BASE=main HEAD=dev  (fleet) release-note slices grouped by area (promotion PR body)"
 	@echo "  make release-candidate SHA=<sha>  run a promotion candidate locally (worktree + setup + checklist + dev)"
@@ -150,6 +151,9 @@ upgrade-check:
 
 label-contract:
 	./scripts/check-label-contract.sh
+
+check-settings-env:
+	./scripts/check-settings-env.sh
 
 db-squash:
 	./scripts/db-squash.sh

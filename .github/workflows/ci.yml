@@ -125,6 +125,14 @@ jobs:
         run: bash scripts/upgrade-check.test.sh
       - run: make upgrade-check
 
+  check-settings-env:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+      - run: make check-settings-env
+
   # Advisory in derived projects (a red report is review input, never a gate),
   # skipped as a report in the template repo itself (where it runs the script's
   # self-test instead). Derived projects reach this job through the template

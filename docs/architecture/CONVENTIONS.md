@@ -342,7 +342,7 @@ Source: `apps/api/src/settings.py`, `apps/api/.env.example`, `docs/FEATURE_FLAGS
 - **CONV-CFG-02** A new setting is a field in `apps/api/src/settings.py` and an entry in
   `apps/api/.env.example` with a comment. Secrets are not committed.
   Why: the template file is the list of what an operator can set.
-  Check: `grep -oE '^    [a-z_0-9]+ *:' apps/api/src/settings.py | tr -d ' :' | tr a-z A-Z | while read v; do grep -qE "^#? *$v=" apps/api/.env.example || echo "missing $v"; done` prints only the names listed under CONV-CFG-02 in Known deviations.
+  Check: `./scripts/check-settings-env.sh` prints nothing and exits zero.
 - **CONV-CFG-03** A feature flag is a workspace flag per `docs/FEATURE_FLAGS.md`: a snake_case
   key in `workspaces.flags`, default on, read as `(workspace.flags or {}).get(key) is False`.
   A new flag adds a row to the registry table and a line under "Where flags are enforced" in
@@ -365,7 +365,6 @@ adding a new one needs a DECISIONS entry.
 | CONV-API-04 | `apps/api/src/services/profile_helpers.py`, `profiles.py` and `search_export.py` raise `ApiError` (an HTTP error) from the service layer instead of a `CodedError`. |
 | CONV-AUTH-03 | `apps/api/src/api/routes/jobs.py` (lines 237 and 280) checks `api_key.permissions` inside the route for the `/jobs/{id}` and run routes. |
 | CONV-DATA-05 | `apps/api/src/api/routes/admin.py` (two routes) and `notifications.py` call `db.commit()`. |
-| CONV-CFG-02 | `AUTH_IP_MAIL_MAX_ATTEMPTS` and `AUTH_IP_MAIL_WINDOW_SECONDS` are settings with no `.env.example` entry. |
 | CONV-FE-01, 02, 03 | `pages/settings/workspace/sections/RolesSection.tsx` creates roles in a dialog with `useCreate`. `MembersPage.tsx` uses `ListView` but invites from an inline form with `useCreate`. `WorkspaceCreatePage.tsx` uses `PageHeader` and `useCreate` instead of `CreateView` and `useForm`. `ReceivedInvitationsPage.tsx` complies. |
 | CONV-FE-04 | `useNavigate` is used in `AuthConfig.tsx`, `AppLayout.tsx`, `NotificationCenter.tsx`, `NotFoundPage.tsx`, `LoginPage.tsx`, `InvitationAcceptPage.tsx`, `WorkspaceCreatePage.tsx` and `settings/workspace/sections/GeneralSection.tsx`. |
 | CONV-FE-05 | `ForgotPasswordPage.tsx`, `ResetPasswordPage.tsx` and `VerifyEmailPage.tsx` call `fetch` directly; they run before a session exists. |
@@ -387,4 +386,4 @@ them.
 | CONV-API-02, 03 | Pytest test over the app's routes: list routes set `X-Total-Count`; `DELETE` routes declare 204; create `POST` routes declare 201. | #1826 |
 | CONV-API-05 | Already enforced by `apps/api/tests/test_uuid_ids.py`; add a test that every `uuid.UUID`-typed path param is in `FRAMEWORK_VALIDATED_UUID_ROUTES`. | #1828 |
 | CONV-DATA-03, 04, 06 | `find` and `grep` commands above in the `make conventions-check` target. | #1822, #1828 |
-| CONV-CFG-02 | Script from the Check above, failing on any name not in `.env.example`; fix the two known names first. | #1827 |
+| CONV-CFG-02 | Implemented as `scripts/check-settings-env.sh` via `make check-settings-env` (always-on CI). | #1827 |
