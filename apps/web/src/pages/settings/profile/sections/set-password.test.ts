@@ -31,6 +31,10 @@ test("setPasswordValid requires the existing policy, a match, and the code when 
   assert.equal(setPasswordValid("Newpass123!", "Otherpass1!", "", false), false);
   // Match at policy length validates without a code when 2FA is off.
   assert.equal(setPasswordValid("Newpass123!", "Newpass123!", "", false), true);
+  // Over the 72-char server bound never validates (matching pair included);
+  // exactly 72 still does.
+  assert.equal(setPasswordValid("x".repeat(73), "x".repeat(73), "", false), false);
+  assert.equal(setPasswordValid("x".repeat(72), "x".repeat(72), "", false), true);
   // With 2FA on, a 6+ char code is required as well.
   assert.equal(setPasswordValid("Newpass123!", "Newpass123!", "", true), false);
   assert.equal(setPasswordValid("Newpass123!", "Newpass123!", "12345", true), false);
