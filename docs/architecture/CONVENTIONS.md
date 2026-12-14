@@ -358,7 +358,7 @@ adding a new one needs a DECISIONS entry.
 | Rule | Deviation |
 |---|---|
 | CONV-EVT-02 | `apps/api/src/services/conversations.py:746` builds the subject as `Subjects.CONVERSATIONS + ".renamed"` behind a `hasattr` fallback. The constant exists, so the fallback is dead code. |
-| CONV-API-02 | `apps/api/src/api/routes/conversations.py` builds its list queries without `apply_query`. `GET /members/support-users` in `apps/api/src/api/routes/members.py` returns the whole designated set in a fixed server order without `parse_query`/`apply_query` (D-10). |
+| CONV-API-02 | `apps/api/src/api/routes/conversations.py` builds its list queries without `apply_query`. `GET /members/support-users` in `apps/api/src/api/routes/members.py` returns the whole designated set in a fixed server order without `parse_query`/`apply_query` (D-10). `GET /auth/oauth/identities` in `apps/api/src/api/routes/oauth.py` returns the caller's whole linked set in a fixed server order without `parse_query`/`apply_query` (D-11). |
 | CONV-API-04 | `apps/api/src/services/profile_helpers.py`, `profiles.py` and `search_export.py` raise `ApiError` (an HTTP error) from the service layer instead of a `CodedError`. |
 | CONV-AUTH-03 | `apps/api/src/api/routes/jobs.py` (lines 237 and 280) checks `api_key.permissions` inside the route for the `/jobs/{id}` and run routes. |
 | CONV-DATA-05 | `apps/api/src/api/routes/admin.py` (two routes) and `notifications.py` call `db.commit()`. |

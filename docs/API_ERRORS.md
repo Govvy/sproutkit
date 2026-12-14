@@ -135,6 +135,9 @@ Used when an error is raised without a specific code.
 | `oauth_email_not_verified` | SSO auto-link refused: the provider did not affirmatively assert a verified email. |
 | `oauth_error` | Single sign-on failed (generic). |
 | `oauth_identity_linked` | This sign-in identity is linked to another account. |
+| `oauth_identity_not_found` | The linked sign-in identity was not found for this account. |
+| `oauth_last_sign_in_method` | Unlinking would leave the account with no sign-in method. |
+| `oauth_link_token_invalid` | The link token is invalid or expired. |
 | `oauth_provider_invalid_response` | The provider returned a malformed response. |
 | `oauth_provider_misconfigured` | The provider is not configured correctly. |
 | `oauth_provider_restricted` | The provider refused the account under its configured sign-in restrictions. |

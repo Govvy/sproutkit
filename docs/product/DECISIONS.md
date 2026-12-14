@@ -173,6 +173,23 @@ conversations list, which also builds its list queries without `apply_query`.
 
 ---
 
+## D-11 — The linked-identities listing has a fixed order and no client query
+
+**Accepted:** pending — accepted when the maintainer merges the PR that adds it
+
+**Decision:** `GET /auth/oauth/identities` deviates from CONV-API-02: it does not parse the
+query with `parse_query` or apply it with `apply_query`, and it returns the caller's whole
+linked set with no pagination. The order is fixed by the server (linked date, then id), so
+there is no client-selectable sort or filter for the query machinery to apply. The route
+still returns a JSON array and sets `X-Total-Count`. `parse_query`'s default limit would
+silently truncate the list.
+
+**Means:** the deviation is recorded under CONV-API-02 in
+[CONVENTIONS.md](../architecture/CONVENTIONS.md) Known deviations, alongside the
+conversations list and the designated-support listing (D-10), which have the same shape.
+
+---
+
 ## Open — not decided
 
 ### O-1 — Repository visibility
