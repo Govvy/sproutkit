@@ -141,7 +141,13 @@ class Settings(BaseSettings):
     auth_password_enabled: bool = True
     # Generic OIDC/OAuth2 providers as a JSON list. Each entry:
     # {id, display_name?, discovery_url?, issuer?, authorize_url?, token_url?,
-    #  userinfo_url?, jwks_uri?, client_id, client_secret, scopes?}.
+    #  userinfo_url?, emails_url?, orgs_url?, jwks_uri?, client_id,
+    #  client_secret, scopes?, allowed_email_domains?, allowed_hd?,
+    #  allowed_tids?, allowed_github_orgs?, allow_signup?}.
+    # Policy keys are spelled exactly as shown; unknown keys are ignored.
+    # allowed_* are lists of strings (absent or empty = unrestricted);
+    # orgs_url is required when allowed_github_orgs is non-empty;
+    # allow_signup is a JSON boolean (absent = AUTH_ALLOW_REGISTRATION).
     # discovery_url (or issuer + /.well-known/openid-configuration) covers
     # Google/Microsoft Entra/Okta/GitLab; explicit endpoint URLs cover
     # non-OIDC providers like GitHub. Secrets come from env, never committed.

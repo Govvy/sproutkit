@@ -137,6 +137,7 @@ Used when an error is raised without a specific code.
 | `oauth_identity_linked` | This sign-in identity is linked to another account. |
 | `oauth_provider_invalid_response` | The provider returned a malformed response. |
 | `oauth_provider_misconfigured` | The provider is not configured correctly. |
+| `oauth_provider_restricted` | The provider refused the account under its configured sign-in restrictions. |
 | `oauth_provider_unknown` | The sign-in provider is unknown. |
 | `oauth_provider_unreachable` | The provider could not be reached. |
 | `oauth_signing_key_missing` | The provider's signing key was not found. |

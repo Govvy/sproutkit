@@ -159,6 +159,7 @@ class AuthService:
         display_name: str | None = None,
         first_name: str | None = None,
         last_name: str | None = None,
+        allow_signup: bool | None = None,
         email_verified: bool = False,
     ) -> User:
         """Find or create a user for an OAuth identity.
@@ -169,7 +170,10 @@ class AuthService:
         affirmatively assert a verified email, and a local password account
         whose email is not verified cannot be claimed by email; the
         permissive value restores linking on any asserted email. New users
-        are rejected when AUTH_ALLOW_REGISTRATION is off — before any insert."""
+        are rejected when registration is off for this provider — the
+        `allow_signup` argument when given, else the global
+        AUTH_ALLOW_REGISTRATION — before any insert. Existing accounts are
+        not affected by the signup values."""
         from src.models.oauth import OAuthAccount
 
         stmt = select(OAuthAccount).where(
@@ -214,7 +218,10 @@ class AuthService:
 
             raise OAuthError("account email is not verified", code="oauth_account_email_unverified")
         if user is None:
-            if not settings.auth_allow_registration:
+            effective_allow_signup = (
+                settings.auth_allow_registration if allow_signup is None else allow_signup
+            )
+            if not effective_allow_signup:
                 raise AuthError("registration is disabled", code="registration_disabled")
             email = email.lower()
             user = User(
