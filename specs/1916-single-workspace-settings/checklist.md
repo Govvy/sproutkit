@@ -1,0 +1,17 @@
+# Checklist — #1916 Single-workspace Workspace Settings visibility
+
+- [x] CHK001 Does every AC-1..AC-10 appear in at least one task? (AC-1: T001/T008; AC-2: T001; AC-3: T003; AC-4: T002; AC-5: T006/T011; AC-6: T004/T005/T009/T010/T014; AC-7: T004/T007/T009; AC-8: T005/T010/T011; AC-9: T011/T012; AC-10: T013.)
+- [x] CHK002 Does every FR map to an AC? (FR-001→AC-1/AC-4; FR-002→AC-1/AC-3; FR-003→AC-3/AC-4; FR-004→AC-2; FR-005→AC-5/AC-6; FR-006→AC-7; FR-007→AC-8; FR-008→AC-9; FR-009→AC-10.)
+- [x] CHK003 Does every task name an AC or a polish purpose? (T014 carries `[Polish]`.)
+- [x] CHK004 Is the entry rule stated with evidence, including the editor/viewer consequence in both modes? (Yes: AppLayout.tsx:308,315-321; role-name.ts:19-22; permissions.py:158-184.)
+- [x] CHK005 Is AC-3 verified against today's code instead of assumed? (Yes: WorkspaceSettingsLayout.tsx:74-87, types.ts:78-83, registered-section.test.ts:25-38; no layout/registry code change planned.)
+- [x] CHK006 Is the leave decision (UI hide now, server guard deferred) stated with its evidence and a named follow-up? (Yes: plan "Leave" section — services/workspaces.py:650-674,371-375; auth.py:199,358,432-439 auto-rejoin; task T014.)
+- [x] CHK007 Are all leave affordances audited, not only the profile one? (Yes: grep over apps/web/src found only WorkspacesSection.tsx:107-113; GeneralSection has none.)
+- [x] CHK008 Does multi-workspace behaviour stay identical by construction? (Yes: entry condition only loses a conjunct that was false-permitting in multi mode; danger-zone wrapper is always true when multi; retained multi-mode specs listed under AC-8.)
+- [x] CHK009 Are the named files and functions confirmed by ls/grep/read on this branch? (Yes: AppLayout.tsx, GeneralSection.tsx, WorkspacesSection.tsx, WorkspaceSettingsLayout.tsx, registry.ts, types.ts, mock-api.ts and the six e2e specs all read with line numbers.)
+- [x] CHK010 Does the plan add no dependency, backend, migration, config, route or i18n change? (Yes: "Data and contract changes: None"; no new UI strings, so CONV-FE-08 is not triggered.)
+- [x] CHK011 Are CONV IDs listed? (Yes: CONV-AUTH-05 touched; CONV-AUTH-04, CONV-FE-07, CONV-FE-08 checked; CONV-FE-01/02/03 and CONV-FE-04 deviations noted untouched.)
+- [x] CHK012 Is the test scope honest about `node --test` limits (CONV-FE-07)? (Yes: no `.tsx` extraction; e2e renders the real components, existing pure-module tests cover the unchanged predicates.)
+- [x] CHK013 Is the smoke test the smallest documented real run, with its source? (Yes: `make web-build` plus targeted Playwright files; Makefile:207-220, playwright.config.ts webServer.)
+- [x] CHK014 Is any spec gap flagged instead of silently changing requirements? (Yes: two — the server leave rule stays open per FR-009/Out of Scope, filed as T014; the issue body's claim that GeneralSection already hid leave does not match the code, and the stale `settings.py:192-194` comment is handed to the follow-up.)
+- [x] CHK015 Was area context present? (Yes: `.agents/areas/web-app.md` and `web-e2e.md` read; not missing.)
