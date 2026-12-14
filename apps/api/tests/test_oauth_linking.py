@@ -152,6 +152,16 @@ def _redirect_error(resp) -> str:
     return query["error"][0] if "error" in query else ""
 
 
+def _assert_link_error_redirect(resp, error: str) -> None:
+    """Link-mode failures land on the profile security page, allowlisted."""
+    assert resp.status_code == 302, resp.text
+    location = resp.headers["location"]
+    prefix = f"{settings.frontend_url.rstrip('/')}/settings/profile/security?error="
+    assert location.startswith(prefix), location
+    assert _redirect_error(resp) == error
+    assert error in oauth_routes.ALLOWED_OAUTH_ERRORS
+
+
 # ---------------------------------------------------------------- AC-1
 
 
@@ -282,7 +292,7 @@ async def test_identity_owned_by_another_user_is_not_stolen(app_client, oauth_on
     )
     assert resp.status_code == 302
     assert "code=" not in resp.headers["location"]
-    assert _redirect_error(resp) == "this sign-in is already linked to another account"
+    _assert_link_error_redirect(resp, "this sign-in is already linked to another account")
     owner_links = await _links_for(owner_id)
     assert len(owner_links) == 1 and owner_links[0].subject == "sub-1"
     assert await _links_for(victim_id) == []
@@ -349,7 +359,7 @@ async def test_link_callback_deleted_user_generic_failure_one_charge(
         headers={"Cookie": f"oauth_state={browser_token}"},
     )
     assert resp.status_code == 302, resp.text
-    assert _redirect_error(resp) == "sign-in failed"
+    _assert_link_error_redirect(resp, "sign-in failed")
     assert "code=" not in resp.headers["location"]
     assert await _user_count() == before
     async with SessionFactory() as s:
@@ -383,7 +393,7 @@ async def test_link_callback_inactive_user_generic_failure(app_client, oauth_on,
         headers={"Cookie": f"oauth_state={browser_token}"},
     )
     assert resp.status_code == 302, resp.text
-    assert _redirect_error(resp) == "sign-in failed"
+    _assert_link_error_redirect(resp, "sign-in failed")
     assert await _links_for(user_id) == []
     assert await _user_count() == before
 
@@ -412,8 +422,99 @@ async def test_authorize_carries_link_user_id_and_replay_refused(app_client, oau
         f"{LINK}/testidp/authorize?link={link_token}", follow_redirects=False
     )
     assert replay.status_code == 302
-    assert _redirect_error(replay) == "invalid or expired link token"
+    _assert_link_error_redirect(replay, "invalid or expired link token")
     assert unquote(replay.headers["location"]).find("error=invalid or expired link token") >= 0
+
+
+async def test_link_callback_provider_mismatch_redirects_to_profile(
+    app_client, oauth_on, monkeypatch
+):
+    """F1: saved state is known (link mode) but provider differs -> profile."""
+    _, user_id = await _sign_up(app_client, "mismatch-link@example.com")
+    _seed_state("s-mismatch", link_user_id=user_id, provider="other-provider")
+    resp = await app_client.get(
+        f"{LINK}/testidp/callback?code=authcode&state=s-mismatch",
+        follow_redirects=False,
+        headers={"Cookie": f"oauth_state={_BROWSER_TOKEN}"},
+    )
+    _assert_link_error_redirect(resp, "invalid or expired state")
+
+
+async def test_link_callback_browser_token_mismatch_redirects_to_profile(
+    app_client, oauth_on, monkeypatch
+):
+    """F1: saved state is known (link mode) but browser token differs -> profile."""
+    _, user_id = await _sign_up(app_client, "browser-mismatch@example.com")
+    _seed_state("s-browser-mismatch", link_user_id=user_id)
+    resp = await app_client.get(
+        f"{LINK}/testidp/callback?code=authcode&state=s-browser-mismatch",
+        follow_redirects=False,
+        headers={"Cookie": "oauth_state=wrong-token"},
+    )
+    _assert_link_error_redirect(resp, "invalid or expired state")
+
+
+async def test_link_callback_identity_failure_redirects_to_profile(
+    app_client, oauth_on, monkeypatch
+):
+    """F1: discovery/exchange fails in link mode -> profile, generic message."""
+    _, user_id = await _sign_up(app_client, "identity-fail@example.com")
+    _mock_oauth(monkeypatch, sub="sub-fail", email="identity-fail@example.com")
+
+    async def boom(provider, doc, *, code, redirect_uri, code_verifier):
+        raise oauth_svc.OAuthError("provider unavailable")
+
+    monkeypatch.setattr(oauth_routes, "exchange_code", boom)
+    _seed_state("s-identity-fail", link_user_id=user_id)
+    monkeypatch.setattr(oauth_routes, "_redirect_uri", lambda req, pid: "http://test/cb")
+    resp = await app_client.get(
+        f"{LINK}/testidp/callback?code=authcode&state=s-identity-fail",
+        follow_redirects=False,
+        headers={"Cookie": f"oauth_state={_BROWSER_TOKEN}"},
+    )
+    _assert_link_error_redirect(resp, "sign-in failed")
+    assert await _links_for(user_id) == []
+
+
+async def test_non_link_callback_failures_stay_on_login(app_client, oauth_on, monkeypatch):
+    """F1 control: the same saved-known failures without link mode keep /login."""
+    prefix = f"{settings.frontend_url.rstrip('/')}/login?error="
+    _seed_state("s-plain-mismatch", provider="other-provider")
+    resp = await app_client.get(
+        f"{LINK}/testidp/callback?code=authcode&state=s-plain-mismatch",
+        follow_redirects=False,
+        headers={"Cookie": f"oauth_state={_BROWSER_TOKEN}"},
+    )
+    assert resp.status_code == 302
+    assert resp.headers["location"].startswith(prefix), resp.headers["location"]
+    assert _redirect_error(resp) == "invalid or expired state"
+
+    _seed_state("s-plain-browser")
+    resp = await app_client.get(
+        f"{LINK}/testidp/callback?code=authcode&state=s-plain-browser",
+        follow_redirects=False,
+        headers={"Cookie": "oauth_state=wrong-token"},
+    )
+    assert resp.status_code == 302
+    assert resp.headers["location"].startswith(prefix), resp.headers["location"]
+    assert _redirect_error(resp) == "invalid or expired state"
+
+    _mock_oauth(monkeypatch, sub="sub-plain", email="plain@example.com")
+
+    async def boom(provider, doc, *, code, redirect_uri, code_verifier):
+        raise oauth_svc.OAuthError("provider unavailable")
+
+    monkeypatch.setattr(oauth_routes, "exchange_code", boom)
+    _seed_state("s-plain-identity")
+    monkeypatch.setattr(oauth_routes, "_redirect_uri", lambda req, pid: "http://test/cb")
+    resp = await app_client.get(
+        f"{LINK}/testidp/callback?code=authcode&state=s-plain-identity",
+        follow_redirects=False,
+        headers={"Cookie": f"oauth_state={_BROWSER_TOKEN}"},
+    )
+    assert resp.status_code == 302
+    assert resp.headers["location"].startswith(prefix), resp.headers["location"]
+    assert _redirect_error(resp) == "sign-in failed"
 
 
 def test_link_token_service_single_use_and_expiry():
