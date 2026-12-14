@@ -26,6 +26,7 @@ class Subjects:
 
     NOTIFICATIONS = "notifications"
     NOTIFICATIONS_CREATED = "notifications.created"
+    NOTIFICATIONS_REQUESTED = "notifications.requested"
 
     CONVERSATIONS = "conversations"
     CONVERSATION_MESSAGE_CREATED = "conversations.message.created"
@@ -63,6 +64,7 @@ TRANSIENT_SUBJECTS: set[str] = {
 
 
 ALL = [
+    Subjects.NOTIFICATIONS_REQUESTED,
     Subjects.NOTIFICATIONS_CREATED,
     Subjects.CONVERSATION_MESSAGE_CREATED,
     Subjects.CONVERSATION_MESSAGE_LIVE,

@@ -5,6 +5,10 @@ const WORKSPACE_PREFIX = "tf_workspace_id:";
 const LEGACY_WORKSPACE_KEY = "tf_workspace_id";
 const PENDING_INVITATION_KEY = "tf_pending_invitation";
 const RETURN_TO_KEY = "tf_return_to";
+const LAST_SIGNIN_METHOD_KEY = "tf_last_signin_method";
+const PENDING_SIGNIN_METHOD_KEY = "tf_pending_signin_method";
+
+export const PASSWORD_SIGNIN_METHOD = "password";
 
 /**
  * Storage wrapper resilient to blocked/partitioned storage (e.g. sandboxed
@@ -84,30 +88,15 @@ function notifyTokensChanged(): void {
 // cookie (JS can never read it) and nothing persistent may hold either token.
 let accessToken: string | null = null;
 
-// Signed-in marker: set whenever a session is established (login, register,
-// refresh, OAuth exchange, 2FA login) and cleared on logout. Lets the silent
-// refresh short-circuit for visitors who never signed in, so logged-out
-// boots never POST /auth/refresh just to learn they are logged out. A stale
-// "1" (e.g. cookie cleared server-side) only costs one failed refresh.
-const SESSION_KEY = "tf_has_session";
-
-export const sessionHint = {
-  get: () => storage.get(SESSION_KEY) === "1",
-  set: () => storage.set(SESSION_KEY, "1"),
-  clear: () => storage.remove(SESSION_KEY),
-};
-
 export const tokenStore = {
   getAccess: () => accessToken,
   setTokens: (access: string) => {
     accessToken = access;
-    sessionHint.set();
     notifyTokensChanged();
   },
   clear: () => {
     accessToken = null;
     storage.remove(IDENTITY_KEY);
-    sessionHint.clear();
     // Only the legacy shared workspace key is safe to drop blindly: the
     // per-user entry belongs to whoever logs in next and is restored then.
     storage.remove(WORKSPACE_PREFIX + "legacy");
@@ -122,7 +111,6 @@ export const tokenStore = {
   clearForUser: (userId?: string | null) => {
     accessToken = null;
     storage.remove(IDENTITY_KEY);
-    sessionHint.clear();
     storage.remove(PENDING_INVITATION_KEY);
     // An explicit logout returns nowhere, so a destination recorded by an
     // earlier guard redirect must not survive into the next sign-in.
@@ -194,8 +182,9 @@ export const workspaceStore = {
 
 /**
  * Reset the outgoing session's selection state before new tokens land.
- * Called by `postCredentials()` on every sign-in path (login, register, 2FA,
- * OAuth code exchange): the in-memory active id is read synchronously by the
+ * Called by `postCredentials()` on the sign-in paths it wraps (login,
+ * register, 2FA) and directly by the OAuth code exchange before its POST:
+ * the in-memory active id is read synchronously by the
  * header and the dataProvider, so a stale one would scope the incoming user's
  * first requests to the previous workspace.
  * Per-user entries stay — the incoming user gets their own selection back.
@@ -245,4 +234,67 @@ export const returnToStore = {
     return path;
   },
   clear: () => storage.remove(RETURN_TO_KEY),
+};
+
+/**
+ * Last completed sign-in method, badged on the login page. UI preference
+ * only: never a session marker, so token clears and session resets leave
+ * both keys alone. The pending value records the latest attempt (provider
+ * click or password submit, overwriting any previous pending) because the
+ * OAuth callback carries no provider id; only a successful completion
+ * promotes it to the completed value. A failed or cancelled attempt leaves
+ * the completed value unchanged and may leave a pending value behind, which
+ * renders nothing and is overwritten or spent by the next attempt.
+ */
+export const lastSigninStore = {
+  get: () => storage.get(LAST_SIGNIN_METHOD_KEY),
+  /** Record a completed method (password success) and spend any pending. */
+  set: (method: string) => {
+    storage.set(LAST_SIGNIN_METHOD_KEY, method);
+    storage.remove(PENDING_SIGNIN_METHOD_KEY);
+  },
+  clear: () => storage.remove(LAST_SIGNIN_METHOD_KEY),
+  setPending: (method: string) => storage.set(PENDING_SIGNIN_METHOD_KEY, method),
+  getPending: () => storage.get(PENDING_SIGNIN_METHOD_KEY),
+  clearPending: () => storage.remove(PENDING_SIGNIN_METHOD_KEY),
+  /** Promote the pending method to completed; null (last unchanged) if none. */
+  promotePending: (): string | null => {
+    const pending = storage.get(PENDING_SIGNIN_METHOD_KEY);
+    if (!pending) return null;
+    storage.set(LAST_SIGNIN_METHOD_KEY, pending);
+    storage.remove(PENDING_SIGNIN_METHOD_KEY);
+    return pending;
+  },
+  /** 2FA completion: a parked provider pending wins, otherwise password. */
+  completePendingOrPassword: (): string => {
+    const promoted = lastSigninStore.promotePending();
+    if (promoted) return promoted;
+    lastSigninStore.set(PASSWORD_SIGNIN_METHOD);
+    return PASSWORD_SIGNIN_METHOD;
+  },
+  /**
+   * The method to badge against the current `/auth/config`, or null. A
+   * stored value that no longer resolves (unlisted provider, password while
+   * disabled, garbage) is removed so it cannot badge a later visit. When the
+   * config failed to load (`configLoaded: false`) nothing resolves and the
+   * stored value is retained: a transient failure is not an empty config.
+   */
+  resolveBadge: (available: {
+    passwordEnabled: boolean;
+    providerIds: readonly string[];
+    configLoaded?: boolean;
+  }): string | null => {
+    if (available.configLoaded === false) return null;
+    const method = storage.get(LAST_SIGNIN_METHOD_KEY);
+    if (!method) return null;
+    const valid =
+      method === PASSWORD_SIGNIN_METHOD
+        ? available.passwordEnabled
+        : available.providerIds.includes(method);
+    if (!valid) {
+      storage.remove(LAST_SIGNIN_METHOD_KEY);
+      return null;
+    }
+    return method;
+  },
 };

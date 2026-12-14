@@ -105,7 +105,7 @@ User ──< WorkspaceMember >── Workspace (slug, name)
 | API keys | `Authorization: Bearer <key>`; permissions resolved per workspace (untouched by the cookie flow) |
 | Identity | `GET /auth/me` → current user + workspaces + permissions + embedded `profile` (auto-created, same shape as `GET /me/profile`). `permissions` is principal-dependent: a session user gets the union of the roles it holds in the listed workspaces, an API key only its own grant — in the top-level field and in each `workspaces[]` entry alike (the nested entries still name the creator's membership role) |
 
-SSO provider config is the `OAUTH_PROVIDERS` JSON list (shapes in `apps/api/.env.example`): OIDC providers come from discovery, non-OIDC (GitHub) lists explicit endpoint URLs; the optional `emails_url` key adds the private-email second lookup — pointed at `https://<host>/api/v3/user/emails` it covers GitHub Enterprise Server with no code.
+SSO provider config is the `OAUTH_PROVIDERS` JSON list (shapes in `apps/api/.env.example`): OIDC providers come from discovery (or an `issuer` value with discovery appended), non-OIDC (GitHub) lists explicit endpoint URLs; the optional `emails_url` key adds the private-email second lookup — pointed at `https://<host>/api/v3/user/emails` it covers GitHub Enterprise Server with no code. At startup each entry is validated; an invalid entry is not advertised and the reason is logged without secret values, and `GET /auth/config` advertises only valid providers (`id`, `display_name`). Callback failures are generic (`sign-in failed`, with `registration is disabled` as the distinct allowed message for the sign-up-disabled case); restriction and auto-link audits record the provider, reason category, and claimed email and subject, never allowlist values. Setup and configuration: [Microsoft Entra](auth/entra.md), [Google](auth/google.md), [GitHub](auth/github.md), [Okta](auth/okta.md), and the shared [SSO configuration reference](auth/configuration.md).
 
 API key quota: a key with a `usage_quota` is capped per calendar month (UTC).
 `X-API-Key-Quota` / `X-API-Key-Remaining` report the month's limit and the uses
@@ -115,7 +115,7 @@ The rollover, the quota test and the increment are one `UPDATE` and
 `authenticate` takes the row lock, so concurrent requests on one key cannot
 over-grant the budget.
 
-Browser session storage model: the refresh token is never JS-readable (HttpOnly cookie, path `/api/v1/auth`); the 15-min access JWT lives in frontend memory only (nothing persists, so boot does one silent `POST /auth/refresh` — via the shared `ensureSession()` single-flight used by both `authProvider.check()` and the dataProvider 401 retry — to restore the session after reload, skipped entirely when the `tf_has_session` marker is absent). Cookie refresh/logout require the `X-Requested-With: XMLHttpRequest` header plus an allowlisted `Origin`/`Referer` (CSRF mitigation); non-browser JSON clients are unaffected. Future session endpoints (OAuth/2FA variants) must reuse `src/core/security/cookies.py` rather than reimplementing flags.
+Browser session storage model: the refresh token is never JS-readable (HttpOnly cookie, path `/api/v1/auth`); the 15-min access JWT lives in frontend memory only (nothing persists, so boot attempts one silent `POST /auth/refresh` on every boot — via the shared `ensureSession()` single-flight used by both `authProvider.check()` and the dataProvider 401 retry — to restore the session after reload; no storage marker gates the attempt, and a missing refresh cookie yields an unauthenticated response that leads to sign-in). Cookie refresh/logout require the `X-Requested-With: XMLHttpRequest` header plus an allowlisted `Origin`/`Referer` (CSRF mitigation); non-browser JSON clients are unaffected. Future session endpoints (OAuth/2FA variants) must reuse `src/core/security/cookies.py` rather than reimplementing flags.
 
 Session binding: every authenticated request costs one extra PK lookup
 (`is_session_active`) to enforce immediate revocation; if that ever hurts,
@@ -142,9 +142,15 @@ workflows/*.py         subscribers orchestrated by a small WorkflowRegistry
 
 - Domain events (e.g. `WorkspaceMemberInvited`, `NotificationCreated`) are
   published with a `CorrelationId`.
-- The **notification workflow** subscribes to `notifications.*`, persists a
-  `Notification` row for the target user, then pushes a realtime event over
-  WebSockets. Notifications persist until the user acknowledges them
+- Domain services notify users only through `notifications.requested`
+  (durable). Producers publish a request with the publisher helper
+  (`request_notification`) after their own work commits; the single
+  `notifications.requested` delivery handler resolves each recipient's
+  channel preference, persists a `Notification` row (idempotent per
+  recipient by originating `source_event_id`), and sends the immediate
+  email where the channel is `email`. The stored row is then fanned out
+  over the distinct transient `notifications.created` subject for realtime
+  WebSocket push. Notifications persist until the user acknowledges them
   (`PATCH /notifications/{id}` → `acknowledged_at`).
 - **Job subjects** (`jobs.*`): `jobs.execute` (durable) — published when a
   scheduled job should run; consumed by the framework-level job scheduler.
@@ -154,7 +160,9 @@ workflows/*.py         subscribers orchestrated by a small WorkflowRegistry
   backoff retry. See `docs/WEBHOOKS.md`.
 - `NatsEventBus` uses JetStream:
   - One stream (`SPROUTKIT`, limits retention) with subjects `workspaces.>`,
-    `apikeys.>`, `audit.>`, `jobs.>`, `conversations.>` plus every durable
+    `apikeys.>`, `audit.>`, `jobs.>`, `conversations.>`
+    plus `notifications.requested` (exact, so the transient
+    `notifications.created` core fan-out is not captured) and every durable
     subject a workflow registers (for example an adopter's `demo.ping`). The
     subject set is reconciled on every start: stored subjects are kept, so
     replicas that register different subjects do not remove each other's.
@@ -187,10 +195,11 @@ Durable subjects (persisted; each handler receives every event once, load-balanc
 
 | Subject | Workflow |
 | --- | --- |
-| `workspaces.member.invited` | persist a Notification row for the invitee |
-| `workspaces.member.joined` | notify the inviter + other active members |
-| `workspaces.member.role_changed` | notify the member whose role changed; an ownership transfer emits one event per user whose role actually changed (new owner promotion + previous owner demotion), against a single `workspace.ownership_transferred` audit record (see `docs/WEBHOOKS.md`) |
-| `workspaces.member.removed` | notify the removed member |
+| `workspaces.member.invited` | publish `notifications.requested` for the invitee |
+| `workspaces.member.joined` | publish `notifications.requested` for the inviter + other active members |
+| `workspaces.member.role_changed` | publish `notifications.requested` for the member whose role changed; an ownership transfer emits one event per user whose role actually changed (new owner promotion + previous owner demotion), against a single `workspace.ownership_transferred` audit record (see `docs/WEBHOOKS.md`) |
+| `workspaces.member.removed` | publish `notifications.requested` for the removed member |
+| `notifications.requested` | deliver the request per recipient (channel preference, row, immediate email); distinct from the transient `notifications.created` fan-out below |
 | `workspaces.invitation.created` | email unregistered invitees; a failed send is audited (`invitation.email_failed`) |
 | `workspaces.created` | provisioning/analytics hook (TODO) |
 | `audit.entry.created` | persist an AuditLogEntry row |

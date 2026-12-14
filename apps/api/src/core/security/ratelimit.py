@@ -13,8 +13,11 @@ intact for two unrelated reasons:
   `check` (challenge-token guessing is unthrottled by this limiter) and by
   `verify_login_code`, where only a rejected code charges, on `ip:<user_id>`
   rather than on login's `ip:<email>`, and `auth.py`'s account-disabled 401
-  after `check`. Every OAuth route likewise calls `check`
-  and no `fail`.
+  after `check`. Every OAuth route likewise calls `check`. The OAuth callback
+  charges its failed callbacks (every login-failure redirect) with `fail` on
+  the `oauth:<ip>:<provider>` key; a successful callback, including the
+  second-factor park, is not charged and does not clear earlier spending.
+  The authorize and token routes stay check-only.
 
 `check` consults two keys on POST /auth/login: the (IP, email) key and the
 account key (`account:<email>`), so distributed guessing against one inbox

@@ -35,6 +35,7 @@ from src.schemas.api import (
     RegisterRequest,
     ResetPasswordRequest,
     SessionRead,
+    SetPasswordRequest,
     TokenResponse,
     TwoFactorDisable,
     TwoFactorLogin,
@@ -42,6 +43,7 @@ from src.schemas.api import (
     VerifyEmailRequest,
 )
 from src.services.auth import AuthError, AuthService, CurrentSessionError
+from src.services.oauth import validated_oauth_providers
 from src.services.profiles import ProfileService
 from src.services.serializers import (
     profile_to_dict,
@@ -136,17 +138,13 @@ async def _join_single_workspace_best_effort(db: AsyncSession, container, user) 
 @router.get("/config")
 async def auth_config() -> dict:
     """Public auth capabilities for the login UI (no secrets)."""
+    providers, _rejections = validated_oauth_providers()
     return {
         "registration_enabled": settings.auth_allow_registration,
         "password_enabled": settings.auth_password_enabled,
-        "oauth_enabled": bool(settings.oauth_provider_list),
+        "oauth_enabled": bool(providers),
         "providers": [
-            {
-                "id": p.get("id"),
-                "display_name": p.get("display_name") or p.get("id"),
-            }
-            for p in settings.oauth_provider_list
-            if p.get("id")
+            {"id": provider.id, "display_name": provider.label} for provider in providers
         ],
     }
 
@@ -523,6 +521,63 @@ async def change_password(
     await service.change_password(fresh or user, body.new_password, ip_address=_client_ip(request))
 
 
+@router.post("/set-password", status_code=204)
+async def set_password(
+    body: SetPasswordRequest,
+    request: Request,
+    user: User = Depends(require_session_user),
+    db: AsyncSession = Depends(get_db),
+    container=Depends(get_container),
+) -> None:
+    """Set a first password: session-only, no current password (there is none).
+
+    Mirrors change-password minus the current-password proof: shared
+    (IP, email) limiter checked before any write, a two-factor code when
+    TOTP is on, every session revoked on success. Refused while password
+    sign-in is disabled (the reset route's explicit 403 gate) and when the
+    account already has a password (409 here, before any code is consumed;
+    the service guard stays as backstop)."""
+    key = _limit_key(request, user.email)
+    get_auth_limiter().check(key)
+    if not settings.auth_password_enabled:
+        raise ApiError(
+            status.HTTP_403_FORBIDDEN,
+            "password login is disabled",
+            code="password_login_disabled",
+        )
+    service = AuthService(db, container.bus)
+    fresh = await db.get(type(user), user.id)
+    current = fresh or user
+    if current.password_hash is not None:
+        raise ApiError(
+            status.HTTP_409_CONFLICT,
+            "password already set",
+            code="password_already_set",
+        )
+    if current.totp_enabled:
+        if not body.code:
+            raise ApiError(
+                status.HTTP_400_BAD_REQUEST,
+                "two-factor code required",
+                code="two_factor_code_required",
+            )
+        try:
+            ok = await TwoFactorService(db, container.cipher, container.bus).verify_login_code(
+                current, code=body.code
+            )
+        except TwoFactorError as exc:
+            raise api_error(status.HTTP_400_BAD_REQUEST, exc) from None
+        if not ok:
+            raise ApiError(
+                status.HTTP_400_BAD_REQUEST, "invalid code", code="two_factor_code_invalid"
+            )
+    get_auth_limiter().reset(key)
+    try:
+        await service.set_password(current, body.new_password, ip_address=_client_ip(request))
+    except AuthError as exc:
+        raise api_error(status.HTTP_409_CONFLICT, exc) from None
+
+
 @router.get("/2fa/status")
 async def totp_status(
     user: User = Depends(require_session_user),
@@ -753,6 +808,11 @@ async def me(
     # key is never a deployment admin, so a key holder never learns that the
     # user who minted it is one.
     data["is_superuser"] = principal.is_deployment_admin
+    # Own-session field only, for the same reason: an API key must not learn
+    # whether its creator has a password. Deliberately not in user_to_dict,
+    # which also feeds member lists, admin rows and data export.
+    if principal.api_key is None:
+        data["password_set"] = user.password_hash is not None
     memberships = await service.list_workspaces(user.id)
     if principal.api_key is not None:
         # A key learns only its own workspace, never the creator's inventory:

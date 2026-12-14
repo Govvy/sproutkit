@@ -17,6 +17,7 @@ Registered subscriptions (subject → handler, fanout flag):
     apikeys.revoked                 → security/monitoring hook (TODO)
     jobs.execute                    → execute one scheduled-job run
     conversations.message.created   → persist notification pointers (bulk)
+    notifications.requested         → deliver a requested notification (per-recipient channel)
 
   Fanout (every replica receives the event, realtime push):
     notifications.created           → push to the user's WebSocket sessions
@@ -43,7 +44,7 @@ from src.core.security.crypto import SecretCipher
 from src.db.session import SessionFactory
 from src.events.bus import EventBus
 from src.events.factory import WorkflowRegistry
-from src.events.publisher import publish_audit
+from src.events.publisher import publish_audit, request_notification
 from src.events.subjects import OWNERSHIP_TRANSFER_REASON, Subjects
 from src.jobs.executor import execute_run
 from src.models.workspace import ACTIVE_MEMBERSHIP_STATUSES, WorkspaceMember
@@ -87,118 +88,6 @@ def _participant_user_ids(
     return list(dict.fromkeys(raw))
 
 
-async def _audit_email_failure(
-    bus: EventBus,
-    notification,
-    *,
-    correlation_id: str | None,
-    source_event_id: str | None,
-    user_id: str,
-    n_type: str,
-    email: str | None,
-    reason: str,
-) -> None:
-    """Log and audit one notification email that was not delivered.
-
-    `reason` is `no_recipient`, `no_email` or `send_failed`. Published after
-    the attempt, so a failing publish nacks the message and the handler runs
-    again — the notification row is then reused (see `_create_notification`),
-    so this still files one audit row for the source event.
-    """
-    logger.error(
-        "notification email failed for %s (notification %s, reason=%s)",
-        email or f"user {user_id}",
-        notification.id,
-        reason,
-    )
-    await publish_audit(
-        bus,
-        correlation_id=correlation_id,
-        source_event_id=source_event_id,
-        workspace_id=notification.workspace_id,
-        resource_type="notification",
-        resource_id=notification.id,
-        action="notification.email_failed",
-        # details.email is deliberate: this system-originated action has no actor
-        # (actor_user_id is None), so the address is the only field naming the recipient.
-        details={"user_id": user_id, "type": n_type, "email": email, "reason": reason},
-    )
-
-
-async def _create_notification(
-    session,
-    bus: EventBus,
-    *,
-    correlation_id: str | None = None,
-    source_event_id: str | None = None,
-    **kwargs,
-) -> None:
-    """Persist a notification and fan it out over the bus in one call.
-
-    Honors the recipient's channel preference: `off` skips the insert;
-    `email` inserts and sends an immediate email, fail-closed (the in-app
-    row is kept and the failure logged and audited
-    (`notification.email_failed`) when the recipient is missing, has no
-    address, or sending fails).
-
-    `source_event_id` makes the insert idempotent, so a redelivered event
-    reuses the notification it created instead of a second row for the same
-    recipient.
-    """
-    service = NotificationService(session, bus)
-    n_type = kwargs.get("type", "")
-    n_user_id = kwargs.get("user_id")
-    channel = await service.resolve_channel(n_user_id, n_type) if n_user_id else "in-app"
-    if channel == "off":
-        return
-    notification = await service.create(
-        **kwargs, correlation_id=correlation_id, source_event_id=source_event_id
-    )
-    if channel != "email":
-        return
-    from src.email.factory import send_email
-    from src.email.templates import notification_email
-    from src.models.workspace import User
-    from src.services.notifications import unsubscribe_url_for
-    from src.settings import settings
-
-    recipient = await session.get(User, n_user_id)
-    if recipient is None or not recipient.email:
-        await _audit_email_failure(
-            bus,
-            notification,
-            correlation_id=correlation_id,
-            source_event_id=source_event_id,
-            user_id=n_user_id,
-            n_type=n_type,
-            email=recipient.email if recipient else None,
-            reason="no_recipient" if recipient is None else "no_email",
-        )
-        return
-    token = await service.token_for(n_user_id, n_type)
-    sent = await send_email(
-        notification_email(
-            recipient.email,
-            title=notification.title,
-            body=notification.body,
-            workspace_name=(notification.payload or {}).get("workspace_name", ""),
-            unsubscribe_url=unsubscribe_url_for(token or "", n_type, settings.frontend_url),
-        )
-    )
-    if sent:
-        return
-    await _audit_email_failure(
-        bus,
-        notification,
-        correlation_id=correlation_id,
-        source_event_id=source_event_id,
-        user_id=n_user_id,
-        n_type=n_type,
-        email=recipient.email,
-        reason="send_failed",
-    )
-
-
 def build_workflows(
     registry: WorkflowRegistry,
     bus: EventBus,
@@ -209,28 +98,26 @@ def build_workflows(
         user_id = payload.get("user_id")
         if not user_id:
             return
-        async with SessionFactory() as session:
-            await _create_notification(
-                session,
-                bus,
-                user_id=user_id,
-                workspace_id=payload.get("workspace_id"),
-                type="workspace_invitation",
-                title=payload.get("title", "You were invited to a workspace"),
-                body=payload.get("body", ""),
-                metadata={
-                    "workspace_id": payload.get("workspace_id"),
-                    "workspace_name": payload.get("workspace_name"),
-                    "invitation_id": payload.get("invitation_id"),
-                    "invited_by": payload.get("invited_by"),
-                    # NotificationCenter renders an "Open" button only when
-                    # the payload carries a url; without it the invite is a
-                    # dead end.
-                    "url": INVITATIONS_ROUTE,
-                },
-                correlation_id=metadata.correlation_id,
-                source_event_id=metadata.event_id,
-            )
+        await request_notification(
+            bus,
+            workspace_id=payload.get("workspace_id"),
+            user_ids=[user_id],
+            type="workspace_invitation",
+            title=payload.get("title", "You were invited to a workspace"),
+            body=payload.get("body", ""),
+            metadata={
+                "workspace_id": payload.get("workspace_id"),
+                "workspace_name": payload.get("workspace_name"),
+                "invitation_id": payload.get("invitation_id"),
+                "invited_by": payload.get("invited_by"),
+                # NotificationCenter renders an "Open" button only when
+                # the payload carries a url; without it the invite is a
+                # dead end.
+                "url": INVITATIONS_ROUTE,
+            },
+            correlation_id=metadata.correlation_id,
+            source_event_id=metadata.event_id,
+        )
         logger.info("notification persisted for user %s (%s)", user_id, payload.get("workspace_id"))
 
     async def on_member_joined(payload: dict, metadata) -> None:
@@ -242,52 +129,49 @@ def build_workflows(
         invited_by = payload.get("invited_by_user_id")
         workspace_name = payload.get("workspace_name", "workspace")
         joiner_name = payload.get("user_name", "A member")
+        # Recipient selection completes before any publication.
+        # A member who no longer has access is not told about new joins.
         async with SessionFactory() as session:
-            if invited_by and invited_by != user_id:
-                await _create_notification(
-                    session,
-                    bus,
-                    user_id=invited_by,
-                    workspace_id=workspace_id,
-                    type="member_joined",
-                    title=f"{joiner_name} joined {workspace_name}",
-                    body=(
-                        f"{joiner_name} accepted your invitation to the {workspace_name} workspace."
-                    ),
-                    metadata={
-                        "workspace_id": workspace_id,
-                        "workspace_name": workspace_name,
-                        "user_id": user_id,
-                    },
-                    correlation_id=metadata.correlation_id,
-                    source_event_id=metadata.event_id,
-                )
-            # A member who no longer has access is not told about new joins.
             result = await session.execute(
                 select(WorkspaceMember).where(
                     WorkspaceMember.workspace_id == workspace_id,
                     WorkspaceMember.status.in_(ACTIVE_MEMBERSHIP_STATUSES),
                 )
             )
-            for member in result.scalars().all():
-                if member.user_id in (user_id, invited_by):
-                    continue
-                await _create_notification(
-                    session,
-                    bus,
-                    user_id=member.user_id,
-                    workspace_id=workspace_id,
-                    type="member_joined",
-                    title=f"{joiner_name} joined {workspace_name}",
-                    body=f"{joiner_name} joined the {workspace_name} workspace.",
-                    metadata={
-                        "workspace_id": workspace_id,
-                        "workspace_name": workspace_name,
-                        "user_id": user_id,
-                    },
-                    correlation_id=metadata.correlation_id,
-                    source_event_id=metadata.event_id,
-                )
+            member_ids = [
+                member.user_id
+                for member in result.scalars().all()
+                if member.user_id not in (user_id, invited_by)
+            ]
+        joined_metadata = {
+            "workspace_id": workspace_id,
+            "workspace_name": workspace_name,
+            "user_id": user_id,
+        }
+        if invited_by and invited_by != user_id:
+            await request_notification(
+                bus,
+                workspace_id=workspace_id,
+                user_ids=[invited_by],
+                type="member_joined",
+                title=f"{joiner_name} joined {workspace_name}",
+                body=f"{joiner_name} accepted your invitation to the {workspace_name} workspace.",
+                metadata=joined_metadata,
+                correlation_id=metadata.correlation_id,
+                source_event_id=metadata.event_id,
+            )
+        if member_ids:
+            await request_notification(
+                bus,
+                workspace_id=workspace_id,
+                user_ids=member_ids,
+                type="member_joined",
+                title=f"{joiner_name} joined {workspace_name}",
+                body=f"{joiner_name} joined the {workspace_name} workspace.",
+                metadata=joined_metadata,
+                correlation_id=metadata.correlation_id,
+                source_event_id=metadata.event_id,
+            )
 
     async def on_member_role_changed(payload: dict, metadata) -> None:
         user_id = payload.get("user_id")
@@ -324,25 +208,23 @@ def build_workflows(
             body = f"{changed_by} changed your role from {from_role}."
         else:
             body = f"{changed_by} changed your role."
-        async with SessionFactory() as session:
-            await _create_notification(
-                session,
-                bus,
-                user_id=user_id,
-                workspace_id=workspace_id,
-                type="member_role_changed",
-                title=f"Your role changed in {workspace_name}",
-                body=body,
-                metadata={
-                    "workspace_id": workspace_id,
-                    "workspace_name": workspace_name,
-                    "from_role": payload.get("from_role"),
-                    "to_role": payload.get("to_role"),
-                    "changed_by": changed_by,
-                },
-                correlation_id=metadata.correlation_id,
-                source_event_id=metadata.event_id,
-            )
+        await request_notification(
+            bus,
+            workspace_id=workspace_id,
+            user_ids=[user_id],
+            type="member_role_changed",
+            title=f"Your role changed in {workspace_name}",
+            body=body,
+            metadata={
+                "workspace_id": workspace_id,
+                "workspace_name": workspace_name,
+                "from_role": payload.get("from_role"),
+                "to_role": payload.get("to_role"),
+                "changed_by": changed_by,
+            },
+            correlation_id=metadata.correlation_id,
+            source_event_id=metadata.event_id,
+        )
 
     async def on_member_removed(payload: dict, metadata) -> None:
         user_id = payload.get("user_id")
@@ -351,22 +233,26 @@ def build_workflows(
             return
         workspace_name = payload.get("workspace_name", "workspace")
         removed_by = payload.get("removed_by_name", "An administrator")
+        await request_notification(
+            bus,
+            workspace_id=workspace_id,
+            user_ids=[user_id],
+            type="member_removed",
+            title=f"You were removed from {workspace_name}",
+            body=f"{removed_by} removed you from the {workspace_name} workspace.",
+            metadata={
+                "workspace_id": workspace_id,
+                "workspace_name": workspace_name,
+                "removed_by": removed_by,
+            },
+            correlation_id=metadata.correlation_id,
+            source_event_id=metadata.event_id,
+        )
+
+    async def on_notification_requested(payload: dict, metadata) -> None:
         async with SessionFactory() as session:
-            await _create_notification(
-                session,
-                bus,
-                user_id=user_id,
-                workspace_id=workspace_id,
-                type="member_removed",
-                title=f"You were removed from {workspace_name}",
-                body=f"{removed_by} removed you from the {workspace_name} workspace.",
-                metadata={
-                    "workspace_id": workspace_id,
-                    "workspace_name": workspace_name,
-                    "removed_by": removed_by,
-                },
-                correlation_id=metadata.correlation_id,
-                source_event_id=metadata.event_id,
+            await NotificationService(session, bus).deliver_requested(
+                payload, correlation_id=metadata.correlation_id
             )
 
     async def on_invitation_created(payload: dict, metadata) -> None:
@@ -710,6 +596,7 @@ def build_workflows(
     registry.register(Subjects.APIKEY_REVOKED, _hooked(on_apikey_revoked))
     registry.register(Subjects.APIKEY_UPDATED, _hooked(on_apikey_updated))
     registry.register(Subjects.JOBS_EXECUTE, on_job_execute)
+    registry.register(Subjects.NOTIFICATIONS_REQUESTED, on_notification_requested)
     registry.register(Subjects.NOTIFICATIONS_CREATED, on_notification_created, fanout=True)
     registry.register(Subjects.CONVERSATION_MESSAGE_CREATED, _hooked(on_conversation_message))
     registry.register(Subjects.CONVERSATION_MESSAGE_LIVE, on_conversation_message_live, fanout=True)

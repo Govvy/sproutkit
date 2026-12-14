@@ -159,14 +159,21 @@ class AuthService:
         display_name: str | None = None,
         first_name: str | None = None,
         last_name: str | None = None,
+        allow_signup: bool | None = None,
+        email_verified: bool = False,
     ) -> User:
         """Find or create a user for an OAuth identity.
 
-        Links by (provider, subject) first so identity survives email changes;
-        falls back to the provider's unverified email claim on first connect,
-        so multiple providers sharing an email link to the same user. New
-        users are rejected when AUTH_ALLOW_REGISTRATION is off — before
-        any insert."""
+        Links by (provider, subject) first so identity survives email changes.
+        On first connect, the email fallback links to an existing user only
+        under the auto-link policy in settings: by default the provider must
+        affirmatively assert a verified email, and a local password account
+        whose email is not verified cannot be claimed by email; the
+        permissive value restores linking on any asserted email. New users
+        are rejected when registration is off for this provider — the
+        `allow_signup` argument when given, else the global
+        AUTH_ALLOW_REGISTRATION — before any insert. Existing accounts are
+        not affected by the signup values."""
         from src.models.oauth import OAuthAccount
 
         stmt = select(OAuthAccount).where(
@@ -190,6 +197,10 @@ class AuthService:
                     details={"email": user.email, "provider": provider},
                 )
                 return user
+        if settings.oauth_auto_link_verified_email_only and not email_verified:
+            from src.services.oauth import OAuthError
+
+            raise OAuthError("email is not verified", code="oauth_email_not_verified")
         # Derive first/last from display_name if not provided (OAuth often gives display_name)
         if not first_name and not last_name and display_name:
             first_name, last_name = self._split_display_name(display_name)
@@ -197,8 +208,20 @@ class AuthService:
             display_name or email.split("@")[0]
         )
         user = await self.get_by_email(email)
+        if (
+            settings.oauth_auto_link_verified_email_only
+            and user is not None
+            and user.password_hash
+            and user.email_verified_at is None
+        ):
+            from src.services.oauth import OAuthError
+
+            raise OAuthError("account email is not verified", code="oauth_account_email_unverified")
         if user is None:
-            if not settings.auth_allow_registration:
+            effective_allow_signup = (
+                settings.auth_allow_registration if allow_signup is None else allow_signup
+            )
+            if not effective_allow_signup:
                 raise AuthError("registration is disabled", code="registration_disabled")
             email = email.lower()
             user = User(
@@ -261,6 +284,109 @@ class AuthService:
             details={"email": user.email, "provider": provider},
         )
         return user
+
+    # ------------------------------------------------- oauth identity links
+
+    async def list_oauth_identities(self, user_id: str) -> list:
+        from src.models.oauth import OAuthAccount
+
+        stmt = (
+            select(OAuthAccount)
+            .where(OAuthAccount.user_id == user_id)
+            .order_by(OAuthAccount.created_at, OAuthAccount.id)
+        )
+        return list((await self._session.execute(stmt)).scalars().all())
+
+    async def link_oauth_identity(
+        self, *, user_id: str, provider: str, subject: str, email: str | None
+    ):
+        """Attach an OAuth identity to an already-authenticated user.
+
+        Decided only by `user_id` (bound server-side at authorize start):
+        never looks the identity up by email, so it attaches to the session
+        user even when the provider email matches a different account. An
+        identity bound to a different user is rejected, never stolen."""
+        from src.models.oauth import OAuthAccount
+
+        user = await self._session.get(User, user_id)
+        if user is None:
+            raise AuthError("account not found", code="oauth_identity_not_found")
+        if not user.is_active:
+            raise AuthError("account is disabled", code="account_inactive")
+        stmt = select(OAuthAccount).where(
+            OAuthAccount.provider == provider, OAuthAccount.subject == subject
+        )
+        existing = (await self._session.execute(stmt)).scalar_one_or_none()
+        if existing is not None:
+            if existing.user_id != user_id:
+                raise AuthError(
+                    "this sign-in is already linked to another account",
+                    code="oauth_identity_linked",
+                )
+            if email and not existing.email:
+                existing.email = email
+                await self._session.commit()
+            return existing
+        link = OAuthAccount(user_id=user_id, provider=provider, subject=subject, email=email)
+        self._session.add(link)
+        from sqlalchemy.exc import IntegrityError
+
+        try:
+            await self._session.commit()
+        except IntegrityError:
+            await self._session.rollback()
+            existing = (await self._session.execute(stmt)).scalar_one_or_none()
+            if existing is not None and existing.user_id != user_id:
+                raise AuthError(
+                    "this sign-in is already linked to another account",
+                    code="oauth_identity_linked",
+                ) from None
+            if existing is None:
+                raise
+            if email and not existing.email:
+                existing.email = email
+                await self._session.commit()
+            return existing
+        await publish_audit(
+            self._bus,
+            workspace_id=None,
+            resource_type="user",
+            resource_id=user_id,
+            action="user.oauth_linked",
+            actor_user_id=user_id,
+            details={"provider": provider},
+        )
+        return link
+
+    async def unlink_oauth_identity(self, *, user_id: str, link_id: str) -> None:
+        """Detach an OAuth identity, refusing to strand a passwordless account."""
+        from src.models.oauth import OAuthAccount
+
+        link = await self._session.get(OAuthAccount, link_id)
+        if link is None or link.user_id != user_id:
+            raise AuthError("linked account not found", code="oauth_identity_not_found")
+        remaining = [row for row in await self.list_oauth_identities(user_id) if row.id != link.id]
+        user = await self._session.get(User, user_id)
+        has_password_method = (
+            user is not None and bool(user.password_hash) and settings.auth_password_enabled
+        )
+        if not remaining and not has_password_method:
+            raise AuthError(
+                "set a password before unlinking your only sign-in method",
+                code="oauth_last_sign_in_method",
+            )
+        provider = link.provider
+        await self._session.delete(link)
+        await self._session.commit()
+        await publish_audit(
+            self._bus,
+            workspace_id=None,
+            resource_type="user",
+            resource_id=user_id,
+            action="user.oauth_unlinked",
+            actor_user_id=user_id,
+            details={"provider": provider},
+        )
 
     def _is_superadmin_email(self, email: str) -> bool:
         """The SUPERADMIN_EMAIL account bootstraps as superuser on registration."""
@@ -625,19 +751,21 @@ class AuthService:
         )
         return user
 
-    async def change_password(
+    async def _write_new_password(
         self,
         user: User,
         new_password: str,
         *,
+        action: str,
         ip_address: str | None = None,
         actor_user_id: str | None = None,
         workspace_id: str | None = None,
     ) -> User:
-        """Set a new password hash and revoke every refresh session.
+        """Hash the new password, revoke every refresh session, audit.
 
         Unlike revoke_other_sessions the current session dies too — the
-        caller must force a re-login. Same write pair reset_password does."""
+        caller must force a re-login. Same write pair reset_password does;
+        hash -> revoke-all -> commit -> audit order is load-bearing."""
         user.password_hash = PasswordHasher.hash(new_password)
         await self._session.execute(
             update(RefreshToken)
@@ -653,11 +781,50 @@ class AuthService:
             workspace_id=workspace_id,
             resource_type="user",
             resource_id=user.id,
-            action="user.password_changed",
+            action=action,
             actor_user_id=actor_user_id or user.id,
             ip_address=ip_address,
         )
         return user
+
+    async def change_password(
+        self,
+        user: User,
+        new_password: str,
+        *,
+        ip_address: str | None = None,
+        actor_user_id: str | None = None,
+        workspace_id: str | None = None,
+    ) -> User:
+        return await self._write_new_password(
+            user,
+            new_password,
+            action="user.password_changed",
+            ip_address=ip_address,
+            actor_user_id=actor_user_id,
+            workspace_id=workspace_id,
+        )
+
+    async def set_password(
+        self,
+        user: User,
+        new_password: str,
+        *,
+        ip_address: str | None = None,
+    ) -> User:
+        """Set a first password on a passwordless account (issue #1872).
+
+        The guard lives here so a stolen session cannot use this path to
+        bypass the current-password check on an account that already has a
+        password — that account keeps using change_password."""
+        if user.password_hash is not None:
+            raise AuthError("password already set", code="password_already_set")
+        return await self._write_new_password(
+            user,
+            new_password,
+            action="user.password_set",
+            ip_address=ip_address,
+        )
 
     async def request_verification(self, user: User) -> str:
         raw = self._mint_token(user.id, VERIFY_PURPOSE, VERIFY_TOKEN_TTL)

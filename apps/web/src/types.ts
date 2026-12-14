@@ -112,6 +112,8 @@ export type Identity = {
   single_workspace?: boolean;
   /** Bootstrap superuser (SUPERADMIN_EMAIL): manages global scheduled jobs. */
   is_superuser?: boolean;
+  /** True when the account has a password (own-session /me only). */
+  password_set?: boolean;
   profile?: UserProfile;
 };
 
@@ -167,7 +169,14 @@ export type Member = {
   role_id: string;
   role: string;
   status: MemberStatus;
+  is_support_user: boolean;
   joined_at?: string;
+};
+
+export type SupportUser = {
+  id: string;
+  display_name: string;
+  avatar_url?: string | null;
 };
 
 export type InvitationStatus =
@@ -404,4 +413,11 @@ export type WebhookDelivery = {
   event_id?: string | null;
   correlation_id?: string | null;
   created_at?: string;
+};
+
+export type OAuthIdentity = {
+  id: string;
+  provider: string;
+  email: string | null;
+  created_at: string | null;
 };

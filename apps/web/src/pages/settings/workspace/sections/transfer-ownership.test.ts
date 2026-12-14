@@ -17,6 +17,7 @@ const member = (over: Partial<Member> = {}): Member => ({
   role_id: "r-1",
   role: "admin",
   status: "active",
+  is_support_user: false,
   ...over,
 });
 

@@ -34,10 +34,6 @@ spec:
               value: {{ .Values.corsOrigins | quote }}
             - name: FRONTEND_URL
               value: {{ .Values.frontendUrl | quote }}
-            - name: MICROSOFT_REDIRECT_URI
-              value: "{{ .Values.frontendUrl }}/api/v1/auth/oauth/microsoft/callback"
-            - name: OKTA_REDIRECT_URI
-              value: "{{ .Values.frontendUrl }}/api/v1/auth/oauth/okta/callback"
           {{- if .Values.existingSecret }}
           envFrom:
             - secretRef:

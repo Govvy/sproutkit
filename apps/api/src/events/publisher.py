@@ -72,3 +72,37 @@ async def publish_audit(
         audit_payload(**kwargs),
         correlation_id=correlation_id,
     )
+
+
+async def request_notification(
+    bus: EventBus | None,
+    *,
+    workspace_id: str | None,
+    user_ids,
+    type: str,
+    title: str,
+    body: str | None = None,
+    metadata: dict | None = None,
+    source_event_id: str | None = None,
+    correlation_id: str | None = None,
+) -> None:
+    """Publish a durable `notifications.requested` delivery request.
+
+    No-op when no bus is wired or `source_event_id` is missing (a request
+    without its idempotency key must never publish). Takes no session, so it
+    cannot commit the caller's transaction; returns after publication.
+    """
+    if bus is None or not source_event_id:
+        return
+    payload = {
+        "workspace_id": workspace_id,
+        "user_ids": list(user_ids or []),
+        "type": type,
+        "title": title,
+        "body": body,
+        "metadata": metadata,
+        "source_event_id": source_event_id,
+    }
+    await publish_event(
+        bus, Subjects.NOTIFICATIONS_REQUESTED, payload, correlation_id=correlation_id
+    )

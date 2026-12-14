@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import weakref
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any, TypedDict
@@ -22,15 +23,28 @@ DIGEST_TYPE = "*"
 DIGEST_EXCLUDED_TYPES = ("conversation_message",)
 CHANNELS = ("in-app", "email", "off")
 DEFAULT_CHANNEL = "in-app"
-# Preferences may only be written for a type the notification workflows emit,
-# so nobody can fill a member's table with rows nothing ever reads.
-KNOWN_TYPES = (
-    "workspace_invitation",
-    "member_joined",
-    "member_role_changed",
-    "member_removed",
-    *DIGEST_EXCLUDED_TYPES,
-)
+# Preferences may only be written for a registered type, so nobody can fill a
+# member's table with rows nothing ever reads. The registry is live: listing
+# and preference validation consult it at call time, so a type registered
+# later in the process becomes listed and writable with no other change.
+NOTIFICATION_TYPES: dict[str, str] = {}
+
+
+def register_notification_type(key: str, label: str) -> str:
+    existing = NOTIFICATION_TYPES.get(key)
+    if existing is not None:
+        if existing != label:
+            raise ValueError(f"notification type {key} already registered")
+        return key
+    NOTIFICATION_TYPES[key] = label
+    return key
+
+
+register_notification_type("workspace_invitation", "Workspace invitations")
+register_notification_type("member_joined", "New members")
+register_notification_type("member_role_changed", "Role changes")
+register_notification_type("member_removed", "Removed members")
+register_notification_type("conversation_message", "Conversation message")
 
 
 def unsubscribe_url_for(token: str, type: str, frontend_url: str) -> str:
@@ -57,6 +71,26 @@ class NotificationSpec(TypedDict):
     title: str
     body: str | None
     metadata: dict[str, Any] | None
+
+
+# Striped in-process locks for concurrent duplicate delivery (single-process
+# scope): same idempotency key always maps to the same stripe, held across
+# existence-check -> create -> email send per recipient. Stripes are keyed by
+# running loop (an asyncio.Lock binds to the loop of its first contended use,
+# so a second loop in the same process must not reuse another loop's locks);
+# the weak keys let a finished loop's stripes be collected.
+_DELIVERY_STRIPES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, list[asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _stripe_for(key: tuple[str, str, str, str]) -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    stripes = _DELIVERY_STRIPES.get(loop)
+    if stripes is None:
+        stripes = [asyncio.Lock() for _ in range(128)]
+        _DELIVERY_STRIPES[loop] = stripes
+    return stripes[hash(key) % len(stripes)]
 
 
 class NotificationService:
@@ -191,6 +225,188 @@ class NotificationService:
                 )
             )
         return rows
+
+    async def _audit_email_failure(
+        self,
+        notification,
+        *,
+        correlation_id: str | None,
+        source_event_id: str | None,
+        user_id: str,
+        n_type: str,
+        email: str | None,
+        reason: str,
+    ) -> None:
+        logger.error(
+            "notification email failed for %s (notification %s, reason=%s)",
+            email or f"user {user_id}",
+            notification.id,
+            reason,
+        )
+        await publish_audit(
+            self._bus,
+            correlation_id=correlation_id,
+            source_event_id=source_event_id,
+            workspace_id=notification.workspace_id,
+            resource_type="notification",
+            resource_id=notification.id,
+            action="notification.email_failed",
+            details={"user_id": user_id, "type": n_type, "email": email, "reason": reason},
+        )
+
+    async def deliver_requested(self, payload: dict, *, correlation_id: str | None = None) -> None:
+        """Deliver one `notifications.requested` payload, per recipient.
+
+        Workspace comes from the top-level field. Idempotency is keyed by
+        (source_event_id, user, workspace, type) via the stored payload key;
+        a stripe lock per key serialises concurrent duplicates within this
+        process across check -> create -> email.
+        """
+        workspace_id = payload.get("workspace_id")
+        n_type = payload.get("type")
+        title = payload.get("title")
+        source_event_id = payload.get("source_event_id")
+        raw_ids = payload.get("user_ids")
+        if not workspace_id or not n_type or not title or not source_event_id:
+            logger.warning(
+                "notifications.requested missing required fields (correlation %s)",
+                correlation_id or "-",
+            )
+            return
+        if not isinstance(raw_ids, list) or not raw_ids:
+            return
+        user_ids = list(
+            dict.fromkeys(uid for uid in raw_ids if isinstance(uid, str) and uid.strip())
+        )
+        if not user_ids:
+            return
+        body = payload.get("body")
+        metadata = payload.get("metadata")
+        for user_id in user_ids:
+            stripe = _stripe_for((source_event_id, user_id, workspace_id, n_type))
+            try:
+                async with stripe:
+                    await self._deliver_one(
+                        user_id=user_id,
+                        workspace_id=workspace_id,
+                        n_type=n_type,
+                        title=title,
+                        body=body,
+                        metadata=metadata,
+                        source_event_id=source_event_id,
+                        correlation_id=correlation_id,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # A flush/commit failure poisons the shared session; roll back
+                # only this recipient's uncommitted work before continuing.
+                try:
+                    await self._session.rollback()
+                except Exception:
+                    logger.exception("rollback failed after delivery failure for %s", user_id)
+                logger.exception(
+                    "notifications.requested delivery failed for user %s (correlation %s)",
+                    user_id,
+                    correlation_id or "-",
+                )
+
+    async def _deliver_one(
+        self,
+        *,
+        user_id: str,
+        workspace_id: str,
+        n_type: str,
+        title: str,
+        body,
+        metadata,
+        source_event_id: str,
+        correlation_id: str | None,
+    ) -> None:
+        from src.models.workspace import User
+
+        channel = await self.resolve_channel(user_id, n_type)
+        if channel == "off":
+            return
+        spec: NotificationSpec = {
+            "user_id": user_id,
+            "workspace_id": workspace_id,
+            "type": n_type,
+            "title": title,
+            "body": body,
+            "metadata": metadata,
+        }
+        existing = await self._find_by_source_event([spec], source_event_id)
+        if existing:
+            # Already delivered: no second row/fan-out/email. Only the
+            # no_recipient/no_email audit may repeat (audit store dedupes).
+            if channel == "email":
+                recipient = await self._session.get(User, user_id)
+                if recipient is None or not recipient.email:
+                    await self._audit_email_failure(
+                        existing[0],
+                        correlation_id=correlation_id,
+                        source_event_id=source_event_id,
+                        user_id=user_id,
+                        n_type=n_type,
+                        email=recipient.email if recipient else None,
+                        reason="no_recipient" if recipient is None else "no_email",
+                    )
+            return
+        notification = await self.create(
+            user_id=user_id,
+            workspace_id=workspace_id,
+            type=n_type,
+            title=title,
+            body=body,
+            metadata=metadata,
+            correlation_id=correlation_id,
+            source_event_id=source_event_id,
+        )
+        if channel != "email":
+            return
+        from src.email.factory import send_email
+        from src.email.templates import notification_email
+        from src.settings import settings
+
+        recipient = await self._session.get(User, user_id)
+        if recipient is None or not recipient.email:
+            await self._audit_email_failure(
+                notification,
+                correlation_id=correlation_id,
+                source_event_id=source_event_id,
+                user_id=user_id,
+                n_type=n_type,
+                email=recipient.email if recipient else None,
+                reason="no_recipient" if recipient is None else "no_email",
+            )
+            return
+        token = await self.token_for(user_id, n_type)
+        try:
+            sent = await send_email(
+                notification_email(
+                    recipient.email,
+                    title=notification.title,
+                    body=notification.body,
+                    workspace_name=(notification.payload or {}).get("workspace_name", ""),
+                    unsubscribe_url=unsubscribe_url_for(token or "", n_type, settings.frontend_url),
+                )
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            sent = False
+        if sent:
+            return
+        await self._audit_email_failure(
+            notification,
+            correlation_id=correlation_id,
+            source_event_id=source_event_id,
+            user_id=user_id,
+            n_type=n_type,
+            email=recipient.email,
+            reason="send_failed",
+        )
 
     async def list_for_user(
         self,
@@ -363,7 +579,7 @@ class NotificationService:
         Raises ValueError on an unknown type or channel."""
         rows: list[NotificationPreference] = []
         for type, channel in channels.items():
-            if type not in KNOWN_TYPES:
+            if type not in NOTIFICATION_TYPES:
                 raise ValueError(f"unknown type {type!r}")
             if channel not in CHANNELS:
                 raise ValueError(f"invalid channel {channel!r}")

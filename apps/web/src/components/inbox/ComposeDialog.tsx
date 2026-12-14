@@ -1,6 +1,8 @@
 import { useMemo, useState } from "react";
 import { useCreate, useGetIdentity } from "@refinedev/core";
-import { useWorkspaceList } from "../../hooks/useWorkspaceQuery";
+import { useTranslation } from "react-i18next";
+import type { TFunction } from "i18next";
+import { useWorkspaceCustom, useWorkspaceList } from "../../hooks/useWorkspaceQuery";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import * as z from "zod";
@@ -31,27 +33,44 @@ import {
 } from "@/components/ui/dialog";
 import { Form, FormControl, FormField, FormItem, FormLabel, FormMessage, FormDescription } from "@/components/ui/form";
 import { TiptapEditor } from "./TiptapEditor";
-import type { Identity, Member, Conversation } from "@/types";
+import type { Identity, Member, SupportUser, Conversation } from "@/types";
 import { getDisplayNameFromRow } from "@/types";
 import { UserAvatar } from "@/components/ui/user-avatar";
 import { useWorkspace, IDENTITY_QUERY_OPTIONS } from "@/contexts/WorkspaceContext";
 import { cn } from "@/lib/utils";
 
-const schema = z.object({
-  title: z.string().max(300, "Subject must be at most 300 characters").optional(),
-  participantIds: z.array(z.string()).min(1, "Select at least one participant").max(19, "Max 19 other participants"),
-  initialMessage: z.string().min(1, "Message is required").max(5000, "Message must be at most 5000 characters"),
-});
+const makeSchema = (mode: "members" | "support", t: TFunction) =>
+  z.object({
+    title: z.string().max(300, "Subject must be at most 300 characters").optional(),
+    participantIds:
+      mode === "support"
+        ? z.array(z.string()).min(1, "Select at least one participant").max(1, t("common.inbox.support_compose_exactly_one_recipient"))
+        : z.array(z.string()).min(1, "Select at least one participant").max(19, "Max 19 other participants"),
+    initialMessage: z.string().min(1, "Message is required").max(5000, "Message must be at most 5000 characters"),
+  });
 
-type FormData = z.infer<typeof schema>;
+type FormData = z.infer<ReturnType<typeof makeSchema>>;
 
 type Props = {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onCreated?: (conversation: Conversation) => void;
+  mode?: "members" | "support";
 };
 
-export function ComposeDialog({ open, onOpenChange, onCreated }: Props) {
+type SelectablePerson = {
+  id: string;
+  name: string;
+  email?: string | null;
+  avatar_url?: string | null;
+  role?: string;
+  first_name?: string | null;
+  last_name?: string | null;
+};
+
+export function ComposeDialog({ open, onOpenChange, onCreated, mode = "members" }: Props) {
+  const { t } = useTranslation();
+  const isSupportMode = mode === "support";
   const { workspace } = useWorkspace();
   const { data: identity } = useGetIdentity<Identity>({ queryOptions: IDENTITY_QUERY_OPTIONS });
   const currentUserId = identity?.id ?? null;
@@ -60,20 +79,45 @@ export function ComposeDialog({ open, onOpenChange, onCreated }: Props) {
     resource: "members",
     pagination: { pageSize: 100 },
     errorNotification: false,
-    queryOptions: { enabled: open && !!workspace?.id },
+    queryOptions: { enabled: open && !isSupportMode && !!workspace?.id },
   });
   const members = result?.data ?? [];
 
-  const selectableMembers = useMemo(() => {
-    if (!currentUserId) return members;
-    return members.filter((m) => m.id !== currentUserId);
-  }, [members, currentUserId]);
+  const { result: supportUsersResult } = useWorkspaceCustom<SupportUser[]>({
+    url: "members/support-users",
+    method: "get",
+    errorNotification: false,
+    queryOptions: { enabled: open && isSupportMode && !!workspace?.id },
+  });
+  const supportUsers = (
+    Array.isArray(supportUsersResult?.data) ? supportUsersResult.data : []
+  ) as SupportUser[];
+
+  const selectableMembers: SelectablePerson[] = useMemo(() => {
+    const people: SelectablePerson[] = isSupportMode
+      ? supportUsers.map((u) => ({
+          id: u.id,
+          name: u.display_name,
+          avatar_url: u.avatar_url ?? null,
+        }))
+      : members.map((m) => ({
+          id: m.id,
+          name: getDisplayNameFromRow(m),
+          email: m.email,
+          avatar_url: m.avatar_url ?? null,
+          role: m.role,
+          first_name: m.first_name ?? null,
+          last_name: m.last_name ?? null,
+        }));
+    if (!currentUserId) return people;
+    return people.filter((m) => m.id !== currentUserId);
+  }, [isSupportMode, members, supportUsers, currentUserId]);
 
   const { mutateAsync, mutation } = useCreate<Conversation>();
   const isPending = (mutation as unknown as { isPending?: boolean })?.isPending ?? false;
 
   const form = useForm<FormData>({
-    resolver: zodResolver(schema),
+    resolver: zodResolver(makeSchema(mode, t)),
     defaultValues: { title: "", participantIds: [], initialMessage: "" },
   });
 
@@ -133,7 +177,11 @@ export function ComposeDialog({ open, onOpenChange, onCreated }: Props) {
       >
         <DialogHeader>
           <DialogTitle>New conversation</DialogTitle>
-          <DialogDescription>Start a conversation with workspace members. Markdown supported.</DialogDescription>
+          <DialogDescription>
+            {isSupportMode
+              ? t("common.inbox.support_compose_description")
+              : "Start a conversation with workspace members. Markdown supported."}
+          </DialogDescription>
         </DialogHeader>
         <Form {...form}>
           <form onSubmit={form.handleSubmit(onSubmit)} className="flex flex-col gap-4">
@@ -145,9 +193,13 @@ export function ComposeDialog({ open, onOpenChange, onCreated }: Props) {
                 render={({ field }) => {
                   const selectedIds = field.value as string[];
                   const toggle = (id: string) => {
-                    const next = selectedIds.includes(id)
-                      ? selectedIds.filter((x) => x !== id)
-                      : [...selectedIds, id];
+                    const next = isSupportMode
+                      ? selectedIds.includes(id)
+                        ? []
+                        : [id]
+                      : selectedIds.includes(id)
+                        ? selectedIds.filter((x) => x !== id)
+                        : [...selectedIds, id];
                     field.onChange(next);
                   };
                   const selectedMembers = selectableMembers.filter((m) => selectedIds.includes(m.id));
@@ -155,7 +207,11 @@ export function ComposeDialog({ open, onOpenChange, onCreated }: Props) {
                   return (
                     <FormItem className="flex-1 min-w-0">
                       <FormLabel>Participants</FormLabel>
-                      <FormDescription>Select 1 to 19 other members (max 20 including you).</FormDescription>
+                      <FormDescription>
+                        {isSupportMode
+                          ? t("common.inbox.support_compose_recipient_hint")
+                          : "Select 1 to 19 other members (max 20 including you)."}
+                      </FormDescription>
                       <Popover open={comboOpen} onOpenChange={setComboOpen}>
                         <PopoverTrigger asChild>
                           <FormControl>
@@ -176,7 +232,7 @@ export function ComposeDialog({ open, onOpenChange, onCreated }: Props) {
                                 ) : (
                                   <>
                                     {selectedMembers.slice(0, 3).map((m) => {
-                                      const name = getDisplayNameFromRow(m);
+                                      const name = m.name;
                                       return (
                                         <span
                                           key={m.id}
@@ -227,16 +283,18 @@ export function ComposeDialog({ open, onOpenChange, onCreated }: Props) {
                               <CommandGroup>
                                 {selectableMembers.length === 0 ? (
                                   <div className="py-6 text-center text-sm text-muted-foreground">
-                                    No other members found.
+                                    {isSupportMode
+                                      ? t("common.inbox.support_compose_no_recipients")
+                                      : "No other members found."}
                                   </div>
                                 ) : (
                                   selectableMembers.map((m) => {
-                                    const name = getDisplayNameFromRow(m);
+                                    const name = m.name;
                                     const isSelected = selectedIds.includes(m.id);
                                     return (
                                       <CommandItem
                                         key={m.id}
-                                        value={`${name} ${m.email} ${m.id}`}
+                                        value={`${name} ${m.email ?? ""} ${m.id}`}
                                         onSelect={() => toggle(m.id)}
                                         className="flex items-center gap-2 px-2 py-1.5"
                                       >

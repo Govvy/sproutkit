@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { QRCodeSVG } from "qrcode.react";
-import { useCustom, useCustomMutation } from "@refinedev/core";
+import { useCustom, useCustomMutation, useGetIdentity } from "@refinedev/core";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
@@ -27,7 +27,12 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { EmptyRow, formatDate } from "@/components/ui";
+import type { Identity } from "@/types";
 import { errorMessage } from "@/utils/errorMessage";
+
+import { ConnectedAccountsCard } from "./ConnectedAccountsCard";
+import { SetPasswordCard } from "./SetPasswordCard";
+import { passwordlessFromIdentity } from "./set-password";
 
 export type AuthSession = {
   id: string;
@@ -76,6 +81,7 @@ function SessionRevokeButton({
 }
 
 export function SecuritySection() {
+  const { data: identity } = useGetIdentity<Identity>();
   const sessions = useCustom<AuthSession[]>({ url: "auth/sessions", method: "get" });
   const status = useCustom<{ enabled: boolean }>({ url: "auth/2fa/status", method: "get" });
   const { mutateAsync: changePasswordMutate, mutation: changePasswordMutation } = useCustomMutation();
@@ -200,7 +206,10 @@ export function SecuritySection() {
 
   return (
     <div className="flex flex-col gap-6">
-      <Card>
+      {passwordlessFromIdentity(identity) ? (
+        <SetPasswordCard twoFactorEnabled={enabled} />
+      ) : (
+        <Card>
         <CardHeader>
           <CardTitle>Change password</CardTitle>
           <CardDescription>
@@ -237,7 +246,8 @@ export function SecuritySection() {
             </Button>
           </div>
         </CardContent>
-      </Card>
+        </Card>
+      )}
       <Card>
         <CardHeader>
           <CardTitle>Two-factor authentication</CardTitle>
@@ -362,6 +372,8 @@ export function SecuritySection() {
           )}
         </CardContent>
       </Card>
+
+      <ConnectedAccountsCard />
 
       <Dialog open={disableOpen} onOpenChange={setDisableOpen}>
         <DialogContent>

@@ -1,0 +1,764 @@
+"""Account linking: attach an OAuth identity to a signed-in user, list and
+unlink. No network: provider exchanges are monkeypatched like test_oauth.py.
+
+State entries carry the landed #1864 shape (nonce + browser_token); the
+callback is sent the matching oauth_state cookie.
+"""
+
+import json
+from datetime import UTC, datetime
+from urllib.parse import parse_qs, unquote, urlparse
+
+import pytest
+from sqlalchemy import func, select
+
+import src.api.routes.oauth as oauth_routes
+from src.core.cache import TtlCache
+from src.db.session import SessionFactory
+from src.events.subjects import Subjects
+from src.models.oauth import OAuthAccount
+from src.models.workspace import User
+from src.services import oauth as oauth_svc
+from src.services.auth import AuthService
+from src.services.profiles import ProfileService
+from src.settings import settings
+from tests.bus_doubles import RecordingBus
+from tests.conftest import auth_headers, create_workspace, register_user
+from tests.test_oauth import PROVIDERS, _mock_oauth
+
+LINK = "/api/v1/auth/oauth"
+_BROWSER_TOKEN = "browser-token-abc"
+_NONCE = "nonce-abc"
+
+OTHER_PROVIDER = {
+    "id": "otheridp",
+    "display_name": "Other IdP",
+    "authorize_url": "https://other.example/authorize",
+    "token_url": "https://other.example/token",
+    "userinfo_url": "https://other.example/userinfo",
+    "client_id": "cid",
+    "client_secret": "csecret",
+}
+
+
+@pytest.fixture
+def oauth_on(monkeypatch):
+    monkeypatch.setattr(settings, "oauth_providers", json.dumps(PROVIDERS))
+    monkeypatch.setattr(settings, "auth_allow_registration", True)
+    monkeypatch.setattr(settings, "auth_password_enabled", True)
+    yield
+    monkeypatch.setattr(settings, "oauth_providers", "")
+    monkeypatch.setattr(settings, "auth_allow_registration", True)
+    monkeypatch.setattr(settings, "auth_password_enabled", True)
+
+
+async def _sign_up(client, email: str) -> tuple[dict, str]:
+    """Register a password user; return (auth headers, user id)."""
+    tokens = await register_user(client, email=email)
+    headers = auth_headers(tokens)
+    me = await client.get("/api/v1/auth/me", headers=headers)
+    assert me.status_code == 200, me.text
+    return headers, me.json()["id"]
+
+
+def csrf_headers(headers: dict) -> dict:
+    """`require_csrf` guards the link-token mint: an allowed Origin plus the
+    X-Requested-With header, which a cross-site form post cannot send."""
+    return {
+        **headers,
+        "Origin": "http://localhost:5173",
+        "X-Requested-With": "XMLHttpRequest",
+    }
+
+
+def _seed_state(
+    state: str,
+    *,
+    link_user_id: str | None = None,
+    provider: str = "testidp",
+    browser_token: str = _BROWSER_TOKEN,
+) -> None:
+    """Write the state entry /authorize would have written (#1864 shape)."""
+    from src.main import app as fastapi_app
+
+    saved: dict = {
+        "provider": provider,
+        "redirect_uri": "http://test/cb",
+        "code_verifier": "verifier-abc",
+        "nonce": _NONCE,
+        "browser_token": browser_token,
+    }
+    if link_user_id is not None:
+        saved["link_user_id"] = link_user_id
+    fastapi_app.state.container.cache.set(oauth_svc.STATE_TTL_HINT + state, saved)
+
+
+async def _link(
+    client,
+    monkeypatch,
+    state: str,
+    *,
+    sub: str,
+    email: str,
+    link_user_id: str,
+    provider: str = "testidp",
+) -> str:
+    """Drive a full link round-trip and return the one-time code."""
+    _mock_oauth(monkeypatch, sub=sub, email=email)
+    _seed_state(state, link_user_id=link_user_id, provider=provider)
+    monkeypatch.setattr(oauth_routes, "_redirect_uri", lambda req, pid: "http://test/cb")
+    resp = await client.get(
+        f"{LINK}/{provider}/callback?code=authcode&state={state}",
+        follow_redirects=False,
+        headers={"Cookie": f"oauth_state={_BROWSER_TOKEN}"},
+    )
+    assert resp.status_code == 302, resp.text
+    location = resp.headers["location"]
+    assert location.startswith("http://localhost:5173/oauth/callback?code="), location
+    return location.split("code=")[1]
+
+
+async def _links_for(user_id: str) -> list[OAuthAccount]:
+    async with SessionFactory() as s:
+        stmt = select(OAuthAccount).where(OAuthAccount.user_id == user_id)
+        return list((await s.execute(stmt)).scalars().all())
+
+
+async def _user_count() -> int:
+    async with SessionFactory() as s:
+        return (await s.execute(select(func.count()).select_from(User))).scalar_one()
+
+
+async def _insert_identity(user_id, *, provider="testidp", subject, email=None, created_at=None):
+    async with SessionFactory() as s:
+        row = OAuthAccount(user_id=user_id, provider=provider, subject=subject, email=email)
+        if created_at is not None:
+            row.created_at = created_at
+        s.add(row)
+        await s.commit()
+        await s.refresh(row)
+        return row.id
+
+
+async def _set_password_hash(email: str, value) -> None:
+    async with SessionFactory() as s:
+        row = (await s.execute(select(User).where(User.email == email))).scalar_one()
+        row.password_hash = value
+        await s.commit()
+
+
+def _redirect_error(resp) -> str:
+    query = parse_qs(urlparse(resp.headers["location"]).query)
+    return query["error"][0] if "error" in query else ""
+
+
+def _assert_link_error_redirect(resp, error: str) -> None:
+    """Link-mode failures land on the profile security page, allowlisted."""
+    assert resp.status_code == 302, resp.text
+    location = resp.headers["location"]
+    prefix = f"{settings.frontend_url.rstrip('/')}/settings/profile/security?error="
+    assert location.startswith(prefix), location
+    assert _redirect_error(resp) == error
+    assert error in oauth_routes.ALLOWED_OAUTH_ERRORS
+
+
+# ---------------------------------------------------------------- AC-1
+
+
+async def test_link_attaches_identity_and_mints_no_tokens(app_client, oauth_on, monkeypatch):
+    headers, user_id = await _sign_up(app_client, "owner@example.com")
+
+    code = await _link(
+        app_client,
+        monkeypatch,
+        state="s1",
+        sub="sub-owner",
+        email="owner@example.com",
+        link_user_id=user_id,
+    )
+    body = await app_client.post(f"{LINK}/token", json={"code": code})
+    assert body.status_code == 200, body.text
+    assert body.json() == {"linked": True, "provider": "testidp"}
+
+    listed = await app_client.get(f"{LINK}/identities", headers=headers)
+    assert listed.status_code == 200
+    rows = listed.json()
+    assert len(rows) == 1
+    assert rows[0]["provider"] == "testidp"
+    assert rows[0]["email"] == "owner@example.com"
+
+    stored = await _links_for(user_id)
+    assert len(stored) == 1
+    assert stored[0].subject == "sub-owner"
+    assert stored[0].email == "owner@example.com"
+
+
+async def test_link_multiple_identities_no_second_user(app_client, oauth_on, monkeypatch):
+    """AC-1: two accounts of one provider + one of another attach to one user."""
+    monkeypatch.setattr(settings, "oauth_providers", json.dumps([*PROVIDERS, OTHER_PROVIDER]))
+    headers, user_id = await _sign_up(app_client, "multi@example.com")
+    before = await _user_count()
+
+    for state, sub, provider in (
+        ("s1", "sub-a", "testidp"),
+        ("s2", "sub-b", "testidp"),
+        ("s3", "sub-c", "otheridp"),
+    ):
+        code = await _link(
+            app_client,
+            monkeypatch,
+            state=state,
+            sub=sub,
+            email="multi@example.com",
+            link_user_id=user_id,
+            provider=provider,
+        )
+        body = await app_client.post(f"{LINK}/token", json={"code": code})
+        assert body.json() == {"linked": True, "provider": provider}
+
+    assert await _user_count() == before
+    stored = await _links_for(user_id)
+    assert {(r.provider, r.subject) for r in stored} == {
+        ("testidp", "sub-a"),
+        ("testidp", "sub-b"),
+        ("otheridp", "sub-c"),
+    }
+
+
+async def test_link_email_matching_other_user_still_links_to_session_user(
+    app_client, oauth_on, monkeypatch
+):
+    """Ordering pin vs #1863: the link branch is decided by the server-side
+    link_user_id alone, before upsert_oauth_user. A provider email matching a
+    DIFFERENT existing user (and an unverified claim, as mocked here) must
+    still attach to the session user, never to the email-matched account."""
+    _, other_id = await _sign_up(app_client, "other@example.com")
+    headers, user_id = await _sign_up(app_client, "session@example.com")
+    before = await _user_count()
+
+    code = await _link(
+        app_client,
+        monkeypatch,
+        state="s-bypass",
+        sub="sub-bypass",
+        email="other@example.com",
+        link_user_id=user_id,
+    )
+    body = await app_client.post(f"{LINK}/token", json={"code": code})
+    assert body.json() == {"linked": True, "provider": "testidp"}
+    assert await _user_count() == before
+    assert [r.subject for r in await _links_for(user_id)] == ["sub-bypass"]
+    assert await _links_for(other_id) == []
+
+
+# ---------------------------------------------------------------- AC-4
+
+
+async def test_relink_own_identity_idempotent(app_client, oauth_on, monkeypatch):
+    headers, user_id = await _sign_up(app_client, "again@example.com")
+    for state in ("s1", "s2"):
+        code = await _link(
+            app_client,
+            monkeypatch,
+            state=state,
+            sub="sub-again",
+            email="again@example.com",
+            link_user_id=user_id,
+        )
+        await app_client.post(f"{LINK}/token", json={"code": code})
+    assert len(await _links_for(user_id)) == 1
+
+
+async def test_identity_owned_by_another_user_is_not_stolen(app_client, oauth_on, monkeypatch):
+    _, owner_id = await _sign_up(app_client, "first@example.com")
+    code = await _link(
+        app_client,
+        monkeypatch,
+        state="s-owner",
+        sub="sub-1",
+        email="first@example.com",
+        link_user_id=owner_id,
+    )
+    await app_client.post(f"{LINK}/token", json={"code": code})
+
+    _, victim_id = await _sign_up(app_client, "victim@example.com")
+    _mock_oauth(monkeypatch, sub="sub-1", email="first@example.com")
+    _seed_state("s-steal", link_user_id=victim_id)
+    monkeypatch.setattr(oauth_routes, "_redirect_uri", lambda req, pid: "http://test/cb")
+    resp = await app_client.get(
+        f"{LINK}/testidp/callback?code=authcode&state=s-steal",
+        follow_redirects=False,
+        headers={"Cookie": f"oauth_state={_BROWSER_TOKEN}"},
+    )
+    assert resp.status_code == 302
+    assert "code=" not in resp.headers["location"]
+    _assert_link_error_redirect(resp, "this sign-in is already linked to another account")
+    owner_links = await _links_for(owner_id)
+    assert len(owner_links) == 1 and owner_links[0].subject == "sub-1"
+    assert await _links_for(victim_id) == []
+
+
+# ------------------------------------------------------- F2 callback funnel
+
+
+def _mock_any_verifier(monkeypatch, *, sub, email):
+    """Like _mock_oauth but accepts the real PKCE verifier /authorize minted."""
+
+    async def fake_discovery(provider, cache):
+        return {
+            "authorization_endpoint": provider.authorize_url,
+            "token_endpoint": provider.token_url,
+            "userinfo_endpoint": provider.userinfo_url,
+        }
+
+    async def fake_exchange(provider, doc, *, code, redirect_uri, code_verifier):
+        return {"access_token": "at", "id_token": None}
+
+    async def fake_userinfo(provider, doc, access_token):
+        return {"sub": sub, "email": email, "name": "Sso User"}
+
+    monkeypatch.setattr(oauth_svc, "_discovery", fake_discovery)
+    monkeypatch.setattr(oauth_routes, "exchange_code", fake_exchange)
+    monkeypatch.setattr(oauth_routes, "fetch_userinfo", fake_userinfo)
+
+
+async def _authorize_link(app_client, headers):
+    """Mint + authorize for real; return (state, browser_token cookie value)."""
+    mint = await app_client.post(f"{LINK}/identities/link-token", headers=csrf_headers(headers))
+    assert mint.status_code == 201, mint.text
+    resp = await app_client.get(
+        f"{LINK}/testidp/authorize?link={mint.json()['link_token']}", follow_redirects=False
+    )
+    assert resp.status_code == 302, resp.text
+    state = resp.headers["location"].split("state=")[1].split("&")[0]
+    cookie_raw = resp.headers.get("set-cookie", "")
+    assert "oauth_state=" in cookie_raw, cookie_raw
+    browser_token = cookie_raw.split("oauth_state=")[1].split(";")[0]
+    return state, browser_token
+
+
+async def test_link_callback_deleted_user_generic_failure_one_charge(
+    app_client, oauth_on, monkeypatch
+):
+    """F2: link target deleted between authorize and callback -> generic
+    redirect, no link, no new user, exactly one limiter.fail() charge."""
+    monkeypatch.setattr(settings, "auth_rate_limit_max_attempts", 2)
+    headers, user_id = await _sign_up(app_client, "gone-mid-flow@example.com")
+    _mock_any_verifier(monkeypatch, sub="sub-gone", email="gone-mid-flow@example.com")
+    state, browser_token = await _authorize_link(app_client, headers)
+
+    async with SessionFactory() as s:
+        user = await s.get(User, user_id)
+        await s.delete(user)
+        await s.commit()
+    before = await _user_count()
+
+    resp = await app_client.get(
+        f"{LINK}/testidp/callback?code=authcode&state={state}",
+        follow_redirects=False,
+        headers={"Cookie": f"oauth_state={browser_token}"},
+    )
+    assert resp.status_code == 302, resp.text
+    _assert_link_error_redirect(resp, "sign-in failed")
+    assert "code=" not in resp.headers["location"]
+    assert await _user_count() == before
+    async with SessionFactory() as s:
+        rows = (await s.execute(select(OAuthAccount))).scalars().all()
+    assert rows == []
+
+    # Exactly one charge: budget 2 -> one bogus failure still redirects,
+    # the next is 429. A double charge above would 429 the first bogus.
+    for expected in (302, 429):
+        bogus = await app_client.get(
+            f"{LINK}/testidp/callback?code=x&state=bogus", follow_redirects=False
+        )
+        assert bogus.status_code == expected, bogus.text
+
+
+async def test_link_callback_inactive_user_generic_failure(app_client, oauth_on, monkeypatch):
+    """F2: link target deactivated between authorize and callback -> generic."""
+    headers, user_id = await _sign_up(app_client, "inactive-mid@example.com")
+    _mock_any_verifier(monkeypatch, sub="sub-inact", email="inactive-mid@example.com")
+    state, browser_token = await _authorize_link(app_client, headers)
+
+    async with SessionFactory() as s:
+        user = await s.get(User, user_id)
+        user.is_active = False
+        await s.commit()
+    before = await _user_count()
+
+    resp = await app_client.get(
+        f"{LINK}/testidp/callback?code=authcode&state={state}",
+        follow_redirects=False,
+        headers={"Cookie": f"oauth_state={browser_token}"},
+    )
+    assert resp.status_code == 302, resp.text
+    _assert_link_error_redirect(resp, "sign-in failed")
+    assert await _links_for(user_id) == []
+    assert await _user_count() == before
+
+
+# ---------------------------------------------------------------- AC-8
+
+
+async def test_authorize_carries_link_user_id_and_replay_refused(app_client, oauth_on):
+    headers, user_id = await _sign_up(app_client, "owner@example.com")
+    mint = await app_client.post(f"{LINK}/identities/link-token", headers=csrf_headers(headers))
+    assert mint.status_code == 201, mint.text
+    link_token = mint.json()["link_token"]
+
+    from src.main import app as fastapi_app
+
+    resp = await app_client.get(
+        f"{LINK}/testidp/authorize?link={link_token}", follow_redirects=False
+    )
+    assert resp.status_code == 302, resp.text
+    state = resp.headers["location"].split("state=")[1].split("&")[0]
+    saved = fastapi_app.state.container.cache.get(oauth_svc.STATE_TTL_HINT + state)
+    assert saved["link_user_id"] == user_id
+    assert saved["browser_token"] and saved["nonce"]
+
+    replay = await app_client.get(
+        f"{LINK}/testidp/authorize?link={link_token}", follow_redirects=False
+    )
+    assert replay.status_code == 302
+    _assert_link_error_redirect(replay, "invalid or expired link token")
+    assert unquote(replay.headers["location"]).find("error=invalid or expired link token") >= 0
+
+
+async def test_link_callback_provider_mismatch_redirects_to_profile(
+    app_client, oauth_on, monkeypatch
+):
+    """F1: saved state is known (link mode) but provider differs -> profile."""
+    _, user_id = await _sign_up(app_client, "mismatch-link@example.com")
+    _seed_state("s-mismatch", link_user_id=user_id, provider="other-provider")
+    resp = await app_client.get(
+        f"{LINK}/testidp/callback?code=authcode&state=s-mismatch",
+        follow_redirects=False,
+        headers={"Cookie": f"oauth_state={_BROWSER_TOKEN}"},
+    )
+    _assert_link_error_redirect(resp, "invalid or expired state")
+
+
+async def test_link_callback_browser_token_mismatch_redirects_to_profile(
+    app_client, oauth_on, monkeypatch
+):
+    """F1: saved state is known (link mode) but browser token differs -> profile."""
+    _, user_id = await _sign_up(app_client, "browser-mismatch@example.com")
+    _seed_state("s-browser-mismatch", link_user_id=user_id)
+    resp = await app_client.get(
+        f"{LINK}/testidp/callback?code=authcode&state=s-browser-mismatch",
+        follow_redirects=False,
+        headers={"Cookie": "oauth_state=wrong-token"},
+    )
+    _assert_link_error_redirect(resp, "invalid or expired state")
+
+
+async def test_link_callback_identity_failure_redirects_to_profile(
+    app_client, oauth_on, monkeypatch
+):
+    """F1: discovery/exchange fails in link mode -> profile, generic message."""
+    _, user_id = await _sign_up(app_client, "identity-fail@example.com")
+    _mock_oauth(monkeypatch, sub="sub-fail", email="identity-fail@example.com")
+
+    async def boom(provider, doc, *, code, redirect_uri, code_verifier):
+        raise oauth_svc.OAuthError("provider unavailable")
+
+    monkeypatch.setattr(oauth_routes, "exchange_code", boom)
+    _seed_state("s-identity-fail", link_user_id=user_id)
+    monkeypatch.setattr(oauth_routes, "_redirect_uri", lambda req, pid: "http://test/cb")
+    resp = await app_client.get(
+        f"{LINK}/testidp/callback?code=authcode&state=s-identity-fail",
+        follow_redirects=False,
+        headers={"Cookie": f"oauth_state={_BROWSER_TOKEN}"},
+    )
+    _assert_link_error_redirect(resp, "sign-in failed")
+    assert await _links_for(user_id) == []
+
+
+async def test_non_link_callback_failures_stay_on_login(app_client, oauth_on, monkeypatch):
+    """F1 control: the same saved-known failures without link mode keep /login."""
+    prefix = f"{settings.frontend_url.rstrip('/')}/login?error="
+    _seed_state("s-plain-mismatch", provider="other-provider")
+    resp = await app_client.get(
+        f"{LINK}/testidp/callback?code=authcode&state=s-plain-mismatch",
+        follow_redirects=False,
+        headers={"Cookie": f"oauth_state={_BROWSER_TOKEN}"},
+    )
+    assert resp.status_code == 302
+    assert resp.headers["location"].startswith(prefix), resp.headers["location"]
+    assert _redirect_error(resp) == "invalid or expired state"
+
+    _seed_state("s-plain-browser")
+    resp = await app_client.get(
+        f"{LINK}/testidp/callback?code=authcode&state=s-plain-browser",
+        follow_redirects=False,
+        headers={"Cookie": "oauth_state=wrong-token"},
+    )
+    assert resp.status_code == 302
+    assert resp.headers["location"].startswith(prefix), resp.headers["location"]
+    assert _redirect_error(resp) == "invalid or expired state"
+
+    _mock_oauth(monkeypatch, sub="sub-plain", email="plain@example.com")
+
+    async def boom(provider, doc, *, code, redirect_uri, code_verifier):
+        raise oauth_svc.OAuthError("provider unavailable")
+
+    monkeypatch.setattr(oauth_routes, "exchange_code", boom)
+    _seed_state("s-plain-identity")
+    monkeypatch.setattr(oauth_routes, "_redirect_uri", lambda req, pid: "http://test/cb")
+    resp = await app_client.get(
+        f"{LINK}/testidp/callback?code=authcode&state=s-plain-identity",
+        follow_redirects=False,
+        headers={"Cookie": f"oauth_state={_BROWSER_TOKEN}"},
+    )
+    assert resp.status_code == 302
+    assert resp.headers["location"].startswith(prefix), resp.headers["location"]
+    assert _redirect_error(resp) == "sign-in failed"
+
+
+def test_link_token_service_single_use_and_expiry():
+    cache = TtlCache(ttl_seconds=300)
+    token = oauth_svc.mint_link_token(cache, "user-1")
+    assert oauth_svc.consume_link_token(cache, token) == "user-1"
+    with pytest.raises(oauth_svc.OAuthError) as excinfo:
+        oauth_svc.consume_link_token(cache, token)
+    assert excinfo.value.code == "oauth_link_token_invalid"
+
+    expired = TtlCache(ttl_seconds=0)
+    dead = oauth_svc.mint_link_token(expired, "user-1")
+    with pytest.raises(oauth_svc.OAuthError) as excinfo:
+        oauth_svc.consume_link_token(expired, dead)
+    assert excinfo.value.code == "oauth_link_token_invalid"
+
+
+async def test_link_token_mint_requires_csrf_header(app_client, oauth_on):
+    headers, _ = await _sign_up(app_client, "csrf-victim@example.com")
+    resp = await app_client.post(f"{LINK}/identities/link-token", headers=headers)
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["code"] == "csrf_rejected"
+    assert "link_token" not in resp.text
+
+
+async def test_link_token_mint_rejects_foreign_origin(app_client, oauth_on):
+    headers, _ = await _sign_up(app_client, "origin-victim@example.com")
+    resp = await app_client.post(
+        f"{LINK}/identities/link-token",
+        headers={
+            **headers,
+            "Origin": "https://evil.example",
+            "X-Requested-With": "XMLHttpRequest",
+        },
+    )
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["code"] == "csrf_rejected"
+
+
+# ---------------------------------------------------------------- AC-3
+
+
+async def test_identity_routes_require_session(app_client, oauth_on):
+    tokens = await register_user(app_client, "keyowner@example.com")
+    headers = auth_headers(tokens)
+    ws = await create_workspace(app_client, tokens)
+    ws_h = {**headers, "X-Workspace-ID": ws["id"]}
+    key_resp = await app_client.post(
+        "/api/v1/api-keys",
+        json={"name": "ci", "permissions": []},
+        headers=ws_h,
+    )
+    assert key_resp.status_code == 201, key_resp.text
+    key_headers = {"Authorization": f"Bearer {key_resp.json()['key']}"}
+    some_id = "00000000-0000-0000-0000-000000000001"
+
+    for method, path, hdrs in (
+        ("GET", f"{LINK}/identities", key_headers),
+        ("POST", f"{LINK}/identities/link-token", {**key_headers, **csrf_headers({})}),
+        ("DELETE", f"{LINK}/identities/{some_id}", key_headers),
+    ):
+        resp = await app_client.request(method, path, headers=hdrs)
+        assert resp.status_code == 403, (method, path, resp.text)
+        assert resp.json()["code"] == "api_key_not_allowed"
+
+    for method, path in (
+        ("GET", f"{LINK}/identities"),
+        ("POST", f"{LINK}/identities/link-token"),
+        ("DELETE", f"{LINK}/identities/{some_id}"),
+    ):
+        resp = await app_client.request(method, path)
+        assert resp.status_code == 401, (method, path, resp.text)
+
+
+# ---------------------------------------------------------------- AC-7
+
+
+async def test_list_identities_only_callers_stable_order(app_client, oauth_on):
+    headers, user_id = await _sign_up(app_client, "lister@example.com")
+    _, other_id = await _sign_up(app_client, "other-lister@example.com")
+    stamp = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    first = await _insert_identity(
+        user_id, subject="sub-a", email="a@example.com", created_at=stamp
+    )
+    second = await _insert_identity(user_id, subject="sub-b", email=None, created_at=stamp)
+    await _insert_identity(other_id, subject="sub-other", email="x@example.com", created_at=stamp)
+
+    resp = await app_client.get(f"{LINK}/identities", headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["X-Total-Count"] == "2"
+    rows = resp.json()
+    assert [r["id"] for r in rows] == sorted([first, second])
+    assert all(r["provider"] == "testidp" for r in rows)
+    by_id = {r["id"]: r for r in rows}
+    assert by_id[first]["email"] == "a@example.com"
+    assert by_id[second]["email"] is None
+    assert by_id[first]["created_at"].endswith("+00:00")
+
+    again = await app_client.get(f"{LINK}/identities", headers=headers)
+    assert [r["id"] for r in again.json()] == [r["id"] for r in rows]
+
+
+async def test_list_identities_empty(app_client, oauth_on):
+    headers, _ = await _sign_up(app_client, "empty@example.com")
+    resp = await app_client.get(f"{LINK}/identities", headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == []
+    assert resp.headers["X-Total-Count"] == "0"
+
+
+# ---------------------------------------------------------------- AC-2
+
+
+async def test_unlink_with_remaining_identity_succeeds(app_client, oauth_on):
+    headers, user_id = await _sign_up(app_client, "two@example.com")
+    a = await _insert_identity(user_id, subject="sub-a")
+    await _insert_identity(user_id, subject="sub-b")
+    await _set_password_hash("two@example.com", None)
+
+    resp = await app_client.delete(f"{LINK}/identities/{a}", headers=headers)
+    assert resp.status_code == 204, resp.text
+    assert len(await _links_for(user_id)) == 1
+
+
+async def test_unlink_last_identity_refused_no_password(app_client, oauth_on):
+    headers, user_id = await _sign_up(app_client, "last@example.com")
+    link_id = await _insert_identity(user_id, subject="sub-last")
+    await _set_password_hash("last@example.com", None)
+
+    resp = await app_client.delete(f"{LINK}/identities/{link_id}", headers=headers)
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["code"] == "oauth_last_sign_in_method"
+    assert len(await _links_for(user_id)) == 1
+
+
+async def test_unlink_last_refused_when_password_disabled(app_client, oauth_on, monkeypatch):
+    monkeypatch.setattr(settings, "auth_password_enabled", False)
+    headers, user_id = await _sign_up(app_client, "disabledpw@example.com")
+    # register_user set a password hash; disabled password sign-in must not
+    # count as a remaining method.
+    link_id = await _insert_identity(user_id, subject="sub-dis")
+
+    resp = await app_client.delete(f"{LINK}/identities/{link_id}", headers=headers)
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["code"] == "oauth_last_sign_in_method"
+    assert len(await _links_for(user_id)) == 1
+
+
+async def test_unlink_last_succeeds_with_password_enabled(app_client, oauth_on):
+    headers, user_id = await _sign_up(app_client, "withpw@example.com")
+    link_id = await _insert_identity(user_id, subject="sub-pw")
+
+    resp = await app_client.delete(f"{LINK}/identities/{link_id}", headers=headers)
+    assert resp.status_code == 204, resp.text
+    assert await _links_for(user_id) == []
+
+
+# ---------------------------------------------------------------- AC-9
+
+
+async def test_unlink_other_users_identity_404(app_client, oauth_on):
+    headers, _ = await _sign_up(app_client, "mine@example.com")
+    _, other_id = await _sign_up(app_client, "stranger@example.com")
+    link_id = await _insert_identity(other_id, subject="sub-stranger")
+
+    resp = await app_client.delete(f"{LINK}/identities/{link_id}", headers=headers)
+    assert resp.status_code == 404, resp.text
+    assert resp.json()["code"] == "oauth_identity_not_found"
+    assert len(await _links_for(other_id)) == 1
+
+
+async def test_unlink_malformed_id_404_never_500(app_client, oauth_on):
+    headers, _ = await _sign_up(app_client, "malformed@example.com")
+    resp = await app_client.delete(f"{LINK}/identities/not-a-uuid", headers=headers)
+    assert resp.status_code == 404, resp.text
+    assert resp.json()["code"] == "not_found"
+
+
+# ---------------------------------------------------------------- AC-5
+
+
+async def test_link_unlink_audit_events(app_client, oauth_on):
+    _, user_id = await _sign_up(app_client, "audit@example.com")
+    bus = RecordingBus()
+    async with SessionFactory() as s:
+        service = AuthService(s, bus)
+        link = await service.link_oauth_identity(
+            user_id=user_id,
+            provider="testidp",
+            subject="sub-audit",
+            email="audit-link@example.com",
+        )
+        await service.unlink_oauth_identity(user_id=user_id, link_id=link.id)
+
+    audits = bus.by_subject(Subjects.AUDIT_ENTRY_CREATED)
+    by_action = {p["action"]: p for p, _, _ in audits}
+    assert set(by_action) == {"user.oauth_linked", "user.oauth_unlinked"}
+    for payload in by_action.values():
+        assert payload["resource_type"] == "user"
+        assert payload["resource_id"] == user_id
+        assert payload["actor_user_id"] == user_id
+        assert payload["details"] == {"provider": "testidp"}
+
+
+# ---------------------------------------------------------------- AC-6
+
+
+async def test_delete_account_removes_identities_and_frees_identity(app_client, oauth_on):
+    _, user_id = await _sign_up(app_client, "gone@example.com")
+    _, control_id = await _sign_up(app_client, "control@example.com")
+    await _insert_identity(user_id, subject="sub-gone")
+    await _insert_identity(control_id, subject="sub-control")
+
+    async with SessionFactory() as s:
+        await ProfileService(s).delete_account(user_id, "DELETE", password="Password123!")
+    assert await _links_for(user_id) == []
+    assert len(await _links_for(control_id)) == 1
+
+    _, new_id = await _sign_up(app_client, "reborn@example.com")
+    async with SessionFactory() as s:
+        await AuthService(s).link_oauth_identity(
+            user_id=new_id, provider="testidp", subject="sub-gone", email="gone@example.com"
+        )
+    assert [r.subject for r in await _links_for(new_id)] == ["sub-gone"]
+
+
+async def test_delete_account_superuser_removes_identities_and_frees_identity(app_client, oauth_on):
+    _, user_id = await _sign_up(app_client, "gone2@example.com")
+    _, control_id = await _sign_up(app_client, "control2@example.com")
+    _, admin_id = await _sign_up(app_client, "root@example.com")
+    await _insert_identity(user_id, subject="sub-gone2")
+    await _insert_identity(control_id, subject="sub-control2")
+
+    async with SessionFactory() as s:
+        actor = await s.get(User, admin_id)
+        actor.is_superuser = True
+        await s.commit()
+        await ProfileService(s).delete_account_superuser(user_id, actor)
+    assert await _links_for(user_id) == []
+    assert len(await _links_for(control_id)) == 1
+
+    _, new_id = await _sign_up(app_client, "reborn2@example.com")
+    async with SessionFactory() as s:
+        await AuthService(s).link_oauth_identity(
+            user_id=new_id, provider="testidp", subject="sub-gone2", email="gone2@example.com"
+        )
+    assert [r.subject for r in await _links_for(new_id)] == ["sub-gone2"]
