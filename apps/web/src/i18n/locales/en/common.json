@@ -17,5 +17,31 @@
   },
   "auth": {
     "last_used": "Last used"
+  },
+  "profile": {
+    "connected_accounts": {
+      "title": "Connected accounts",
+      "description": "Sign-in providers linked to your account.",
+      "provider": "Provider",
+      "email": "Email",
+      "linked": "Linked",
+      "empty": "No connected accounts yet.",
+      "no_email": "No email reported",
+      "link_with": "Link {{provider}}",
+      "actions": "Actions",
+      "unlink": "Unlink",
+      "unlink_title": "Unlink {{provider}}?",
+      "unlink_description": "This removes the {{provider}} account with email {{email}} from your sign-in methods. You can link it again later.",
+      "unlink_confirm": "Unlink",
+      "cancel": "Cancel",
+      "linked_success": "Linked {{provider}} successfully.",
+      "unlink_success": "Connected account unlinked.",
+      "load_failed": "Could not load connected accounts.",
+      "retry": "Retry",
+      "loading": "Loading connected accounts…",
+      "link_error_already_linked": "This sign-in is already linked to another account.",
+      "link_error_invalid_token": "This link has expired or was already used. Start linking again.",
+      "link_error_generic": "Linking failed. Try again."
+    }
   }
 }

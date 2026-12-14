@@ -93,12 +93,23 @@ ALLOWED_OAUTH_ERRORS = frozenset(
 )
 
 
+def _masked_oauth_error(detail: str) -> str:
+    return detail if detail in ALLOWED_OAUTH_ERRORS else "sign-in failed"
+
+
 def _error_redirect(detail: str) -> RedirectResponse:
     from src.settings import settings
 
     base = settings.frontend_url.rstrip("/")
-    safe = detail if detail in ALLOWED_OAUTH_ERRORS else "sign-in failed"
-    return RedirectResponse(f"{base}/login?error={safe}", status_code=302)
+    return RedirectResponse(f"{base}/login?error={_masked_oauth_error(detail)}", status_code=302)
+
+
+def _link_error_redirect(detail: str) -> RedirectResponse:
+    from src.settings import settings
+
+    base = settings.frontend_url.rstrip("/")
+    path = "/settings/profile/security"
+    return RedirectResponse(f"{base}{path}?error={_masked_oauth_error(detail)}", status_code=302)
 
 
 async def _audit_oauth_exit(
@@ -224,7 +235,7 @@ async def oauth_authorize(provider_id: str, request: Request):
         try:
             link_user_id = consume_link_token(container.cache, raw_link)
         except OAuthError:
-            return _error_redirect("invalid or expired link token")
+            return _link_error_redirect("invalid or expired link token")
     try:
         doc = await _discovery(provider, container.cache)
         url, browser_token = build_authorize_url(
@@ -265,12 +276,16 @@ async def oauth_callback(
         return _cleared(_error_redirect("invalid or expired state"))
     if saved.get("provider") != provider_id:
         limiter.fail(key)
+        if saved.get("link_user_id"):
+            return _cleared(_link_error_redirect("invalid or expired state"))
         return _cleared(_error_redirect("invalid or expired state"))
     supplied = request.cookies.get(OAUTH_STATE_COOKIE_NAME)
     if not supplied or not secrets.compare_digest(
         supplied.encode(), saved["browser_token"].encode()
     ):
         limiter.fail(key)
+        if saved.get("link_user_id"):
+            return _cleared(_link_error_redirect("invalid or expired state"))
         return _cleared(_error_redirect("invalid or expired state"))
     redirect_uri = saved.get("redirect_uri") or _redirect_uri(request, provider_id)
     identity: dict | None = None
@@ -350,6 +365,8 @@ async def oauth_callback(
                 identity=identity,
             )
         limiter.fail(key)
+        if saved.get("link_user_id"):
+            return _cleared(_link_error_redirect("sign-in failed"))
         return _cleared(_error_redirect("sign-in failed"))
     service = AuthService(db, container.bus)
     link_user_id = saved.get("link_user_id")
@@ -357,7 +374,7 @@ async def oauth_callback(
         # Link mode: decided only by the server-side state entry, before
         # upsert_oauth_user, so the flow never reaches email-based lookup or
         # auto-linking, creates no user, and issues no tokens. Every failure
-        # funnels through _error_redirect: the already-linked message is
+        # funnels through _link_error_redirect: the already-linked message is
         # allowlisted, anything else (missing/inactive target) masks to the
         # generic "sign-in failed". Exactly one limiter.fail() per failure.
         try:
@@ -374,7 +391,7 @@ async def oauth_callback(
                 _single_line(exc),
             )
             limiter.fail(key)
-            return _cleared(_error_redirect(str(exc)))
+            return _cleared(_link_error_redirect(str(exc)))
         one_time = secrets.token_urlsafe(32)
         container.cache.set(
             CODE_TTL_HINT + one_time,

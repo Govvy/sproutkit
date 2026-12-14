@@ -44,3 +44,19 @@ export function oauthCallbackLoginHref(search: string): string {
 
 /** Pending-state budget: past this the page offers the escape instead of hanging. */
 export const OAUTH_CALLBACK_TIMEOUT_MS = 15_000;
+
+export type OAuthExchangeOutcome = { linked: true; provider: string } | { linked: false };
+
+export function oauthExchangeOutcome(data: unknown): OAuthExchangeOutcome {
+  if (data !== null && typeof data === "object") {
+    const record = data as { linked?: unknown; provider?: unknown };
+    if (record.linked === true) {
+      return { linked: true, provider: typeof record.provider === "string" ? record.provider : "" };
+    }
+  }
+  return { linked: false };
+}
+
+export function oauthLinkedProfileHref(provider: string): string {
+  return `/settings/profile/security?linked=${encodeURIComponent(provider)}`;
+}

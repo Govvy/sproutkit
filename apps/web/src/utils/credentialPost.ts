@@ -1,8 +1,10 @@
 import { resetSessionState } from "./storage.ts";
 
 /**
- * Send a credential POST — login, register, 2FA verify, OAuth code exchange —
- * with the outgoing session's identity already torn down.
+ * Send a credential POST — login, register, 2FA verify — with the outgoing
+ * session's identity already torn down. (The OAuth code exchange clears the
+ * same state before its POST in `exchangeOAuthCode`, then restores the held
+ * session for a linked outcome.)
  *
  * The dataProvider's request interceptor reads `getActiveWorkspaceId()`
  * synchronously and falls back to the persisted selection and identity, so a

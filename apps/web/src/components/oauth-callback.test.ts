@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { oauthCallbackLoginHref, oauthCodeConsumed } from "./oauth-callback.ts";
+import {
+  oauthCallbackLoginHref,
+  oauthCodeConsumed,
+  oauthExchangeOutcome,
+  oauthLinkedProfileHref,
+} from "./oauth-callback.ts";
 
 test("a remount after navigate() stripped the code is a repeat, not a missing code", () => {
   // navigate() rewrites the URL before the remount commits, so the code is
@@ -56,6 +61,32 @@ test("a stale latch dies with the session it was stored for", () => {
     false,
     "signed out: a fresh missing-code mount",
   );
+});
+
+test("oauthExchangeOutcome recognises only a linked outcome with a provider", () => {
+  assert.deepEqual(oauthExchangeOutcome({ linked: true, provider: "google" }), {
+    linked: true,
+    provider: "google",
+  });
+  assert.deepEqual(oauthExchangeOutcome({ linked: true }), { linked: true, provider: "" });
+  assert.deepEqual(oauthExchangeOutcome({ linked: true, provider: 42 }), {
+    linked: true,
+    provider: "",
+  });
+  assert.deepEqual(oauthExchangeOutcome({ linked: false, provider: "google" }), { linked: false });
+  assert.deepEqual(oauthExchangeOutcome({ access_token: "tok" }), { linked: false });
+  assert.deepEqual(oauthExchangeOutcome({ two_factor_required: true }), { linked: false });
+  assert.deepEqual(oauthExchangeOutcome(null), { linked: false });
+  assert.deepEqual(oauthExchangeOutcome("linked"), { linked: false });
+});
+
+test("oauthLinkedProfileHref encodes the provider into the profile security path", () => {
+  assert.equal(oauthLinkedProfileHref("google"), "/settings/profile/security?linked=google");
+  assert.equal(
+    oauthLinkedProfileHref("git hub&x=1"),
+    "/settings/profile/security?linked=git%20hub%26x%3D1",
+  );
+  assert.equal(oauthLinkedProfileHref(""), "/settings/profile/security?linked=");
 });
 
 test("a latch cannot speak for a different signed-in identity", () => {
