@@ -408,6 +408,62 @@ class NotificationService:
             reason="send_failed",
         )
 
+    async def send_daily_digests(self) -> int:
+        """Aggregate digest email per opted-in user; returns successful sends.
+
+        Scheduled-job entry point (called directly with the job session; it
+        publishes no `notifications.requested` request and creates no
+        notification row — see D-13). Recipient/item selection, exclusion,
+        limit, content and counting mirror the pre-migration job handler.
+        """
+        from src.email.factory import send_email
+        from src.email.templates import digest_email
+        from src.models.workspace import User
+        from src.settings import settings
+
+        sent = 0
+        opted = (
+            (
+                await self._session.execute(
+                    select(NotificationPreference.user_id).where(
+                        NotificationPreference.type == DIGEST_TYPE,
+                        NotificationPreference.digest_enabled.is_(True),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for user_id in opted:
+            user = await self._session.get(User, user_id)
+            if user is None or not user.is_active or not user.email:
+                continue
+            unread = (
+                (
+                    await self._session.execute(
+                        select(Notification)
+                        .where(
+                            Notification.user_id == user_id,
+                            Notification.acknowledged_at.is_(None),
+                            Notification.type.not_in(DIGEST_EXCLUDED_TYPES),
+                        )
+                        .order_by(Notification.created_at.desc())
+                        .limit(50)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if not unread:
+                continue
+            items = [{"title": n.title, "body": n.body} for n in unread]
+            token = await self.token_for(user_id, DIGEST_TYPE)
+            unsub = unsubscribe_url_for(token or "", "all", settings.frontend_url)
+            ok = await send_email(digest_email(user.email, items=items, unsubscribe_url=unsub))
+            if ok:
+                sent += 1
+        return sent
+
     async def list_for_user(
         self,
         user_id: str,
