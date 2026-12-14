@@ -2,14 +2,13 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
 
-import { type ConsumedCode, OAUTH_CALLBACK_TIMEOUT_MS, oauthCallbackLoginHref, oauthCodeConsumed } from "./oauth-callback";
+import { type ConsumedCode, OAUTH_CALLBACK_TIMEOUT_MS, oauthCallbackLoginHref, oauthCodeConsumed, oauthExchangeOutcome, oauthLinkedProfileHref } from "./oauth-callback";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { afterAuthRedirect, authProvider, seedWorkspace } from "@/providers/authProvider";
 import { API_URL, httpClient } from "@/providers/dataProvider";
-import { identityStore, lastSigninStore, tokenStore } from "@/utils/storage";
-import { postCredentials } from "@/utils/credentialPost";
+import { identityStore, lastSigninStore, resetSessionState, tokenStore } from "@/utils/storage";
 import { clearAllCaches, queryClient } from "@/providers/queryClient";
 
 export type AuthConfig = {
@@ -89,20 +88,39 @@ export function SsoButtons({
 }
 
 /** Exchange the one-time OAuth code for tokens, then seed identity/workspace like login. */
-export async function exchangeOAuthCode(code: string): Promise<{ twoFactor?: string }> {
-  const { data } = await postCredentials(() =>
-    httpClient.post(`${API_URL}/auth/oauth/token`, {
+export async function exchangeOAuthCode(
+  code: string,
+): Promise<{ twoFactor?: string; linkedProvider?: string }> {
+  let data: {
+    two_factor_required?: boolean;
+    challenge_token?: string;
+    access_token?: string;
+    linked?: boolean;
+    provider?: string;
+  };
+  try {
+    ({ data } = await httpClient.post(`${API_URL}/auth/oauth/token`, {
       code,
       use_cookies: true,
-    }),
-  );
+    }));
+  } catch (e) {
+    resetSessionState();
+    throw e;
+  }
+  // A linked outcome attaches to the session already held in this tab, so it
+  // returns before any teardown or token storage. Every other outcome resets
+  // the outgoing session state here, once, before the 2FA return below (the
+  // 2FA return itself does no reset; pending sign-in method survives a reset).
+  const outcome = oauthExchangeOutcome(data);
+  if (outcome.linked) return { linkedProvider: outcome.provider };
+  resetSessionState();
   if (data.two_factor_required) return { twoFactor: data.challenge_token as string };
   // Successful exchange completes the parked provider attempt; the 2FA
   // return above leaves pending in place for the 2FA completion to promote.
   lastSigninStore.promotePending();
   clearAllCaches(queryClient);
   // Refresh token is in the HttpOnly cookie; only the access token is stored.
-  tokenStore.setTokens(data.access_token);
+  tokenStore.setTokens(data.access_token as string);
   try {
     const { data: identity } = await httpClient.get(`${API_URL}/auth/me`);
     await seedWorkspace(identity);
@@ -156,6 +174,11 @@ export function OAuthCallbackPage() {
     consumedCode = { code, session: tokenStore.getAccess() };
     exchangeOAuthCode(code)
       .then(async (res) => {
+        if (res.linkedProvider !== undefined) {
+          if (consumedCode) consumedCode.session = tokenStore.getAccess();
+          navigate(oauthLinkedProfileHref(res.linkedProvider), { replace: true });
+          return;
+        }
         if (res.twoFactor) {
           window.location.assign(`/login?challenge=${encodeURIComponent(res.twoFactor)}`);
           return;

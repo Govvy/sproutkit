@@ -412,3 +412,10 @@ export type WebhookDelivery = {
   correlation_id?: string | null;
   created_at?: string;
 };
+
+export type OAuthIdentity = {
+  id: string;
+  provider: string;
+  email: string | null;
+  created_at: string | null;
+};

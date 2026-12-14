@@ -29,6 +29,8 @@ import {
 import { EmptyRow, formatDate } from "@/components/ui";
 import { errorMessage } from "@/utils/errorMessage";
 
+import { ConnectedAccountsCard } from "./ConnectedAccountsCard";
+
 export type AuthSession = {
   id: string;
   created_at?: string | null;
@@ -362,6 +364,8 @@ export function SecuritySection() {
           )}
         </CardContent>
       </Card>
+
+      <ConnectedAccountsCard />
 
       <Dialog open={disableOpen} onOpenChange={setDisableOpen}>
         <DialogContent>
