@@ -219,7 +219,7 @@ Global variables (`.env.example` line, settings default):
 | `FRONTEND_URL` | `:97` (comment `:93-95`) | `http://localhost:5173`; base for frontend callback and error redirects; first concrete (non-`*`) entry wins (`settings.py:122-133`) |
 | `AUTH_ALLOW_REGISTRATION` | commented `:118` (comment `:114-117`) | `true` (`settings.py:140`); `false` blocks new signups on every method; per-provider `allow_signup` overrides it |
 | `AUTH_PASSWORD_ENABLED` | commented `:119` | `true` (`settings.py:141`); `false` disables password login/register (SSO-only) |
-| `OAUTH_PROVIDERS` | commented `:186` (shapes `:122-185`) | unset/empty = SSO disabled (`settings.py:155`); JSON list, each entry below |
+| `OAUTH_PROVIDERS` | commented `:186` (shapes `:122-185`) | unset/empty = SSO disabled (`settings.py:156`); JSON list, each entry below |
 | `OAUTH_AUTO_LINK_VERIFIED_EMAIL_ONLY` | commented `:196` (comment `:187-195`) | `true` (`settings.py:162`); strict verified-email-only linking/provisioning |
 
 Entry keys inside one `OAUTH_PROVIDERS` object (`services/oauth.py:74-92`
