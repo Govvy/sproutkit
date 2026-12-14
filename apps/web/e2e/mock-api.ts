@@ -13,6 +13,7 @@ export const IDENTITY: Identity = {
     custom_data: {},
   },
   is_superuser: true,
+  password_set: true,
   permissions: ["*"],
   workspaces: [{ id: "ws-1", name: "Acme Corp", slug: "acme-corp", role: "owner" }],
   single_workspace: true,
