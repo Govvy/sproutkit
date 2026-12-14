@@ -10,6 +10,7 @@ def _clean_db_env(monkeypatch):
     monkeypatch.delenv("DATABASE_URL", raising=False)
     monkeypatch.delenv("USE_SQLITE", raising=False)
     monkeypatch.delenv("SINGLE_WORKSPACE_DEFAULT_ROLE", raising=False)
+    monkeypatch.delenv("METRICS_TOKEN", raising=False)
 
 
 def test_single_workspace_default_role_defaults_to_viewer():
@@ -19,6 +20,16 @@ def test_single_workspace_default_role_defaults_to_viewer():
 def test_single_workspace_default_role_reads_env(monkeypatch):
     monkeypatch.setenv("SINGLE_WORKSPACE_DEFAULT_ROLE", "editor")
     assert Settings().single_workspace_default_role == "editor"
+
+
+def test_metrics_token_reads_env(monkeypatch):
+    monkeypatch.setenv("METRICS_TOKEN", "test-metrics-token")
+    assert Settings().metrics_token == "test-metrics-token"
+
+
+def test_metrics_token_env_padding_is_preserved(monkeypatch):
+    monkeypatch.setenv("METRICS_TOKEN", "  test-metrics-token  ")
+    assert Settings().metrics_token == "  test-metrics-token  "
 
 
 def test_explicit_database_url_wins_over_use_sqlite():
