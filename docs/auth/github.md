@@ -12,12 +12,10 @@ GitHub is a non-OIDC provider in this configuration. The entry lists explicit en
 
 ## Redirect URIs
 
-Register the API callback URL for each environment. Replace `<id>` with the entry `id` (for example `github`).
+Register the API callback URL for each environment. Pattern: `{api-base}/api/v1/auth/oauth/<id>/callback`. Replace `<id>` with the entry `id` (for example `github`). If the local API runs on a non-default port, register the API origin the browser's authorize request actually uses.
 
 - Local development: `http://localhost:8000/api/v1/auth/oauth/github/callback`
 - Production: `https://<api-host>/api/v1/auth/oauth/github/callback`
-
-State the pattern first: `{api-base}/api/v1/auth/oauth/<id>/callback`. If the local API runs on a non-default port, register the API origin the browser's authorize request actually uses.
 
 A GitHub OAuth App has one authorization callback URL. When both local development and production are needed, create one OAuth App for local development and one for production, and give each its own entry `client_id` and `client_secret` in the matching deployment configuration.
 

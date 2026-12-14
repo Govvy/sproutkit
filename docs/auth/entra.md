@@ -9,12 +9,10 @@ Use this guide to configure one Microsoft Entra tenant as an SSO provider: [over
 
 ## Redirect URIs
 
-Register the API callback URL for each environment. Replace `<id>` with the entry `id` (for example `entra`).
+Register the API callback URL for each environment. Pattern: `{api-base}/api/v1/auth/oauth/<id>/callback`. Replace `<id>` with the entry `id` (for example `entra`). If the local API runs on a non-default port, register the API origin the browser's authorize request actually uses.
 
 - Local development: `http://localhost:8000/api/v1/auth/oauth/entra/callback`
 - Production: `https://<api-host>/api/v1/auth/oauth/entra/callback`
-
-State the pattern first: `{api-base}/api/v1/auth/oauth/<id>/callback`. If the local API runs on a non-default port, register the API origin the browser's authorize request actually uses.
 
 Do not register the frontend path `{FRONTEND_URL}/oauth/callback` with the provider. That path is the internal one-time-code handoff after the API callback.
 
