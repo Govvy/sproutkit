@@ -419,6 +419,17 @@ async def test_authorize_carries_link_user_id_and_replay_refused(app_client, oau
     mint = await app_client.post(f"{LINK}/identities/link-token", headers=csrf_headers(headers))
     assert mint.status_code == 201, mint.text
     link_token = mint.json()["link_token"]
+    # Mint binds the token to this browser: HttpOnly proof cookie, Lax,
+    # scoped to the oauth path, 300s, and not Secure on the http test
+    # transport (cookie_secure_for is False in test environment).
+    set_cookie = mint.headers.get("set-cookie", "")
+    assert "oauth_link_browser=" in set_cookie, set_cookie
+    assert "HttpOnly" in set_cookie
+    assert "samesite=lax" in set_cookie.lower()
+    assert "Path=/api/v1/auth/oauth" in set_cookie
+    assert "Max-Age=300" in set_cookie
+    assert "Secure" not in set_cookie
+    assert "Domain=" not in set_cookie
 
     from src.main import app as fastapi_app
 
@@ -437,6 +448,70 @@ async def test_authorize_carries_link_user_id_and_replay_refused(app_client, oau
     assert replay.status_code == 302
     _assert_link_error_redirect(replay, "invalid or expired link token")
     assert unquote(replay.headers["location"]).find("error=invalid or expired link token") >= 0
+
+
+async def test_link_token_cross_browser_missing_and_wrong_proof(app_client, oauth_on):
+    """AC-2/3/4/7: a token minted in browser A fails generically from a
+    second client with no/wrong proof, is not consumed, then succeeds in A."""
+    from httpx import ASGITransport, AsyncClient
+
+    from src.main import app as fastapi_app
+
+    headers, user_id = await _sign_up(app_client, "owner-cross@example.com")
+    mint = await app_client.post(f"{LINK}/identities/link-token", headers=csrf_headers(headers))
+    assert mint.status_code == 201, mint.text
+    link_token = mint.json()["link_token"]
+    url = f"{LINK}/testidp/authorize?link={link_token}"
+
+    transport = ASGITransport(app=fastapi_app)
+    async with AsyncClient(transport=transport, base_url="http://test") as other:
+        # No cookie at all (AC-2).
+        missing = await other.get(url, follow_redirects=False)
+        assert missing.status_code == 302, missing.text
+        _assert_link_error_redirect(missing, "invalid or expired link token")
+        assert "oauth_state=" not in missing.headers.get("set-cookie", "")
+        # Wrong proof from a different mint (AC-3): identical location (AC-7).
+        other.cookies.set("oauth_link_browser", "wrong-proof", domain="test")
+        wrong = await other.get(url, follow_redirects=False)
+        assert wrong.status_code == 302, wrong.text
+        _assert_link_error_redirect(wrong, "invalid or expired link token")
+        assert wrong.headers["location"] == missing.headers["location"]
+
+    # Minting browser still succeeds: failures did not consume the token (AC-4).
+    resp = await app_client.get(url, follow_redirects=False)
+    assert resp.status_code == 302, resp.text
+    state = resp.headers["location"].split("state=")[1].split("&")[0]
+    saved = fastapi_app.state.container.cache.get(oauth_svc.STATE_TTL_HINT + state)
+    assert saved["link_user_id"] == user_id
+
+
+async def test_link_token_last_mint_wins(app_client, oauth_on):
+    """AC-8: minting twice in one browser supersedes the first token there;
+    the second proceeds."""
+    from src.main import app as fastapi_app
+
+    headers, user_id = await _sign_up(app_client, "owner-twice@example.com")
+    first = await app_client.post(f"{LINK}/identities/link-token", headers=csrf_headers(headers))
+    assert first.status_code == 201, first.text
+    second = await app_client.post(f"{LINK}/identities/link-token", headers=csrf_headers(headers))
+    assert second.status_code == 201, second.text
+    first_token = first.json()["link_token"]
+    second_token = second.json()["link_token"]
+    assert first_token != second_token
+
+    stale = await app_client.get(
+        f"{LINK}/testidp/authorize?link={first_token}", follow_redirects=False
+    )
+    assert stale.status_code == 302, stale.text
+    _assert_link_error_redirect(stale, "invalid or expired link token")
+
+    resp = await app_client.get(
+        f"{LINK}/testidp/authorize?link={second_token}", follow_redirects=False
+    )
+    assert resp.status_code == 302, resp.text
+    state = resp.headers["location"].split("state=")[1].split("&")[0]
+    saved = fastapi_app.state.container.cache.get(oauth_svc.STATE_TTL_HINT + state)
+    assert saved["link_user_id"] == user_id
 
 
 async def test_link_callback_provider_mismatch_redirects_to_profile(
@@ -532,16 +607,29 @@ async def test_non_link_callback_failures_stay_on_login(app_client, oauth_on, mo
 
 def test_link_token_service_single_use_and_expiry():
     cache = TtlCache(ttl_seconds=300)
-    token = oauth_svc.mint_link_token(cache, "user-1")
-    assert oauth_svc.consume_link_token(cache, token) == "user-1"
+    token, browser_secret = oauth_svc.mint_link_token(cache, "user-1")
+    assert token and browser_secret and token != browser_secret
+    entry = cache.get(oauth_svc.LINK_TTL_HINT + token)
+    assert entry["user_id"] == "user-1"
+    # Only the SHA-256 hex digest is stored, never the plaintext secret.
+    import hashlib
+
+    assert entry["browser_secret_hash"] == hashlib.sha256(browser_secret.encode()).hexdigest()
+    assert browser_secret.encode() not in str(entry).encode()
+    # Missing / wrong proof fails without consuming the token (AC-2/3/4).
+    for supplied in (None, "", "wrong-secret"):
+        with pytest.raises(oauth_svc.OAuthError) as excinfo:
+            oauth_svc.consume_link_token(cache, token, supplied)
+        assert excinfo.value.code == "oauth_link_token_invalid"
+    assert oauth_svc.consume_link_token(cache, token, browser_secret) == "user-1"
     with pytest.raises(oauth_svc.OAuthError) as excinfo:
-        oauth_svc.consume_link_token(cache, token)
+        oauth_svc.consume_link_token(cache, token, browser_secret)
     assert excinfo.value.code == "oauth_link_token_invalid"
 
     expired = TtlCache(ttl_seconds=0)
-    dead = oauth_svc.mint_link_token(expired, "user-1")
+    dead, dead_secret = oauth_svc.mint_link_token(expired, "user-1")
     with pytest.raises(oauth_svc.OAuthError) as excinfo:
-        oauth_svc.consume_link_token(expired, dead)
+        oauth_svc.consume_link_token(expired, dead, dead_secret)
     assert excinfo.value.code == "oauth_link_token_invalid"
 
 
@@ -551,6 +639,7 @@ async def test_link_token_mint_requires_csrf_header(app_client, oauth_on):
     assert resp.status_code == 403, resp.text
     assert resp.json()["code"] == "csrf_rejected"
     assert "link_token" not in resp.text
+    assert "oauth_link_browser=" not in resp.headers.get("set-cookie", "")
 
 
 async def test_link_token_mint_rejects_foreign_origin(app_client, oauth_on):

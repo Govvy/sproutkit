@@ -63,7 +63,7 @@ async def list_users(
     _=Depends(require_superuser),
     db: AsyncSession = Depends(get_db),
 ):
-    stmt = select(User)
+    stmt = select(User).outerjoin(UserProfile, UserProfile.user_id == User.id)
     try:
         spec = parse_query(request)
         # "search" is a custom param, not a model filter. It arrives either as
@@ -88,6 +88,8 @@ async def list_users(
             or_(
                 User.email.ilike(like, escape="\\"),
                 User.display_name.ilike(like, escape="\\"),
+                UserProfile.first_name.ilike(like, escape="\\"),
+                UserProfile.last_name.ilike(like, escape="\\"),
             )
         )
     count = await db.execute(select(func.count()).select_from(stmt.order_by(None).subquery()))
@@ -254,6 +256,8 @@ async def list_all_audit_logs(
                 Workspace.name.ilike(like),
                 User.display_name.ilike(like),
                 User.email.ilike(like),
+                UserProfile.first_name.ilike(like),
+                UserProfile.last_name.ilike(like),
             ]
             try:
                 uuid.UUID(q)

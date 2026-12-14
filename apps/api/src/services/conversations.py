@@ -656,9 +656,14 @@ class ConversationService:
             sub_participant_match = (
                 select(ConversationParticipant.conversation_id)
                 .join(User, User.id == ConversationParticipant.user_id)
+                .outerjoin(UserProfile, UserProfile.user_id == User.id)
                 .where(
                     ConversationParticipant.participant_type == "user",
-                    User.display_name.ilike(q_ilike, escape="\\"),
+                    or_(
+                        User.display_name.ilike(q_ilike, escape="\\"),
+                        UserProfile.first_name.ilike(q_ilike, escape="\\"),
+                        UserProfile.last_name.ilike(q_ilike, escape="\\"),
+                    ),
                 )
             )
             # Title / preview matches

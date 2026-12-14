@@ -2,48 +2,20 @@ import { useMemo } from "react";
 import { useCustom, useCustomMutation } from "@refinedev/core";
 import { toast } from "sonner";
 
+import { mergeVisibleNotificationTypes } from "@/lib/notification-types";
 import { errorMessage } from "@/utils/errorMessage";
 
-import type { NotificationChannel, NotificationPreferences } from "../types";
-
-export const KNOWN_NOTIFICATION_TYPES = [
-  "workspace_invitation",
-  "member_joined",
-  "member_role_changed",
-  "member_removed",
-] as const;
+import type {
+  NotificationChannel,
+  NotificationPreferences,
+  NotificationType,
+} from "../types";
 
 export const CHANNEL_OPTIONS: Array<{ value: NotificationChannel; label: string }> = [
   { value: "in-app", label: "In-app" },
   { value: "email", label: "Email" },
   { value: "off", label: "Off" },
 ];
-
-export const NOTIFICATION_TYPE_META: Record<string, { title: string; description: string }> = {
-  workspace_invitation: {
-    title: "Workspace invitations",
-    description: "When someone invites you to join a workspace.",
-  },
-  member_joined: {
-    title: "New members",
-    description: "When someone joins one of your workspaces.",
-  },
-  member_role_changed: {
-    title: "Role changes",
-    description: "When your role or another member's role changes.",
-  },
-  member_removed: {
-    title: "Removed members",
-    description: "When a member is removed from one of your workspaces.",
-  },
-};
-
-// ponytail: map covers current backend types; unknown types use humanizeType() until backend ships display names.
-/** Fallback for types the frontend doesn't know yet: "some_new_type" → "Some new type". */
-export function humanizeType(type: string): string {
-  const s = type.replace(/[_-]+/g, " ").trim();
-  return s.charAt(0).toUpperCase() + s.slice(1);
-}
 
 /** Fetch + update notification delivery preferences. Shared by Inbox and profile settings.
  *
@@ -59,18 +31,25 @@ export function useNotificationPreferences(
     method: "get",
     queryOptions: { enabled },
   });
+  // The registry is global (no workspace filter), so plain useCustom like the
+  // preferences fetch above. A failure is silent: saved types still render.
+  const { result: typesResult } = useCustom<NotificationType[]>({
+    url: "notifications/types",
+    method: "get",
+    queryOptions: { enabled },
+    errorNotification: false,
+  });
   const { mutateAsync: savePrefsAsync, mutation: savePrefsMutation } =
     useCustomMutation<NotificationPreferences>();
   const saving = savePrefsMutation.isPending;
   const prefs = prefsResult?.data;
   const channels = prefs?.channels ?? {};
   const digestEnabled = prefs?.digest_enabled ?? false;
-  const visibleTypes = useMemo(() => {
-    const seen = new Set<string>(KNOWN_NOTIFICATION_TYPES as unknown as string[]);
-    for (const t of extraTypes) seen.add(t);
-    for (const t of Object.keys(channels)) seen.add(t);
-    return [...seen].filter((t) => t !== "conversation_message");
-  }, [extraTypes, channels]);
+  const apiTypes = Array.isArray(typesResult?.data) ? typesResult.data : undefined;
+  const visibleTypes = useMemo(
+    () => mergeVisibleNotificationTypes(apiTypes, extraTypes, Object.keys(channels)),
+    [apiTypes, extraTypes, channels],
+  );
 
   const setChannel = async (type: string, channel: NotificationChannel) => {
     try {

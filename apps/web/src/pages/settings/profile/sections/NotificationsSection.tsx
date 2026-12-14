@@ -6,12 +6,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import {
-  CHANNEL_OPTIONS,
-  NOTIFICATION_TYPE_META,
-  humanizeType,
-  useNotificationPreferences,
-} from "@/hooks/useNotificationPreferences";
+import { CHANNEL_OPTIONS, useNotificationPreferences } from "@/hooks/useNotificationPreferences";
 import { useTargetUserId } from "@/hooks/useProfile";
 import type { NotificationChannel } from "@/types";
 
@@ -38,14 +33,14 @@ export function NotificationsSection() {
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-2">
-          {visibleTypes.map((t) => {
-            const meta = NOTIFICATION_TYPE_META[t];
+          {visibleTypes.map((entry) => {
+            const t = entry.key;
             return (
               <div key={t} className="flex items-center justify-between gap-4 border-b py-3 last:border-0">
                 <div className="min-w-0">
-                  <p className="truncate text-sm font-medium">{meta?.title ?? humanizeType(t)}</p>
-                  {meta?.description && (
-                    <p className="text-muted-foreground mt-0.5 text-xs">{meta.description}</p>
+                  <p className="truncate text-sm font-medium">{entry.label}</p>
+                  {entry.description && (
+                    <p className="text-muted-foreground mt-0.5 text-xs">{entry.description}</p>
                   )}
                 </div>
                 <Select

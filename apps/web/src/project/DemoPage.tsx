@@ -15,6 +15,8 @@ import {
   ListViewHeader,
 } from "../components/refine-ui/views/list-view";
 import type { ProjectDemoItem } from "./types";
+import { useWorkspace } from "../contexts/WorkspaceContext";
+import { useAuthConfig } from "../components/AuthConfig";
 
 /**
  * Demo page proving the project extension seams. Static rows only — no
@@ -81,5 +83,40 @@ export function DemoPage() {
         </Table>
       </div>
     </ListView>
+  );
+}
+
+/**
+ * Demo for a project route declared access: "user" — signed-in only, no
+ * workspace required. Ungated on purpose: the no-workspace reader is the
+ * point of the guard kind, and the workspace context reports no active
+ * workspace for such a user.
+ */
+export function DemoUserPage() {
+  const { workspace } = useWorkspace();
+  return (
+    <ListView>
+      <ListViewHeader title="Project Demo User Page" />
+      <p className="text-muted-foreground text-sm">
+        Signed-in demo page that needs no workspace. Active workspace: {workspace?.name ?? "none"}.
+      </p>
+    </ListView>
+  );
+}
+
+/**
+ * Demo for a project route declared access: "public" — no session required,
+ * rendered outside the signed-in frame. Loads the public auth config like a
+ * real public page would load its public data; the result is not displayed.
+ */
+export function DemoPublicPage() {
+  useAuthConfig();
+  return (
+    <div className="mx-auto max-w-2xl py-12 text-center">
+      <h1 className="text-xl font-semibold">Project Demo Public Page</h1>
+      <p className="text-muted-foreground mt-2 text-sm">
+        Public demo page: reachable with no session and no signed-in frame.
+      </p>
+    </div>
   );
 }

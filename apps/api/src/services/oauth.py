@@ -393,18 +393,40 @@ def consume_state(cache: TtlCache, state: str) -> dict[str, Any]:
     return entry
 
 
-def mint_link_token(cache: TtlCache, user_id: str) -> str:
+def _browser_secret_hash(secret: str) -> str:
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def mint_link_token(cache: TtlCache, user_id: str) -> tuple[str, str]:
     """Short-lived, single-use ticket meaning 'attach the next identity to
     this user'. Minted only for an already-authenticated caller, so it is a
-    convenience, not an authorization grant on its own."""
+    convenience, not an authorization grant on its own.
+
+    Also returns an independent browser secret for the minting browser to
+    present at authorize time (#2037); only its SHA-256 digest is stored."""
     token = secrets.token_urlsafe(32)
-    cache.set(LINK_TTL_HINT + token, {"user_id": user_id})
-    return token
+    browser_secret = secrets.token_urlsafe(32)
+    cache.set(
+        LINK_TTL_HINT + token,
+        {"user_id": user_id, "browser_secret_hash": _browser_secret_hash(browser_secret)},
+    )
+    return token, browser_secret
 
 
-def consume_link_token(cache: TtlCache, token: str) -> str:
+def consume_link_token(cache: TtlCache, token: str, supplied_browser_secret: str | None) -> str:
     entry = cache.get(LINK_TTL_HINT + token)
     if entry is None:
+        raise OAuthError("invalid or expired link token", code="oauth_link_token_invalid")
+    # Browser proof is checked before consuming: a missing/mismatching proof
+    # (or a pre-binding entry without a stored hash) fails generically and
+    # leaves the token usable from the minting browser until expiry.
+    stored_hash = entry.get("browser_secret_hash") if isinstance(entry, dict) else None
+    if (
+        not supplied_browser_secret
+        or not isinstance(stored_hash, str)
+        or not stored_hash
+        or not secrets.compare_digest(_browser_secret_hash(supplied_browser_secret), stored_hash)
+    ):
         raise OAuthError("invalid or expired link token", code="oauth_link_token_invalid")
     # Single-use: drop before validating, mirroring consume_state.
     cache.delete(LINK_TTL_HINT + token)
