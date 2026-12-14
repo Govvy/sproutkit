@@ -114,6 +114,24 @@ def clear_oauth_state_cookie(response: Response) -> None:
     response.delete_cookie(key=OAUTH_STATE_COOKIE_NAME, path=OAUTH_STATE_COOKIE_PATH)
 
 
+OAUTH_LINK_BROWSER_COOKIE_NAME = "oauth_link_browser"
+OAUTH_LINK_BROWSER_COOKIE_PATH = "/api/v1/auth/oauth"
+# Matches the link-token cache TTL; see mint_link_token in services/oauth.py.
+OAUTH_LINK_BROWSER_COOKIE_MAX_AGE = 300
+
+
+def set_oauth_link_browser_cookie(response: Response, value: str, *, request: Request) -> None:
+    response.set_cookie(
+        key=OAUTH_LINK_BROWSER_COOKIE_NAME,
+        value=value,
+        httponly=True,
+        secure=cookie_secure_for(request),
+        samesite="lax",
+        path=OAUTH_LINK_BROWSER_COOKIE_PATH,
+        max_age=OAUTH_LINK_BROWSER_COOKIE_MAX_AGE,
+    )
+
+
 def get_refresh_token(request: Request) -> str | None:
     return request.cookies.get(settings.refresh_cookie_name)
 
