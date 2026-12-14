@@ -120,6 +120,10 @@ function dispatch(event: string, data: unknown): void {
     }
   } else if (event === "conversation.renamed") {
     emit(liveChannels.conversations, "updated", data);
+  } else {
+    // Project realtime events share this socket: forward any other event to
+    // subscribers of its event name, so project code needs no second socket.
+    emit(event, "updated", data);
   }
 }
 
