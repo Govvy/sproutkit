@@ -848,3 +848,29 @@ async def test_a_delegated_editor_cannot_read_or_overwrite_private_custom_data(a
     )
     assert resp.status_code == 200, resp.text
     assert resp.json()["custom_data"]["_private_note"] == "mine"
+
+
+async def test_twin_route_writes_live_registered_throwaway_type(
+    app_client, notification_types_snapshot
+):
+    """AC-3/AC-6 (#2013): a type registered in-process is writable via the
+    other-member preference route, through the shared registry."""
+    from src.services.notifications import register_notification_type
+
+    client = app_client
+    owner = await register_user(client, "ada@example.com")
+    ws = await create_workspace(client, owner)
+    admin = await _add_member(client, owner, ws, "abby@example.com", "admin")
+    target = await _add_member(client, owner, ws, "bob@example.com", "viewer")
+
+    register_notification_type("zz_throwaway_2013_twin", "Throwaway twin")
+    resp = await client.put(
+        f"/api/v1/users/{target['id']}/notification-preferences",
+        json={"channels": {"zz_throwaway_2013_twin": "email"}},
+        headers=ws_headers(admin, ws["id"]),
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["channels"]["zz_throwaway_2013_twin"] == "email"
+
+    own = await client.get("/api/v1/notifications/preferences", headers=auth_headers(target))
+    assert own.json()["channels"]["zz_throwaway_2013_twin"] == "email"

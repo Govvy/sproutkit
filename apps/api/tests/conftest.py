@@ -191,6 +191,18 @@ async def app_client(app):
         yield client
 
 
+@pytest.fixture
+def notification_types_snapshot():
+    """Restore the process-global notification-type registry after a test that
+    registers throwaway types, preserving dict identity and original order."""
+    from src.services.notifications import NOTIFICATION_TYPES
+
+    snapshot = dict(NOTIFICATION_TYPES)
+    yield
+    NOTIFICATION_TYPES.clear()
+    NOTIFICATION_TYPES.update(snapshot)
+
+
 async def register_user(
     client: AsyncClient,
     email: str = "user@example.com",

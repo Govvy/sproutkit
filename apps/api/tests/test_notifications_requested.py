@@ -813,3 +813,15 @@ def test_guard_member_handlers_do_not_create_resolve_or_send():
                     )
                 if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
                     assert sub.func.id not in {"send_email"}, node.name
+
+
+async def test_delivery_of_unregistered_type_succeeds_but_preference_write_rejected():
+    """AC-5 (#2013): delivery never consults the registry; preference writes do."""
+    user_id = str(uuid.uuid4())
+    await _deliver(_payload(type="zz_unregistered_2013", user_ids=[user_id]))
+    assert await _count(user_id, "zz_unregistered_2013") == 1
+    async with SessionFactory() as session:
+        with pytest.raises(ValueError, match="unknown type"):
+            await NotificationService(session).upsert_channels(
+                user_id, {"zz_unregistered_2013": "email"}
+            )
