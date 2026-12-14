@@ -80,28 +80,29 @@ async def test_email_channel_sends_and_off_suppresses_row(app_client, monkeypatc
             off_me["id"], {"member_role_changed": "off"}
         )
 
-    import src.workflows as workflows
-
     async with SessionFactory() as session:
-        await workflows._create_notification(
-            session,
-            None,
-            user_id=email_me["id"],
-            workspace_id="0" * 32,
-            type="member_role_changed",
-            title="Your role changed",
-            body="editor to viewer",
-            metadata={},
+        service = NotificationService(session)
+        await service.deliver_requested(
+            {
+                "workspace_id": "00000000-0000-0000-0000-000000000000",
+                "user_ids": [email_me["id"]],
+                "type": "member_role_changed",
+                "title": "Your role changed",
+                "body": "editor to viewer",
+                "metadata": {},
+                "source_event_id": "evt-pref-email",
+            }
         )
-        await workflows._create_notification(
-            session,
-            None,
-            user_id=off_me["id"],
-            workspace_id="0" * 32,
-            type="member_role_changed",
-            title="Your role changed",
-            body="editor to viewer",
-            metadata={},
+        await service.deliver_requested(
+            {
+                "workspace_id": "00000000-0000-0000-0000-000000000000",
+                "user_ids": [off_me["id"]],
+                "type": "member_role_changed",
+                "title": "Your role changed",
+                "body": "editor to viewer",
+                "metadata": {},
+                "source_event_id": "evt-pref-off",
+            }
         )
 
     async with SessionFactory() as session:
@@ -140,18 +141,19 @@ async def test_inapp_channel_persists_row_without_email(app_client, monkeypatch)
     sent.clear()  # drop registration verification emails
     me = await _me(app_client, user)
 
-    import src.workflows as workflows
+    from src.services.notifications import NotificationService
 
     async with SessionFactory() as session:
-        await workflows._create_notification(
-            session,
-            None,
-            user_id=me["id"],
-            workspace_id="0" * 32,
-            type="member_joined",
-            title="A joined",
-            body="a",
-            metadata={},
+        await NotificationService(session).deliver_requested(
+            {
+                "workspace_id": "00000000-0000-0000-0000-000000000000",
+                "user_ids": [me["id"]],
+                "type": "member_joined",
+                "title": "A joined",
+                "body": "a",
+                "metadata": {},
+                "source_event_id": "evt-pref-inapp",
+            }
         )
 
     async with SessionFactory() as session:
@@ -340,33 +342,35 @@ async def test_failed_notification_email_is_audited(app_client, monkeypatch):
     from tests.conftest import register_user
 
     ok = True
+    attempts: list = []
 
     async def _send(msg):
+        attempts.append(msg)
         return ok
 
     monkeypatch.setattr(factory, "send_email", _send)
 
     user = await register_user(app_client, "pref-failed@example.com")
     me = await _me(app_client, user)
+    attempts.clear()  # drop registration verification email
 
     async with SessionFactory() as session:
         await NotificationService(session).upsert_channels(me["id"], {"member_joined": "email"})
-
-    import src.workflows as workflows
 
     bus = RecordingBus()
 
     async def notify():
         async with SessionFactory() as session:
-            await workflows._create_notification(
-                session,
-                bus,
-                user_id=me["id"],
-                workspace_id="0" * 32,
-                type="member_joined",
-                title="A joined",
-                body="a",
-                metadata={},
+            await NotificationService(session, bus).deliver_requested(
+                {
+                    "workspace_id": "00000000-0000-0000-0000-000000000000",
+                    "user_ids": [me["id"]],
+                    "type": "member_joined",
+                    "title": "A joined",
+                    "body": "a",
+                    "metadata": {},
+                    "source_event_id": "evt-pref-failed",
+                }
             )
 
     async def _row_ids():
@@ -390,15 +394,18 @@ async def test_failed_notification_email_is_audited(app_client, monkeypatch):
     assert bus.actions() == ["notification.email_failed"]
 
     ok = True
-    await notify()  # a delivered email is not an audit event
+    await notify()
 
-    # The in-app row is kept either way; only the failed send is audited.
-    assert len(await _row_ids()) == 2
+    # AC-8: redelivery with the same source_event_id reuses the row and does
+    # not re-attempt the email (previously a second call inserted a second
+    # row and sent). The in-app row is kept; only the failed send is audited.
+    assert len(await _row_ids()) == 1
+    assert len(attempts) == 1
     assert bus.actions() == ["notification.email_failed"]
     payload = bus.audit()[0][0]
     assert payload["resource_type"] == "notification"
     assert payload["resource_id"] == failed_id
-    assert payload["workspace_id"] == "0" * 32
+    assert payload["workspace_id"] == "00000000-0000-0000-0000-000000000000"
     assert payload["details"] == {
         "user_id": me["id"],
         "type": "member_joined",
@@ -410,7 +417,6 @@ async def test_failed_notification_email_is_audited(app_client, monkeypatch):
 async def test_notification_email_without_recipient_is_audited(app_client, caplog):
     import logging
 
-    import src.workflows as workflows
     from src.db.session import SessionFactory
     from src.services.notifications import NotificationService
     from tests.bus_doubles import RecordingBus
@@ -425,15 +431,16 @@ async def test_notification_email_without_recipient_is_audited(app_client, caplo
 
     with caplog.at_level(logging.ERROR):
         async with SessionFactory() as session:
-            await workflows._create_notification(
-                session,
-                bus,
-                user_id=ghost_id,
-                workspace_id="0" * 32,
-                type="member_joined",
-                title="A joined",
-                body="a",
-                metadata={},
+            await NotificationService(session, bus).deliver_requested(
+                {
+                    "workspace_id": "00000000-0000-0000-0000-000000000000",
+                    "user_ids": [ghost_id],
+                    "type": "member_joined",
+                    "title": "A joined",
+                    "body": "a",
+                    "metadata": {},
+                    "source_event_id": "evt-pref-ghost",
+                }
             )
 
     assert bus.actions() == ["notification.email_failed"]
@@ -449,7 +456,6 @@ async def test_notification_email_without_recipient_is_audited(app_client, caplo
 async def test_notification_email_without_address_is_audited(app_client, caplog):
     import logging
 
-    import src.workflows as workflows
     from src.db.session import SessionFactory
     from src.models.workspace import User
     from src.services.notifications import NotificationService
@@ -468,15 +474,16 @@ async def test_notification_email_without_address_is_audited(app_client, caplog)
     bus = RecordingBus()
     with caplog.at_level(logging.ERROR):
         async with SessionFactory() as session:
-            await workflows._create_notification(
-                session,
-                bus,
-                user_id=me["id"],
-                workspace_id="0" * 32,
-                type="member_joined",
-                title="A joined",
-                body="a",
-                metadata={},
+            await NotificationService(session, bus).deliver_requested(
+                {
+                    "workspace_id": "00000000-0000-0000-0000-000000000000",
+                    "user_ids": [me["id"]],
+                    "type": "member_joined",
+                    "title": "A joined",
+                    "body": "a",
+                    "metadata": {},
+                    "source_event_id": "evt-pref-noaddr",
+                }
             )
 
     assert bus.actions() == ["notification.email_failed"]

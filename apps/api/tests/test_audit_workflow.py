@@ -947,10 +947,10 @@ def test_every_workflow_audit_publish_carries_a_source_event_id():
     correct for a direct producer and useless for a subscriber: the duplicate
     is created by the *handler* re-running, so the identity to keep is the
     inbound event's id. Every `publish_audit(` in a workflow therefore has to
-    name it, and so does every `_create_notification(`: a notification
+    name it, and so does every `request_notification(`: a notification
     re-inserted on redelivery is what duplicates `notification.email_failed`.
     """
-    pinned = {"publish_audit", "_create_notification"}
+    pinned = {"publish_audit", "request_notification"}
     missing = [
         node.lineno
         for node in ast.walk(ast.parse(WORKFLOWS.read_text()))
