@@ -1,6 +1,6 @@
 # docs-agents
 
-Paths: `docs/ARCHITECTURE.md`, `docs/API_VERSIONING.md`, `docs/FEATURE_FLAGS.md`, `docs/OPERATIONS.md`, `README.md`, `AGENTS.md`, `UPDATES.md`, `.agents/**`, `.codesight/**`, `.claude/**`, `plans/**`, `_bmad-output/**`, `review-artifacts/**`.
+Paths: `docs/ARCHITECTURE.md`, `docs/API_VERSIONING.md`, `docs/FEATURE_FLAGS.md`, `docs/OPERATIONS.md`, `docs/auth/**`, `README.md`, `AGENTS.md`, `UPDATES.md`, `.agents/**`, `.codesight/**`, `.claude/**`, `plans/**`, `_bmad-output/**`, `review-artifacts/**`.
 
 Purpose: documentation and agent tooling. `docs/MIGRATIONS.md` belongs to api-domain, `docs/WEBHOOKS.md` to api-events.
 
