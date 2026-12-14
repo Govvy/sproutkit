@@ -4,7 +4,7 @@
 > ID. Changing one needs the maintainer
 > ([ADMISSION.md §5](ADMISSION.md#5-what-needs-the-maintainer)).
 >
-> **Status:** Proposed. D-01 to D-06 are already agreed; D-07 to D-10 are accepted by merging the PR
+> **Status:** Proposed. D-01 to D-06 are already agreed; D-07 to D-12 are accepted by merging the PR
 > that adds each. This file becomes their canonical record when merged. Open items are at the
 > bottom and are **not** decided.
 
@@ -187,6 +187,23 @@ silently truncate the list.
 **Means:** the deviation is recorded under CONV-API-02 in
 [CONVENTIONS.md](../architecture/CONVENTIONS.md) Known deviations, alongside the
 conversations list and the designated-support listing (D-10), which have the same shape.
+
+---
+
+## D-12 — The notification-types listing has a fixed order and no client query
+
+**Accepted:** pending — accepted when the maintainer merges the PR that adds it
+
+**Decision:** `GET /notifications/types` deviates from CONV-API-02: it does not parse the
+query with `parse_query` or apply it with `apply_query`, and it returns the whole registry
+with no pagination. The order is fixed by the server (registration order), so there is no
+client-selectable sort or filter for the query machinery to apply. The route still returns
+a JSON array and sets `X-Total-Count`.
+
+**Means:** the deviation is recorded under CONV-API-02 in
+[CONVENTIONS.md](../architecture/CONVENTIONS.md) Known deviations, alongside the
+conversations list, the designated-support listing (D-10) and the linked-identities
+listing (D-11), which have the same shape.
 
 ---
 

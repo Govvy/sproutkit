@@ -8,7 +8,7 @@ AC-1..AC-8 where they differ (label strings, delivery gating, endpoint path
 and auth are settled in the spec). Conventions touched:
 `CONV-API-01` (additive route under `/api/v1`), `CONV-API-02` (bare JSON
 array + `X-Total-Count` still set; no `parse_query`/`apply_query`, no pagination
-— deviation recorded as DECISIONS D-11 + Known deviations row, tasks T016/T017;
+— deviation recorded as DECISIONS D-12 + Known deviations row, tasks T016/T017;
 see Risks), `CONV-API-04` (existing route error
 shape `422` + code `notification_preference_invalid`, unchanged),
 `CONV-AUTH-01`/`CONV-AUTH-03` (no `get_current_workspace_id` on the new
@@ -200,8 +200,8 @@ Confirmed with `ls`/`grep`/`read` at `69923452` (line numbers below).
 | `apps/api/tests/test_notifications_requested.py` | AC-5 delivery-ungated test reusing `_payload`/`_deliver`/`_rows` (:44-77). |
 | `apps/api/tests/test_profile_update.py` | Twin-route throwaway-writable test (AC-3/AC-6 via other-member route), using existing `_add_member` (:46) / `ws_headers` helpers and mirroring :315/:330. Uses the shared `conftest.py` `notification_types_snapshot` fixture by name (no import; decision 6). |
 | `apps/api/tests/conftest.py` | Shared `notification_types_snapshot` fixture (decision 6): snapshot `dict(NOTIFICATION_TYPES)`, `clear()` + `update(snapshot)` on teardown. Requested by name from both test modules above; no other `conftest.py` change. |
-| `docs/product/DECISIONS.md` | D-11 entry (next ID after D-10) in D-10 format recording the CONV-API-02 deviation for `GET /notifications/types` (task T016). |
-| `docs/architecture/CONVENTIONS.md` | Extend the CONV-API-02 Known deviations row (:361, beside the D-10/support-users mention) with the `/notifications/types` deviation citing D-11 (task T017). |
+| `docs/product/DECISIONS.md` | D-12 entry (next ID after D-11) in D-10 format recording the CONV-API-02 deviation for `GET /notifications/types` (task T016). |
+| `docs/architecture/CONVENTIONS.md` | Extend the CONV-API-02 Known deviations row (:361, beside the D-10/support-users mention) with the `/notifications/types` deviation citing D-12 (task T017). |
 
 Explicitly not changed: `src/main.py` (`X-Total-Count` already in `expose_headers` :202-203), `core/permissions.py` (mirror reference only),
 `api/deps.py`, `api/routes/profiles.py` behaviour (`require_target_profile_update`
@@ -337,7 +337,7 @@ import-level smoke (fresh interpreter `import`-time registration).
   depending on execution order. Mitigation is decision 6 (snapshot/restore +
   unique keys + subprocess for AC-7); implementers must not add a
   non-fixture registration test.
-- **CONV-API-02 deviation (D-11 recorded in this PR; maintainer-gated).**
+- **CONV-API-02 deviation (D-12 recorded in this PR; maintainer-gated).**
   CONV-API-02 expects list routes to parse/apply a `QuerySpec` with
   `parse_query`/`apply_query`, send `X-Total-Count`, and paginate. `/types`
   is a fixed, tiny, global registry, not a DB collection: FR-012/FR-013
@@ -345,14 +345,14 @@ import-level smoke (fresh interpreter `import`-time registration).
   scoping. Following the D-10 precedent for `GET /members/support-users`
   (`DECISIONS.md:160-172`, `CONVENTIONS.md:361`, `members.py:128`), the
   deviation is recorded in this PR — not only here: a new DECISIONS entry
-  D-11 (next ID after D-10, D-10 format) naming CONV-API-02 (task T016) and
+  D-12 (next ID after D-11, D-10 format) naming CONV-API-02 (task T016) and
   a CONV-API-02 Known deviations row extension beside the D-10 row (task
   T017) — and the handler still sets `X-Total-Count` to the entry count
   (decision 5). Per `CONVENTIONS.md:22-25` and ADMISSION §5 item 1, changing
   `DECISIONS.md` needs the maintainer: this plan and the PR-body Conventions
-  section name the CONV-API-02 deviation and the D-11 entry explicitly, the
+  section name the CONV-API-02 deviation and the D-12 entry explicitly, the
   deviation entry lands in this PR per the D-10 precedent, and the
-  maintainer approves it at merge (D-11 `Accepted: pending` until then).
+  maintainer approves it at merge (D-12 `Accepted: pending` until then).
 - **API-key callers need `X-Workspace-ID`** (inherited from
   `require_key_permission`, `deps.py:321,326-331`): a valid `notification:read`
   key without the header gets 400, not the listing. Identical to
