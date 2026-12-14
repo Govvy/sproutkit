@@ -128,9 +128,11 @@ Used when an error is raised without a specific code.
 | `not_a_member` | The caller is not a member of this workspace. |
 | `notification_not_found` | The notification does not exist. |
 | `notification_preference_invalid` | Unknown notification type or channel. |
+| `oauth_account_email_unverified` | SSO auto-link refused: the existing password account's email is not verified. |
 | `oauth_code_exchange_failed` | The provider rejected the sign-in code. |
 | `oauth_code_invalid` | The one-time sign-in code is invalid or expired. |
 | `oauth_email_missing` | The provider returned no email. |
+| `oauth_email_not_verified` | SSO auto-link refused: the provider did not affirmatively assert a verified email. |
 | `oauth_error` | Single sign-on failed (generic). |
 | `oauth_identity_linked` | This sign-in identity is linked to another account. |
 | `oauth_identity_not_found` | The linked sign-in identity was not found for this account. |

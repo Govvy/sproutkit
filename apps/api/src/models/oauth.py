@@ -24,10 +24,10 @@ class OAuthAccount(Base, TimestampMixin):
     the user changed their email. A separate subject per work email matches
     no existing user and creates a second user instead.
 
-    The fallback links on the unverified email claim (normalize_identity never
-    checks email_verified), so it is only as safe as the IdP: a provider that
-    lets a caller assert an arbitrary email can attach a subject to another
-    user's account.
+    The email fallback is gated by the auto-link policy in settings: by
+    default it requires an affirmative verified-email assertion from the
+    provider and does not claim a locally unverified password account; the
+    permissive value restores linking on any asserted email.
     """
 
     __tablename__ = "oauth_accounts"

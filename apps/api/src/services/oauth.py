@@ -608,20 +608,14 @@ async def claims_from_id_token(
         return None
 
 
-async def _verified_email(client: httpx.AsyncClient, url: str, headers: dict[str, str]) -> str:
-    """Primary verified address from a provider's email list.
-
-    GitHub returns a null email from /user whenever the account keeps its
-    address private, and only this endpoint states whether an address is
-    verified. The claim is the provider's, not proof of mailbox control, so an
-    entry is taken only when its `verified` flag reads as affirmative and its
-    address is present once stripped. Both flags go through the same allowlist,
-    so "false" is not a claim of verification on either.
-    """
+async def _verified_email_entries(
+    client: httpx.AsyncClient, url: str, headers: dict[str, str]
+) -> list[dict[str, Any]]:
+    """Affirmative-verified entries from a provider's email list, in list order."""
     resp = await client.get(url, headers=headers)
     resp.raise_for_status()
     data = resp.json()
-    entries = (
+    return (
         [
             e
             for e in data
@@ -632,12 +626,36 @@ async def _verified_email(client: httpx.AsyncClient, url: str, headers: dict[str
         if isinstance(data, list)
         else []
     )
+
+
+async def _verified_email(client: httpx.AsyncClient, url: str, headers: dict[str, str]) -> str:
+    """Primary verified address from a provider's email list.
+
+    GitHub returns a null email from /user whenever the account keeps its
+    address private, and only this endpoint states whether an address is
+    verified. The claim is the provider's, not proof of mailbox control, so an
+    entry is taken only when its `verified` flag reads as affirmative and its
+    address is present once stripped. Both flags go through the same allowlist,
+    so "false" is not a claim of verification on either.
+    """
+    entries = await _verified_email_entries(client, url, headers)
     # No primary flag: fall back to the provider's list order, so the winner
     # is deterministic only while that ordering is stable.
     chosen = next((e for e in entries if _affirmative(e.get("primary"))), None) or next(
         iter(entries), None
     )
     return _clean_email(chosen.get("email")) if chosen else ""
+
+
+async def _selected_email_verified(
+    client: httpx.AsyncClient, url: str, headers: dict[str, str], email: str
+) -> bool:
+    """Whether the selected address matches an affirmative-verified list entry."""
+    target = _clean_email(email).lower()
+    if not target:
+        return False
+    entries = await _verified_email_entries(client, url, headers)
+    return any(_clean_email(e.get("email")).lower() == target for e in entries)
 
 
 def _url_host_scheme(url: Any) -> tuple[str, str]:
@@ -739,9 +757,19 @@ async def fetch_userinfo(
             ) from exc
         if not isinstance(data, dict):
             return {}
-        if not _clean_email(data.get("email")) and provider.emails_url:
+        if provider.emails_url:
             try:
-                data["email"] = await _verified_email(client, provider.emails_url, headers)
+                selected = _clean_email(data.get("email"))
+                if selected:
+                    # Selection is unchanged: the profile address wins. The
+                    # list is consulted only for its verified signal, and as
+                    # the configured source it owns that signal.
+                    data["email_verified"] = await _selected_email_verified(
+                        client, provider.emails_url, headers, selected
+                    )
+                else:
+                    data["email"] = await _verified_email(client, provider.emails_url, headers)
+                    data["email_verified"] = bool(data["email"])
             except Exception as exc:
                 # Branch on the status itself: the rendered detail is wording,
                 # and rewording it must not silence the hint below.
@@ -768,13 +796,18 @@ def normalize_identity(
 
     Claims win on key collision: the signed id_token is authoritative over
     the bearer-token userinfo response. GitHub (no OIDC) arrives
-    claims-less: sub falls back to userinfo id/login.
+    claims-less: sub falls back to userinfo id/login. `email_verified` is
+    affirmative-only and read from the source that supplied the email.
     """
     merged = {**(userinfo or {}), **(claims or {})}
     subject = str(merged.get("sub") or merged.get("id") or merged.get("login") or "")
     email = _clean_email(merged.get("email"))
     if not subject or not email:
         raise OAuthError("provider did not return an email address", code="oauth_email_missing")
+    if claims and _clean_email(claims.get("email")):
+        email_verified = _affirmative(claims.get("email_verified"))
+    else:
+        email_verified = _affirmative((userinfo or {}).get("email_verified"))
     name = merged.get("name") or ""
     given = merged.get("given_name")
     family = merged.get("family_name")
@@ -785,6 +818,7 @@ def normalize_identity(
         "provider": provider_id,
         "subject": subject,
         "email": email.lower(),
+        "email_verified": email_verified,
         "display_name": str(name) if name else None,
         "first_name": str(given) if given else None,
         "last_name": str(family) if family else None,
