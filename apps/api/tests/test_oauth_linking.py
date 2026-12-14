@@ -5,25 +5,38 @@ State entries carry the landed #1864 shape (nonce + browser_token); the
 callback is sent the matching oauth_state cookie.
 """
 
+import asyncio
 import json
+import os
+import shutil
+import tempfile
+import threading
+import uuid
+from contextlib import suppress
 from datetime import UTC, datetime
+from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+import asyncpg
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 import src.api.routes.oauth as oauth_routes
 from src.core.cache import TtlCache
+from src.db import embedded as embedded_mod
+from src.db.base import Base
+from src.db.embedded import _kill_postmaster, embedded_uri
 from src.db.session import SessionFactory
 from src.events.subjects import Subjects
 from src.models.oauth import OAuthAccount
 from src.models.workspace import User
 from src.services import oauth as oauth_svc
-from src.services.auth import AuthService
+from src.services.auth import AuthError, AuthService
 from src.services.profiles import ProfileService
 from src.settings import settings
 from tests.bus_doubles import RecordingBus
-from tests.conftest import auth_headers, create_workspace, register_user
+from tests.conftest import auth_headers, create_workspace, register_user, wait_for
 from tests.test_oauth import PROVIDERS, _mock_oauth
 
 LINK = "/api/v1/auth/oauth"
@@ -801,6 +814,8 @@ async def test_link_unlink_audit_events(app_client, oauth_on):
     audits = bus.by_subject(Subjects.AUDIT_ENTRY_CREATED)
     by_action = {p["action"]: p for p, _, _ in audits}
     assert set(by_action) == {"user.oauth_linked", "user.oauth_unlinked"}
+    # Count occurrences, not just keys: exactly one unlinked audit per success.
+    assert [p["action"] for p, _, _ in audits].count("user.oauth_unlinked") == 1
     for payload in by_action.values():
         assert payload["resource_type"] == "user"
         assert payload["resource_id"] == user_id
@@ -851,3 +866,287 @@ async def test_delete_account_superuser_removes_identities_and_frees_identity(ap
             user_id=new_id, provider="testidp", subject="sub-gone2", email="gone2@example.com"
         )
     assert [r.subject for r in await _links_for(new_id)] == ["sub-gone2"]
+
+
+# ------------------------------------------------------- #2036 concurrent unlink
+# The lock-and-recheck, observed on Postgres (precedent
+# tests/test_api_key_expiry.py:390-395,429-483,540-635). with_for_update() is a
+# no-op on SQLite, so the SQLite gathers below are outcome regressions only;
+# the holder tests are the mechanism proof. A holder session locks the user
+# row and deletes identity A without committing; the real service unlink on a
+# second session must block on the user-row lock, then re-decide against the
+# holder's committed state (READ COMMITTED).
+
+# SQLite reproduces the interleaving only partially (precedent
+# tests/test_api_key_quota_window.py:220-223): these gathers assert observable
+# outcomes on the default suite, not the lock mechanism.
+
+
+def _raw_dsn(sqlalchemy_url: str) -> str:
+    return sqlalchemy_url.replace("postgresql+asyncpg://", "postgresql://", 1)
+
+
+def _postgres_reachable(url: str) -> bool:
+    dsn = _raw_dsn(url)
+    ok = False
+
+    def _probe() -> None:
+        nonlocal ok
+
+        async def _ping() -> None:
+            conn = await asyncpg.connect(dsn, timeout=5)
+            try:
+                await conn.execute("SELECT 1")
+            finally:
+                await conn.close()
+
+        try:
+            asyncio.run(_ping())
+            ok = True
+        except Exception:
+            ok = False
+
+    thread = threading.Thread(target=_probe, daemon=True)
+    thread.start()
+    thread.join(timeout=10)
+    return ok
+
+
+@pytest.fixture(scope="module")
+def postgres_url() -> str:
+    """Throwaway Postgres via $TEST_POSTGRES_URL or embedded pgserver; skip if none."""
+    override = os.environ.get("TEST_POSTGRES_URL")
+    if override:
+        if not _postgres_reachable(override):
+            pytest.skip(f"TEST_POSTGRES_URL is not reachable: {override}")
+        yield override
+        return
+
+    scratch = Path(tempfile.mkdtemp(prefix="saas-oauth-unlink-pg-"))
+    saved = os.environ.get("EMBEDDED_DB_DIR")
+    os.environ["EMBEDDED_DB_DIR"] = str(scratch)
+    # embedded_uri() is a process-global singleton and the other PG module's
+    # teardown kills its postmaster without clearing it, so a stale handle
+    # would hand back a dead server's URI. Reset it so this module starts its
+    # own, and clear it again on teardown for the next module.
+    embedded_mod._started = False
+    embedded_mod._handle = None
+    try:
+        try:
+            url: str | None = embedded_uri()
+        except Exception as exc:
+            pytest.skip(f"postgres unavailable: {exc}")
+        try:
+            yield url
+        finally:
+            with suppress(Exception):
+                _kill_postmaster()
+            embedded_mod._started = False
+            embedded_mod._handle = None
+            shutil.rmtree(scratch, ignore_errors=True)
+    finally:
+        os.environ.pop("EMBEDDED_DB_DIR", None)
+        if saved is not None:
+            os.environ["EMBEDDED_DB_DIR"] = saved
+
+
+@pytest.fixture
+async def pg_session_factory(postgres_url) -> async_sessionmaker[AsyncSession]:
+    engine = create_async_engine(postgres_url)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        yield async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+    finally:
+        await engine.dispose()
+
+
+async def _wait_for_blocked_pid(dsn: str, pid: int, timeout_s: float = 10.0) -> bool:
+    conn = await asyncpg.connect(dsn, timeout=5)
+    try:
+        return await wait_for(
+            lambda: conn.fetchval("select pg_blocking_pids($1)", pid),
+            timeout_secs=timeout_s,
+            interval=0.05,
+        )
+    finally:
+        await conn.close()
+
+
+async def _seed_pg_unlink_user(factory, *, email: str, password_hash=None):
+    async with factory() as s:
+        user = User(email=email, display_name="Unlink Race", password_hash=password_hash)
+        s.add(user)
+        await s.flush()
+        a = OAuthAccount(user_id=user.id, provider="testidp", subject="sub-race-a")
+        b = OAuthAccount(user_id=user.id, provider="testidp", subject="sub-race-b")
+        s.add_all([a, b])
+        await s.commit()
+        return user.id, a.id, b.id
+
+
+async def _pg_link_subjects(factory, user_id: str) -> list[str]:
+    async with factory() as s:
+        stmt = select(OAuthAccount.subject).where(OAuthAccount.user_id == user_id)
+        return list((await s.execute(stmt)).scalars().all())
+
+
+async def _blocked_unlink(
+    factory, url, *, user_id, link_id, bus, mutate_holder, preload_user=False
+):
+    """Holder locks the user row, mutates uncommitted; contended unlink must block.
+
+    Returns the AuthError the contended call raised, or None on success.
+    `preload_user` loads the User into the contended session before the holder
+    commits (the require_session_user shape), pinning populate_existing.
+    """
+    async with factory() as contended:
+        backend_pid = (await contended.execute(text("select pg_backend_pid()"))).scalar_one()
+        if preload_user:
+            preloaded = await contended.get(User, user_id)
+            assert preloaded is not None and preloaded.password_hash is None
+        async with factory() as holder:
+            await holder.execute(select(User).where(User.id == user_id).with_for_update())
+            await mutate_holder(holder)
+            task = asyncio.create_task(
+                AuthService(contended, bus).unlink_oauth_identity(user_id=user_id, link_id=link_id)
+            )
+            try:
+                blocked = await _wait_for_blocked_pid(_raw_dsn(url), backend_pid)
+                assert blocked, (
+                    "the contended unlink never blocked on the holder's user-row lock — "
+                    "the lock-first step is missing or held no lock"
+                )
+                assert not task.done()
+                await holder.commit()
+                try:
+                    await asyncio.wait_for(task, timeout=30)
+                    return None
+                except AuthError as exc:
+                    return exc
+            finally:
+                if not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+
+
+async def test_unlink_concurrent_two_identities_last_method_refused_postgres(
+    pg_session_factory, postgres_url, oauth_on
+):
+    """AC-1/AC-7: holder removed A; contended unlink of B is refused, B intact, no audit."""
+    user_id, a_id, b_id = await _seed_pg_unlink_user(
+        pg_session_factory, email="race-last@example.com"
+    )
+
+    async def _delete_a(holder):
+        await holder.delete(await holder.get(OAuthAccount, a_id))
+        await holder.flush()
+
+    bus = RecordingBus()
+    exc = await _blocked_unlink(
+        pg_session_factory,
+        postgres_url,
+        user_id=user_id,
+        link_id=b_id,
+        bus=bus,
+        mutate_holder=_delete_a,
+    )
+    assert exc is not None and exc.code == "oauth_last_sign_in_method"
+    assert await _pg_link_subjects(pg_session_factory, user_id) == ["sub-race-b"]
+    assert bus.actions().count("user.oauth_unlinked") == 0
+
+
+async def test_unlink_concurrent_same_identity_not_found_postgres(
+    pg_session_factory, postgres_url, oauth_on
+):
+    """AC-4/AC-7: holder removed the target; contended same-identity unlink is 404-code."""
+    user_id, a_id, b_id = await _seed_pg_unlink_user(
+        pg_session_factory, email="race-same@example.com"
+    )
+
+    async def _delete_a(holder):
+        await holder.delete(await holder.get(OAuthAccount, a_id))
+        await holder.flush()
+
+    bus = RecordingBus()
+    exc = await _blocked_unlink(
+        pg_session_factory,
+        postgres_url,
+        user_id=user_id,
+        link_id=a_id,
+        bus=bus,
+        mutate_holder=_delete_a,
+    )
+    assert exc is not None and exc.code == "oauth_identity_not_found"
+    assert await _pg_link_subjects(pg_session_factory, user_id) == ["sub-race-b"]
+    assert bus.actions().count("user.oauth_unlinked") == 0
+
+
+async def test_unlink_concurrent_with_password_succeeds_postgres(
+    pg_session_factory, postgres_url, oauth_on
+):
+    """AC-6/AC-7 + stale-preload pin: holder sets a password and removes A.
+
+    The contended session preloaded the passwordless User (the
+    require_session_user shape); after the holder commits, the lock select
+    must refresh that row, so unlinking B succeeds on the password method
+    instead of refusing against the stale password_hash.
+    """
+    user_id, a_id, b_id = await _seed_pg_unlink_user(
+        pg_session_factory, email="race-pw@example.com"
+    )
+
+    async def _set_password_and_delete_a(holder):
+        locked = (
+            await holder.execute(select(User).where(User.id == user_id).with_for_update())
+        ).scalar_one()
+        locked.password_hash = f"hash-{uuid.uuid4()}"
+        await holder.delete(await holder.get(OAuthAccount, a_id))
+        await holder.flush()
+
+    bus = RecordingBus()
+    exc = await _blocked_unlink(
+        pg_session_factory,
+        postgres_url,
+        user_id=user_id,
+        link_id=b_id,
+        bus=bus,
+        mutate_holder=_set_password_and_delete_a,
+        preload_user=True,
+    )
+    assert exc is None
+    assert await _pg_link_subjects(pg_session_factory, user_id) == []
+    assert bus.actions().count("user.oauth_unlinked") == 1
+
+
+async def test_unlink_concurrent_two_of_three_gather_sqlite(app_client, oauth_on):
+    """AC-3 (SQLite outcome regression): both succeed, the third remains."""
+    headers, user_id = await _sign_up(app_client, "gather-three@example.com")
+    a = await _insert_identity(user_id, subject="sub-three-a")
+    b = await _insert_identity(user_id, subject="sub-three-b")
+    c = await _insert_identity(user_id, subject="sub-three-c")
+    await _set_password_hash("gather-three@example.com", None)
+
+    resp_a, resp_b = await asyncio.gather(
+        app_client.delete(f"{LINK}/identities/{a}", headers=headers),
+        app_client.delete(f"{LINK}/identities/{b}", headers=headers),
+    )
+    assert [resp_a.status_code, resp_b.status_code] == [204, 204], (resp_a.text, resp_b.text)
+    assert [r.id for r in await _links_for(user_id)] == [c]
+
+
+async def test_unlink_concurrent_with_password_gather_sqlite(app_client, oauth_on):
+    """AC-6 (SQLite outcome regression): password remains, both succeed, none left."""
+    headers, user_id = await _sign_up(app_client, "gather-pw@example.com")
+    a = await _insert_identity(user_id, subject="sub-gatherpwa")
+    b = await _insert_identity(user_id, subject="sub-gatherpwb")
+
+    resp_a, resp_b = await asyncio.gather(
+        app_client.delete(f"{LINK}/identities/{a}", headers=headers),
+        app_client.delete(f"{LINK}/identities/{b}", headers=headers),
+    )
+    assert [resp_a.status_code, resp_b.status_code] == [204, 204], (resp_a.text, resp_b.text)
+    assert await _links_for(user_id) == []
