@@ -352,6 +352,95 @@ async def test_permission_registry_covers_route_guards():
     )
 
 
+# CONV-AUTH-01 per-route guard coverage (#1824).
+# Workspace-scoped = dependant tree includes get_current_workspace_id.
+# Standard guards = require_permission / require_key_permission closures.
+# Target-scoped (profiles) use require_target_profile_update and are allowlisted
+# by (method, path) with reasons per CONV-AUTH-01. Deployment-wide
+# (require_superuser / require_deployment_admin, CONV-AUTH-02) and inline
+# key checks (jobs _require_run_access / _require_job_access, CONV-AUTH-03
+# Known deviations) currently have no workspace-scoped routes, so the allowlist
+# holds only the target-scoped entries; a new workspace-scoped route using
+# those guards must add an explicit entry.
+_TARGET_ALLOWLIST: dict[tuple[str, str], str] = {
+    ("put", "/api/v1/users/{user_id}/profile"): "target-scoped (CONV-AUTH-01)",
+    ("patch", "/api/v1/users/{user_id}/profile"): "target-scoped (CONV-AUTH-01)",
+    ("get", "/api/v1/users/{user_id}/notification-preferences"): "target-scoped (CONV-AUTH-01)",
+    ("put", "/api/v1/users/{user_id}/notification-preferences"): "target-scoped (CONV-AUTH-01)",
+    ("get", "/api/v1/users/{user_id}/sessions"): "target-scoped (CONV-AUTH-01)",
+    ("delete", "/api/v1/users/{user_id}/sessions"): "target-scoped (CONV-AUTH-01)",
+    ("delete", "/api/v1/users/{user_id}/sessions/{session_id}"): "target-scoped (CONV-AUTH-01)",
+    ("post", "/api/v1/users/{user_id}/password"): "target-scoped (CONV-AUTH-01)",
+}
+
+
+def _iter_applicable_routes(routes, prefix=""):
+    """Flatten FastAPI lazy _IncludedRouter wrappers, keeping full paths.
+
+    Only APIRoute entries are yielded, so the ws.py WebSocket route is
+    excluded by route class.
+    """
+    for entry in routes:
+        inner = getattr(entry, "original_router", None)
+        context = getattr(entry, "include_context", None)
+        if inner is not None and context is not None:
+            yield from _iter_applicable_routes(inner.routes, prefix + (context.prefix or ""))
+        elif getattr(entry, "dependant", None) is not None:
+            yield prefix + entry.path, entry
+
+
+def _dependant_calls(dependant) -> set[str]:
+    found: set[str] = set()
+    call = getattr(dependant, "call", None)
+    if call is not None:
+        for attr in ("__name__", "__qualname__"):
+            try:
+                found.add(getattr(call, attr))
+            except Exception:
+                pass
+    for sub in getattr(dependant, "dependencies", None) or []:
+        found.update(_dependant_calls(sub))
+    return found
+
+
+def test_every_workspace_route_declares_permission_guard(app):
+    """CONV-AUTH-01: every workspace-scoped route declares a permission guard."""
+    total = 0
+    workspace_scoped = 0
+    passing = 0
+    failures: list[str] = []
+    for path, route in _iter_applicable_routes(app.routes):
+        total += 1
+        calls = _dependant_calls(route.dependant)
+        if "get_current_workspace_id" not in calls:
+            continue
+        workspace_scoped += 1
+        has_standard = (
+            "require_permission.<locals>.checker" in calls
+            or "require_key_permission.<locals>.checker" in calls
+        )
+        if has_standard:
+            passing += 1
+            continue
+        key = None
+        for method in getattr(route, "methods", []) or []:
+            candidate = (method.lower(), path)
+            if candidate in _TARGET_ALLOWLIST:
+                key = candidate
+                break
+        if key is not None:
+            passing += 1
+            continue
+        methods = ",".join(sorted(getattr(route, "methods", []) or []))
+        failures.append(f"{methods} {path} handler={route.endpoint.__name__}")
+    assert total == 138, f"route total drifted: {total} != 138 — update pins in same change"
+    assert workspace_scoped == 67, (
+        f"workspace total drifted: {workspace_scoped} != 67 — update pins in same change"
+    )
+    assert passing == 67, f"passing total drifted: {passing} != 67 — update pins in same change"
+    assert not failures, "workspace-scoped routes without a guard:\n" + "\n".join(sorted(failures))
+
+
 def test_guarded_permissions_accepts_external_register_permission():
     """Issue #1780: a guard using register_permission outside permissions.py passes,
     and an unknown guard raises at import instead of falling back."""
