@@ -151,6 +151,8 @@ def _apply_policy_keys(
                 cleaned = cleaned.rstrip(".")
             if cleaned and cleaned not in entries:
                 entries.append(cleaned)
+        if value and not entries:
+            return f"{prefix}{key} entries normalize to empty"
         normalized[key] = tuple(entries)
     if "allow_signup" in raw and type(raw["allow_signup"]) is not bool:
         return f"{prefix}allow_signup must be a boolean"
