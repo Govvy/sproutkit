@@ -41,3 +41,6 @@ class OAuthAccount(Base, TimestampMixin):
     )
     provider: Mapped[str] = mapped_column(String(100), nullable=False)
     subject: Mapped[str] = mapped_column(String(320), nullable=False)
+    # Provider-reported email at connect/link time. Display snapshot only:
+    # never an identity key, never the user's own email.
+    email: Mapped[str | None] = mapped_column(String(320), nullable=True)
