@@ -253,10 +253,23 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   // that is always Acme Corp).
   useLayoutEffect(() => {
     if (workspaces.length === 0) {
-      // Logged-out or identity not yet hydrated: don't auto-pick.
+      // Logged-out with no identity or not yet hydrated: don't auto-pick.
       if (!identityId) return;
+      // Settled identity holds no workspace, so any stored/active selection
+      // can only be stale (previous session, or the user was removed from
+      // every workspace). Clear it so the header and the next sign-in never
+      // re-adopt it.
+      if (getActiveWorkspaceId() || workspaceStore.get(identityId)) {
+        workspaceStore.clear(identityId);
+        setActiveWorkspaceId(null);
+      }
+      if (selected) setSelected(undefined);
       return;
     }
+    // Signed out: never commit a workspace from the cached identity. The
+    // children render (public pages), but the in-memory id must stay unset
+    // so no request can carry a previous session's scope.
+    if (!hasAccessToken) return;
     const stored = workspaceStore.get(identityId);
     const found = workspaces.find((w) => w.id === stored);
     const fallbackId = getActiveWorkspaceId() ?? workspaceStore.get();
@@ -301,7 +314,7 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     workspaceStore.set(next.id, identityId);
     setActiveWorkspaceId(next.id);
     prevWorkspaceIdRef.current = next.id;
-  }, [workspaces, selected, identityId, switching]);
+  }, [workspaces, selected, identityId, switching, hasAccessToken]);
 
   // ---- Switching gate: wipe caches while subtree is unmounted --------------
   useEffect(() => {
