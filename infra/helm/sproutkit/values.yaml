@@ -20,8 +20,14 @@ api:
   #   limits:   { cpu: 500m, memory: 512Mi }
   # OAuth providers delivered to the API as the OAUTH_PROVIDERS JSON
   # variable. Each entry: {id, display_name?, discovery_url?, issuer?,
-  # authorize_url?, token_url?, userinfo_url?, emails_url?, jwks_uri?,
-  # client_id, client_secret, scopes?}. Entries carry client_secret values: supply
+  # authorize_url?, token_url?, userinfo_url?, emails_url?, orgs_url?,
+  # jwks_uri?, client_id, client_secret, scopes?, allowed_email_domains?,
+  # allowed_hd?, allowed_tids?, allowed_github_orgs?, allow_signup?}. Policy
+  # keys are spelled exactly as shown (unknown keys are ignored);
+  # allowed_* are string lists, allow_signup is a JSON boolean, and orgs_url
+  # is required when allowed_github_orgs is non-empty. For GitHub org
+  # restrictions, add "read:org" to the entry's scopes yourself; no code
+  # appends it. Entries carry client_secret values: supply
   # them via a private values file or a pre-created secret, never commit
   # populated values.
   oauthProviders: []

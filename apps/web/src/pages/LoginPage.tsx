@@ -1,19 +1,21 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router";
+import { useTranslation } from "react-i18next";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { SsoButtons, fetchAuthConfig, type AuthConfig } from "@/components/AuthConfig";
+import { SsoButtons, fetchAuthConfigResult, type AuthConfig } from "@/components/AuthConfig";
 import { afterAuthRedirect, authProvider, seedWorkspace } from "@/providers/authProvider";
 import { API_URL, httpClient } from "@/providers/dataProvider";
-import { identityStore, tokenStore } from "@/utils/storage";
+import { identityStore, lastSigninStore, PASSWORD_SIGNIN_METHOD, tokenStore } from "@/utils/storage";
 import { postCredentials } from "@/utils/credentialPost";
 import { clearAllCaches, queryClient } from "@/providers/queryClient";
 
 export function LoginPage() {
+  const { t } = useTranslation();
   const [pending, setPending] = useState(false);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -21,6 +23,7 @@ export function LoginPage() {
   const [challenge, setChallenge] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [config, setConfig] = useState<AuthConfig | null>(null);
+  const [lastUsed, setLastUsed] = useState<string | null>(null);
   const [passwordChanged, setPasswordChanged] = useState(false);
   const codeRef = useRef<HTMLInputElement>(null);
   // Client-side on purpose: the access token exists only in module memory
@@ -29,7 +32,19 @@ export function LoginPage() {
   const navigate = useNavigate();
 
   useEffect(() => {
-    fetchAuthConfig().then(setConfig);
+    // Resolve the badge only against a successfully loaded config: a failed
+    // fetch reads as no providers, which would clear a still-valid stored
+    // method (resolveBadge retains the key when configLoaded is false).
+    fetchAuthConfigResult().then(({ config: cfg, loaded }) => {
+      setConfig(cfg);
+      setLastUsed(
+        lastSigninStore.resolveBadge({
+          passwordEnabled: cfg.password_enabled,
+          providerIds: cfg.providers.map((p) => p.id),
+          configLoaded: loaded,
+        }),
+      );
+    });
     const params = new URLSearchParams(window.location.search);
     const challengeParam = params.get("challenge");
     if (challengeParam) setChallenge(challengeParam);
@@ -77,6 +92,9 @@ export function LoginPage() {
           }),
         );
         await storeTokens(data);
+        // Parked provider pending wins; password-originated 2FA pending is
+        // "password" (set below), so both completions badge their origin.
+        lastSigninStore.completePendingOrPassword();
         // replace: Back must not return to a spent sign-in form.
         navigate(await afterAuthRedirect(), { replace: true });
       } catch {
@@ -90,10 +108,15 @@ export function LoginPage() {
       }
       return;
     }
+    // Record the attempt origin before the outcome: a 2FA challenge from
+    // this submit must complete as password, overwriting any stale pending
+    // from a cancelled provider attempt. Pending alone never badges.
+    lastSigninStore.setPending(PASSWORD_SIGNIN_METHOD);
     setPending(true);
     try {
       const res = await authProvider.login({ email, password });
       if (res.success) {
+        lastSigninStore.set(PASSWORD_SIGNIN_METHOD);
         navigate(res.redirectTo ?? "/", { replace: true });
         return;
       }
@@ -113,6 +136,7 @@ export function LoginPage() {
 
   const passwordEnabled = config?.password_enabled ?? true;
   const ssoProviders = config?.providers ?? [];
+  const lastUsedProvider = lastUsed && lastUsed !== PASSWORD_SIGNIN_METHOD ? lastUsed : null;
   const registrationEnabled = config?.registration_enabled ?? true;
 
   return (
@@ -130,7 +154,7 @@ export function LoginPage() {
         <CardContent>
           {ssoProviders.length > 0 && !challenge && (
             <div className="mb-4">
-              <SsoButtons providers={ssoProviders} disabled={pending} />
+              <SsoButtons providers={ssoProviders} disabled={pending} lastUsedProvider={lastUsedProvider} />
             </div>
           )}
           {(!passwordEnabled && ssoProviders.length > 0 && !challenge) ? null : (
@@ -187,9 +211,14 @@ export function LoginPage() {
                 />
               </div>
               {error && <p className="text-destructive text-sm">{error}</p>}
-              <Button type="submit" disabled={pending}>
-                {pending ? "Signing in…" : "Sign in"}
-              </Button>
+              <div className="flex items-center gap-2">
+                <Button type="submit" disabled={pending} className="flex-1">
+                  {pending ? "Signing in…" : "Sign in"}
+                </Button>
+                {lastUsed === PASSWORD_SIGNIN_METHOD && (
+                  <Badge variant="secondary">{t("common.auth.last_used")}</Badge>
+                )}
+              </div>
               <p className="text-muted-foreground text-center text-sm">
                 <Link to="/forgot-password" className="text-primary underline underline-offset-4">
                   Forgot password?

@@ -295,7 +295,12 @@ async def test_oauth_token_cookie_flow_omits_json_refresh(app_client, monkeypatc
             return {"access_token": "at", "id_token": None}
 
         async def fake_userinfo(provider, doc, access_token):
-            return {"sub": "cookie-sub", "email": "cookie-sso@example.com", "name": "C S"}
+            return {
+                "sub": "cookie-sub",
+                "email": "cookie-sso@example.com",
+                "email_verified": True,
+                "name": "C S",
+            }
 
         monkeypatch.setattr(oauth_svc, "_discovery", fake_discovery)
         monkeypatch.setattr(oauth_routes, "exchange_code", fake_exchange)
@@ -307,11 +312,14 @@ async def test_oauth_token_cookie_flow_omits_json_refresh(app_client, monkeypatc
                 "provider": "testidp",
                 "redirect_uri": "http://test/cb",
                 "code_verifier": "verifier-abc",
+                "nonce": "nonce-cookie",
+                "browser_token": "browser-cookie",
             },
         )
         cb = await app_client.get(
             "/api/v1/auth/oauth/testidp/callback?code=authcode&state=s-cookie",
             follow_redirects=False,
+            headers={"Cookie": "oauth_state=browser-cookie"},
         )
         assert cb.status_code == 302, cb.text
         code = cb.headers["location"].split("code=")[1]
@@ -463,3 +471,25 @@ def test_set_refresh_cookie_request_keyword_only():
     scope = {"type": "http", "method": "GET", "path": "/", "headers": []}
     with pytest.raises(TypeError):
         set_refresh_cookie(Response(), "token", Request(scope))
+
+
+def test_oauth_state_cookie_secure_follows_request(monkeypatch):
+    """F5: set_oauth_state_cookie derives Secure per-request like the refresh cookie."""
+    from fastapi import Response
+
+    from src.core.security.cookies import set_oauth_state_cookie
+
+    monkeypatch.setattr(settings, "refresh_cookie_secure", None)
+    monkeypatch.setattr(settings, "environment", "test")
+
+    https_resp = Response()
+    set_oauth_state_cookie(https_resp, "tok", request=_plain_request(scheme="https"))
+    https_raw = https_resp.headers.get("set-cookie", "")
+    assert "oauth_state=tok" in https_raw
+    assert "Secure" in _attrs(https_raw), https_raw
+
+    http_resp = Response()
+    set_oauth_state_cookie(http_resp, "tok", request=_plain_request())
+    http_raw = http_resp.headers.get("set-cookie", "")
+    assert "oauth_state=tok" in http_raw
+    assert "Secure" not in _attrs(http_raw), http_raw
