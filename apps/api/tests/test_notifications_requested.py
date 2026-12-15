@@ -403,6 +403,147 @@ async def test_redelivery_delivers_not_yet_delivered_recipients():
     assert await _count(second_id) == 1
 
 
+# --- #2014 conversation_message: no-immediate-email delivery rule (T001/T002) --
+
+CONV = "conversation_message"
+
+
+def _conv_payload(user_ids, **overrides) -> dict:
+    return _payload(type=CONV, user_ids=user_ids, **overrides)
+
+
+async def test_conversation_message_channel_matrix(app_client, monkeypatch):
+    sent: list = []
+
+    async def _send(msg):
+        sent.append(msg)
+        return True
+
+    monkeypatch.setattr(factory, "send_email", _send)
+    tokens = await register_user(app_client, "conv-email2014@example.com")
+    me = await _me(app_client, tokens)
+    sent.clear()
+    off_id, inapp_id, nopref_id = (str(uuid.uuid4()) for _ in range(3))
+    await _set_channel(off_id, "off", type=CONV)
+    await _set_channel(inapp_id, "in-app", type=CONV)
+    await _set_channel(me["id"], "email", type=CONV)
+    bus = await _deliver(_conv_payload([off_id, inapp_id, nopref_id, me["id"]]))
+    assert await _rows(off_id, CONV) == []
+    assert await _count(inapp_id, CONV) == 1
+    assert await _count(nopref_id, CONV) == 1
+    assert await _count(me["id"], CONV) == 1
+    assert sent == []
+    assert bus.audit() == []
+
+
+async def test_conversation_message_email_missing_user_keeps_row_no_audit():
+    ghost = str(uuid.uuid4())
+    await _set_channel(ghost, "email", type=CONV)
+    bus = await _deliver(_conv_payload([ghost]))
+    assert await _count(ghost, CONV) == 1
+    assert bus.audit() == []
+
+
+async def test_conversation_message_email_no_address_keeps_row_no_audit(app_client):
+    tokens = await register_user(app_client, "conv-noaddr2014@example.com")
+    me = await _me(app_client, tokens)
+    async with SessionFactory() as session:
+        user = await session.get(User, me["id"])
+        user.email = ""
+        await session.commit()
+    await _set_channel(me["id"], "email", type=CONV)
+    bus = await _deliver(_conv_payload([me["id"]]))
+    assert await _count(me["id"], CONV) == 1
+    assert bus.audit() == []
+
+
+async def test_conversation_message_existing_row_redelivery_no_email_or_audit(
+    app_client, monkeypatch
+):
+    sent: list = []
+
+    async def _send(msg):
+        sent.append(msg)
+        return True
+
+    monkeypatch.setattr(factory, "send_email", _send)
+    tokens = await register_user(app_client, "conv-redeliver2014@example.com")
+    me = await _me(app_client, tokens)
+    await _set_channel(me["id"], "email", type=CONV)
+    sent.clear()
+    bus = RecordingBus()
+    payload = _conv_payload([me["id"]])
+    await _deliver(payload, bus=bus)
+    await _deliver(payload, bus=bus)
+    assert await _count(me["id"], CONV) == 1
+    assert sent == []
+    assert bus.audit() == []
+
+
+async def test_conversation_message_existing_row_missing_and_no_address_no_audit(app_client):
+    ghost = str(uuid.uuid4())
+    await _set_channel(ghost, "email", type=CONV)
+    tokens = await register_user(app_client, "conv-redeliver-noaddr@example.com")
+    me = await _me(app_client, tokens)
+    async with SessionFactory() as session:
+        user = await session.get(User, me["id"])
+        user.email = ""
+        await session.commit()
+    await _set_channel(me["id"], "email", type=CONV)
+    bus = RecordingBus()
+    payload = _conv_payload([ghost, me["id"]])
+    await _deliver(payload, bus=bus)
+    await _deliver(payload, bus=bus)
+    assert await _count(ghost, CONV) == 1
+    assert await _count(me["id"], CONV) == 1
+    assert bus.audit() == []
+
+
+async def test_conversation_message_channel_change_to_email_between_attempts_no_email(
+    app_client, monkeypatch
+):
+    sent: list = []
+
+    async def _send(msg):
+        sent.append(msg)
+        return True
+
+    monkeypatch.setattr(factory, "send_email", _send)
+    tokens = await register_user(app_client, "conv-channelchange@example.com")
+    me = await _me(app_client, tokens)
+    await _set_channel(me["id"], "in-app", type=CONV)
+    bus = RecordingBus()
+    payload = _conv_payload([me["id"]])
+    await _deliver(payload, bus=bus)
+    await _set_channel(me["id"], "email", type=CONV)
+    sent.clear()
+    await _deliver(payload, bus=bus)
+    assert await _count(me["id"], CONV) == 1
+    assert sent == []
+    assert bus.audit() == []
+
+
+async def test_conversation_message_off_then_email_creates_row_no_email_or_audit(monkeypatch):
+    sent: list = []
+
+    async def _send(msg):
+        sent.append(msg)
+        return True
+
+    monkeypatch.setattr(factory, "send_email", _send)
+    user_id = str(uuid.uuid4())
+    await _set_channel(user_id, "off", type=CONV)
+    bus = RecordingBus()
+    payload = _conv_payload([user_id])
+    await _deliver(payload, bus=bus)
+    assert await _rows(user_id, CONV) == []
+    await _set_channel(user_id, "email", type=CONV)
+    await _deliver(payload, bus=bus)
+    assert await _count(user_id, CONV) == 1
+    assert sent == []
+    assert bus.audit() == []
+
+
 # --- AC-9 concurrent duplicates, single process (T004) -----------------------
 
 
@@ -813,6 +954,169 @@ def test_guard_member_handlers_do_not_create_resolve_or_send():
                     )
                 if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
                     assert sub.func.id not in {"send_email"}, node.name
+    # #2014 (F2): the conversation handler must have no session at all after
+    # migration — no preference read, no direct write, no delivery access.
+    source = (SRC / "workflows/__init__.py").read_text()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "on_conversation_message":
+            segment = ast.get_source_segment(source, node) or ""
+            for name in ("NotificationPreference", "SessionFactory"):
+                assert name not in segment, f"on_conversation_message references {name}"
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+                    assert sub.func.attr not in {
+                        "create",
+                        "create_many",
+                        "resolve_channel",
+                        "send_email",
+                    }, f"on_conversation_message calls .{sub.func.attr} at line {sub.lineno}"
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                    assert sub.func.id not in {
+                        "send_email",
+                        "NotificationPreference",
+                        "SessionFactory",
+                    }, node.name
+                if isinstance(sub, ast.Name):
+                    assert sub.id not in {"NotificationPreference", "SessionFactory"}, (
+                        f"on_conversation_message references {sub.id} at line {sub.lineno}"
+                    )
+                if isinstance(sub, ast.Attribute):
+                    assert sub.attr not in {"NotificationPreference", "SessionFactory"}, (
+                        f"on_conversation_message references .{sub.attr} at line {sub.lineno}"
+                    )
+            break
+
+
+# --- AC-10 guard (T008) ---------------------------------------------------------
+
+_DELIVERY_ALLOW_PREFERENCE_FILES = {
+    "services/notifications.py",  # delivery code itself
+    "models/core.py",  # the preference table definition (ClassDef, not a read)
+    "models/__init__.py",  # pure re-export import, not a read
+}
+_DELIVERY_ALLOW_SEND_FILES = {
+    "services/notifications.py",  # delivery code itself (incl. the digest method)
+    "email/factory.py",  # the send implementation (a def, not a call)
+}
+_DELIVERY_ALLOW_SEND_FUNCTIONS = {
+    # (rel path, enclosing function): the only non-delivery senders.
+    ("workflows/__init__.py", "on_invitation_created"),  # invitation email, not a user notification
+    ("api/routes/auth.py", "_send_verification"),
+    ("api/routes/auth.py", "forgot_password"),
+}
+
+
+def _delivery_offenders(source: str, rel: str) -> list[str]:
+    """Flag preference reads and notification sends outside delivery code.
+
+    Flags `NotificationPreference` name/attribute references and import
+    bindings, and `send_email` name/attribute calls and import bindings.
+    File-scoped allowances exempt whole modules for their category;
+    function-scoped allowances exempt sends inside the named function only.
+    """
+    tree = ast.parse(source)
+    # (lineno, kind, enclosing function or "" at module level)
+    found: list[tuple[int, str, str]] = []
+
+    def visit(node: ast.AST, func_stack: tuple[str, ...]) -> None:
+        enclosing = func_stack[-1] if func_stack else ""
+        if isinstance(node, ast.Name) and node.id == "NotificationPreference":
+            found.append((node.lineno, "preference", enclosing))
+        elif isinstance(node, ast.Attribute) and node.attr == "NotificationPreference":
+            found.append((node.lineno, "preference", enclosing))
+        elif isinstance(node, (ast.ImportFrom, ast.Import)):
+            for alias in node.names:
+                if (
+                    alias.name == "NotificationPreference"
+                    or alias.asname == "NotificationPreference"
+                ):
+                    found.append((node.lineno, "preference", enclosing))
+                    break
+                if alias.name == "send_email" or alias.asname == "send_email":
+                    found.append((node.lineno, "send-import", enclosing))
+                    break
+        elif isinstance(node, ast.Call):
+            called = node.func
+            if isinstance(called, ast.Name) and called.id == "send_email":
+                found.append((node.lineno, "send-call", enclosing))
+            elif isinstance(called, ast.Attribute) and called.attr == "send_email":
+                found.append((node.lineno, "send-call", enclosing))
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit(child, func_stack + (child.name,))
+            else:
+                visit(child, func_stack)
+
+    visit(tree, ())
+    offenders: list[str] = []
+    for lineno, kind, enclosing in found:
+        if kind == "preference":
+            if rel in _DELIVERY_ALLOW_PREFERENCE_FILES:
+                continue
+            offenders.append(f"{rel}:{lineno} references NotificationPreference")
+            continue
+        if rel in _DELIVERY_ALLOW_SEND_FILES:
+            continue
+        if (rel, enclosing) in _DELIVERY_ALLOW_SEND_FUNCTIONS:
+            continue
+        verb = "imports" if kind == "send-import" else "calls"
+        offenders.append(f"{rel}:{lineno} {verb} send_email")
+    return offenders
+
+
+def test_guard_notification_delivery_ownership():
+    """AC-10/AC-1: only delivery code reads preferences or sends user mail."""
+    offenders: list[str] = []
+    for path in SRC.rglob("*.py"):
+        rel = path.relative_to(SRC).as_posix()
+        offenders.extend(_delivery_offenders(path.read_text(), rel))
+    assert not offenders, offenders
+
+
+def test_guard_delivery_offenders_name_synthetic_violations():
+    """AC-10: the detector fails on new offenders (proves the guard bites)."""
+    # (a) Preference name reference in an unlisted module.
+    offenders = _delivery_offenders(
+        "from src.db.session import SessionFactory\n\n\n"
+        "async def widgets_handler(session, user_id):\n"
+        "    row = await session.get(NotificationPreference, user_id)\n",
+        "api/routes/widgets.py",
+    )
+    assert len(offenders) == 1
+    assert offenders[0].startswith("api/routes/widgets.py:5")
+    assert "NotificationPreference" in offenders[0]
+    # (b) Plain send_email call in an unlisted function.
+    offenders = _delivery_offenders(
+        "async def widgets_handler(session, user):\n"
+        "    from src.email.factory import send_email\n"
+        "    await send_email(make(user.email))\n",
+        "api/routes/widgets.py",
+    )
+    assert any(
+        o.startswith("api/routes/widgets.py:3") and "calls send_email" in o for o in offenders
+    )
+    # (c) Attribute send call outside the allowed auth functions.
+    offenders = _delivery_offenders(
+        "async def reset_something(session, user):\n"
+        "    await email_factory.send_email(make(user.email))\n",
+        "api/routes/auth.py",
+    )
+    assert len(offenders) == 1
+    assert offenders[0].startswith("api/routes/auth.py:2")
+    # (d) The allowed invitation sender passes.
+    offenders = _delivery_offenders(
+        "async def on_invitation_created(session, payload):\n    await send_email(make(payload))\n",
+        "workflows/__init__.py",
+    )
+    assert offenders == []
+    # (e) Aliased imports in an unlisted module still offend.
+    offenders = _delivery_offenders(
+        "from src.email.factory import send_email as mail\n"
+        "from src.models.core import NotificationPreference as NP\n",
+        "api/routes/widgets.py",
+    )
+    assert len(offenders) == 2
+    assert all(o.startswith("api/routes/widgets.py:") for o in offenders)
 
 
 async def test_delivery_of_unregistered_type_succeeds_but_preference_write_rejected():

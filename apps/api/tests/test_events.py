@@ -327,3 +327,30 @@ async def test_template_and_project_handler_on_workspaces_created_run_once(monke
     await registry.stop()
     assert sync.await_count == 1
     assert project_calls == [payload]
+
+
+async def test_workflow_registry_covers_all_subjects(app_client):
+    from src.container import Container
+    from src.events.factory import WorkflowRegistry
+    from src.events.subjects import ALL, TRANSIENT_SUBJECTS
+    from src.workflows import build_workflows
+
+    container = Container()
+    registry = WorkflowRegistry(container.bus)
+    build_workflows(registry, container.bus, container.connection_manager)
+
+    registered = registry.subjects
+
+    for subject in ALL:
+        if subject in TRANSIENT_SUBJECTS:
+            continue
+        assert registered.count(subject) == 1, f"durable subject {subject!r} has no workflow"
+    for subject in TRANSIENT_SUBJECTS:
+        assert subject in ALL, f"transient subject {subject!r} is not in ALL"
+        handlers = registry._entries.get(subject, {})
+        assert handlers, f"transient subject {subject!r} has no workflow"
+        assert all(fanout for (_, fanout) in handlers.values()), (
+            f"transient subject {subject!r} is not registered with fanout=True"
+        )
+    for subject in registered:
+        assert subject in ALL, f"registered subject {subject!r} is not in ALL"

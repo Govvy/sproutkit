@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 DIGEST_TYPE = "*"
 DIGEST_EXCLUDED_TYPES = ("conversation_message",)
+NO_IMMEDIATE_EMAIL_TYPES: frozenset[str] = frozenset({"conversation_message"})
 CHANNELS = ("in-app", "email", "off")
 DEFAULT_CHANNEL = "in-app"
 # Preferences may only be written for a registered type, so nobody can fill a
@@ -164,8 +165,7 @@ class NotificationService:
 
         All rows share one commit; the realtime publishes are issued
         concurrently after it, so callers never pay per-notification
-        round-trips. Used by the conversation-message workflow, where a group
-        conversation would otherwise mean one transaction per participant.
+        round-trips.
         `source_event_id` drops the recipients this event already notified
         (see `create`).
 
@@ -340,7 +340,7 @@ class NotificationService:
         if existing:
             # Already delivered: no second row/fan-out/email. Only the
             # no_recipient/no_email audit may repeat (audit store dedupes).
-            if channel == "email":
+            if channel == "email" and n_type not in NO_IMMEDIATE_EMAIL_TYPES:
                 recipient = await self._session.get(User, user_id)
                 if recipient is None or not recipient.email:
                     await self._audit_email_failure(
@@ -363,7 +363,7 @@ class NotificationService:
             correlation_id=correlation_id,
             source_event_id=source_event_id,
         )
-        if channel != "email":
+        if channel != "email" or n_type in NO_IMMEDIATE_EMAIL_TYPES:
             return
         from src.email.factory import send_email
         from src.email.templates import notification_email
@@ -407,6 +407,62 @@ class NotificationService:
             email=recipient.email,
             reason="send_failed",
         )
+
+    async def send_daily_digests(self) -> int:
+        """Aggregate digest email per opted-in user; returns successful sends.
+
+        Scheduled-job entry point (called directly with the job session; it
+        publishes no `notifications.requested` request and creates no
+        notification row — see D-13). Recipient/item selection, exclusion,
+        limit, content and counting mirror the pre-migration job handler.
+        """
+        from src.email.factory import send_email
+        from src.email.templates import digest_email
+        from src.models.workspace import User
+        from src.settings import settings
+
+        sent = 0
+        opted = (
+            (
+                await self._session.execute(
+                    select(NotificationPreference.user_id).where(
+                        NotificationPreference.type == DIGEST_TYPE,
+                        NotificationPreference.digest_enabled.is_(True),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for user_id in opted:
+            user = await self._session.get(User, user_id)
+            if user is None or not user.is_active or not user.email:
+                continue
+            unread = (
+                (
+                    await self._session.execute(
+                        select(Notification)
+                        .where(
+                            Notification.user_id == user_id,
+                            Notification.acknowledged_at.is_(None),
+                            Notification.type.not_in(DIGEST_EXCLUDED_TYPES),
+                        )
+                        .order_by(Notification.created_at.desc())
+                        .limit(50)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if not unread:
+                continue
+            items = [{"title": n.title, "body": n.body} for n in unread]
+            token = await self.token_for(user_id, DIGEST_TYPE)
+            unsub = unsubscribe_url_for(token or "", "all", settings.frontend_url)
+            ok = await send_email(digest_email(user.email, items=items, unsubscribe_url=unsub))
+            if ok:
+                sent += 1
+        return sent
 
     async def list_for_user(
         self,

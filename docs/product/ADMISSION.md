@@ -115,21 +115,22 @@ template updates and adopter edits meet. Gate 2 protects them.
 
 | Area | File | Lines |
 |---|---|---|
-| api | `apps/api/src/main.py` | 159 |
-| api | `apps/api/src/models/__init__.py` | 56 |
-| api | `apps/api/src/workflows/__init__.py` | 712 |
-| api | `apps/api/src/settings.py` | 231 |
-| api | `apps/api/src/jobs/builtin.py` | 442 |
-| api | `apps/api/src/core/permissions.py` | 159 |
-| web | `apps/web/src/App.tsx` | 294 |
-| web | `apps/web/src/components/AppLayout.tsx` | 421 |
-| web | `apps/web/src/providers/accessControlProvider.ts` | 88 |
-| web | `apps/web/src/types.ts` | 404 |
+| api | `apps/api/src/main.py` | 249 |
+| api | `apps/api/src/models/__init__.py` | 66 |
+| api | `apps/api/src/workflows/__init__.py` | 603 |
+| api | `apps/api/src/settings.py` | 310 |
+| api | `apps/api/src/jobs/builtin.py` | 517 |
+| api | `apps/api/src/core/permissions.py` | 186 |
+| web | `apps/web/src/App.tsx` | 344 |
+| web | `apps/web/src/components/AppLayout.tsx` | 483 |
+| web | `apps/web/src/providers/accessControlProvider.ts` | 103 |
+| web | `apps/web/src/types.ts` | 423 |
 | db | `apps/api/alembic/versions/` (new files only) | — |
 
-Measured at `e435891d`: these ten files hold 2,966 lines, and are touched by a median of 20
-commits each against a median of 3 for the 287 source files in `apps/*/src`. Four of them are
-in the twelve most-changed source files in the repo.
+These ten files hold 3,284 lines (row counts re-measured for #1913). Measured at
+`e435891d`, they were touched by a median of 20 commits each against a median of 3 for
+the 287 source files in `apps/*/src`. Four of them are in the twelve most-changed source
+files in the repo.
 
 **Direction:** fewer, smaller, documented. Not zero — zero needs hooks, which P3 rules out.
 Each edit point gets a short "how to add your feature here" note, and that note is part of

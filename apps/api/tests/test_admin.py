@@ -4,14 +4,23 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from src.api.crud import QuerySpec, apply_query
 from src.db.session import SessionFactory
 from src.models.audit import AuditLogEntry
 from src.models.core import Notification
+from src.models.user_profile import UserProfile
 from src.models.workspace import Role, User, Workspace
-from tests.conftest import auth_headers, create_workspace, login, register_user, ws_headers
+from tests.conftest import (
+    auth_headers,
+    create_workspace,
+    login,
+    register_user,
+    register_user_with_names,
+    wait_for_audit_action,
+    ws_headers,
+)
 
 
 async def _superuser_client(app_client):
@@ -45,6 +54,10 @@ async def test_admin_user_lookup_and_disable(app_client):
     users = resp.json()
     assert any(u["email"] == "plain@example.com" for u in users)
     assert resp.headers["X-Total-Count"]
+    # First-name search still returns the user (display name "Test U.").
+    first = await client.get("/api/v1/admin/users?search=Test", headers=auth_headers(tokens))
+    assert first.status_code == 200, first.text
+    assert any(u["email"] == "plain@example.com" for u in first.json())
     # LIKE wildcards match literally: "%" appears in no email.
     wild = await client.get("/api/v1/admin/users?search=%", headers=auth_headers(tokens))
     assert wild.status_code == 200, wild.text
@@ -82,6 +95,69 @@ async def test_admin_user_lookup_and_disable(app_client):
     )
     assert relogin2.status_code == 200, relogin2.text
     assert ws["id"]
+
+
+async def test_admin_user_search_by_last_name(app_client):
+    client, tokens = await _superuser_client(app_client)
+    await register_user_with_names(client, "zelda@example.com", "Zelda", "Marigoldzz")
+
+    full = await client.get("/api/v1/admin/users?search=Marigoldzz", headers=auth_headers(tokens))
+    assert full.status_code == 200, full.text
+    assert [u["email"] for u in full.json()] == ["zelda@example.com"]
+
+    # Partial, differently-cased fragment of the last name.
+    frag = await client.get("/api/v1/admin/users?search=ARIGOLD", headers=auth_headers(tokens))
+    assert frag.status_code == 200, frag.text
+    assert [u["email"] for u in frag.json()] == ["zelda@example.com"]
+
+
+async def test_admin_user_search_terms_and_missing_profile(app_client):
+    client, tokens = await _superuser_client(app_client)
+    # Two terms, one per name field (AC-4); email contains neither name.
+    await register_user_with_names(client, "alderuser@example.com", "Alderzz", "Birchzz")
+
+    two_terms = await client.get(
+        "/api/v1/admin/users",
+        params=[("search", "Alderzz"), ("search", "Birchzz")],
+        headers=auth_headers(tokens),
+    )
+    assert two_terms.status_code == 200, two_terms.text
+    assert [u["email"] for u in two_terms.json()] == ["alderuser@example.com"]
+
+    excluded = await client.get(
+        "/api/v1/admin/users",
+        params=[("search", "Alderzz"), ("search", "zzz-no-such-term")],
+        headers=auth_headers(tokens),
+    )
+    assert excluded.status_code == 200, excluded.text
+    assert all(u["email"] != "alderuser@example.com" for u in excluded.json())
+
+    # Email also contains the last name: one term matching several fields (AC-7).
+    await register_user_with_names(client, "fernmarigoldzz@example.com", "Fern", "Marigoldzz")
+
+    single = await client.get("/api/v1/admin/users?search=Marigoldzz", headers=auth_headers(tokens))
+    assert single.status_code == 200, single.text
+    assert [u["email"] for u in single.json()] == ["fernmarigoldzz@example.com"]
+    assert single.headers["X-Total-Count"] == "1"
+
+    # User with no profile row: still found once by email/display name (AC-6).
+    noprof_tokens = await register_user_with_names(
+        client, "noprofilezz@example.com", "NoProfFirstzz", "NoProfLastzz"
+    )
+    me = await client.get("/api/v1/auth/me", headers=auth_headers(noprof_tokens))
+    assert me.status_code == 200, me.text
+    display_name = me.json()["display_name"]
+    async with SessionFactory() as session:
+        await session.execute(delete(UserProfile).where(UserProfile.user_id == me.json()["id"]))
+        await session.commit()
+
+    for term in ("noprofilezz@", display_name):
+        found = await client.get(
+            "/api/v1/admin/users", params={"search": term}, headers=auth_headers(tokens)
+        )
+        assert found.status_code == 200, (term, found.text)
+        assert [u["email"] for u in found.json()] == ["noprofilezz@example.com"], term
+        assert found.headers["X-Total-Count"] == "1", term
 
 
 async def test_admin_cannot_disable_self(app_client):
@@ -244,6 +320,31 @@ async def test_admin_audit_cross_workspace(app_client):
     assert found.json()[0]["actor_email"] == "root@example.com"
     empty = await client.get("/api/v1/audit", params={"q": "zzz-no-such-thing"}, headers=wsh)
     assert empty.json() == [] and empty.headers["x-total-count"] == "0"
+
+    # Last-name search (PC-1): user.register rows have workspace_id=None, so
+    # the named actor must also create a workspace for a workspace-scoped row.
+    actor_tokens = await register_user_with_names(
+        client, "lastauditor@example.com", "Zorba", "Quixersonzz"
+    )
+    actor_ws = await create_workspace(client, actor_tokens, "Auditor Co")
+    await wait_for_audit_action(actor_ws["id"], "workspace.created")
+
+    admin_found = await client.get(
+        "/api/v1/admin/audit", params={"q": "Quixersonzz"}, headers=auth_headers(tokens)
+    )
+    assert admin_found.status_code == 200, admin_found.text
+    assert int(admin_found.headers["x-total-count"]) >= 1
+    assert all(e["actor_email"] == "lastauditor@example.com" for e in admin_found.json())
+
+    ws_found = await client.get(
+        "/api/v1/audit",
+        params={"q": "Quixersonzz"},
+        headers=ws_headers(actor_tokens, actor_ws["id"]),
+    )
+    assert ws_found.status_code == 200, ws_found.text
+    assert int(ws_found.headers["x-total-count"]) >= 1
+    assert all(e["actor_email"] == "lastauditor@example.com" for e in ws_found.json())
+    assert all(e["workspace_id"] == actor_ws["id"] for e in ws_found.json())
 
 
 async def test_admin_malformed_id_404(app_client):

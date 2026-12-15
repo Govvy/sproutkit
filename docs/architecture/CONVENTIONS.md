@@ -186,11 +186,14 @@ Source: ARCHITECTURE.md §4 and §9, `apps/api/src/api/deps.py`, `apps/api/src/c
 - **CONV-AUTH-04** Every authenticated page is a route inside the `/` layout wrapped in
   `<Authenticated fallback={<ToLogin />}>` in `apps/web/src/App.tsx`. Routes outside it are the
   public set: `/login`, `/register`, `/forgot-password`, `/reset-password`,
-  `/invitations/accept`, `/oauth/callback`, `/verify-email`. A route that reads the active
-  workspace sits inside `<RequireWorkspace />`.
+  `/invitations/accept`, `/oauth/callback`, `/verify-email`, and project-declared routes whose
+  `access` is `"public"` (mapped in `App.tsx` from `projectRoutes` with normalized access
+  `"public"`, at their absolute paths). A route that reads the active workspace sits inside
+  `<RequireWorkspace />`.
   Why: one guard for sign-in; the workspace-free routes stay reachable with no workspace.
   Check: `grep -c "<Authenticated" apps/web/src/App.tsx` prints `3` (the `/` layout, `/login`,
-  `/register`); read: a new route outside the `/` layout is in the public set above.
+  `/register`); read: a new route outside the `/` layout is either one of the seven enumerated
+  paths above or mapped from `projectRoutes` with normalized access `"public"`.
 - **CONV-AUTH-05** UI is gated with `useCan`, `<CanAccess>` or the ACL-aware `CreateButton`.
   `accessControlProvider` maps (resource, action) to a backend permission string in
   `PERMISSION_MAP` (`apps/web/src/providers/accessControlProvider.ts`). A new resource that
@@ -357,6 +360,7 @@ adding a new one needs a DECISIONS entry.
 
 | Rule | Deviation |
 |---|---|
+| CONV-EVT-01 | The scheduled daily digest job calls `NotificationService.send_daily_digests` directly with the job session, publishes no `notifications.requested` request and creates no notification row (D-13). |
 | CONV-EVT-02 | `apps/api/src/services/conversations.py:746` builds the subject as `Subjects.CONVERSATIONS + ".renamed"` behind a `hasattr` fallback. The constant exists, so the fallback is dead code. |
 | CONV-API-02 | `apps/api/src/api/routes/conversations.py` builds its list queries without `apply_query`. `GET /members/support-users` in `apps/api/src/api/routes/members.py` returns the whole designated set in a fixed server order without `parse_query`/`apply_query` (D-10). `GET /auth/oauth/identities` in `apps/api/src/api/routes/oauth.py` returns the caller's whole linked set in a fixed server order without `parse_query`/`apply_query` (D-11). `GET /notifications/types` in `apps/api/src/api/routes/notifications.py` returns the whole type registry in fixed registration order without `parse_query`/`apply_query` (D-12). |
 | CONV-API-04 | `apps/api/src/services/profile_helpers.py`, `profiles.py` and `search_export.py` raise `ApiError` (an HTTP error) from the service layer instead of a `CodedError`. |
