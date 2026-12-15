@@ -38,7 +38,7 @@ help:
 	@echo "  make hooks-install install pre-commit hooks (uv tool install pre-commit first)"
 	@echo "  make db-check     migration hygiene: template + project heads, models match migrations"
 	@echo "  make upgrade-check  upgrade every tag in scripts/upgrade-tags.txt to this tree (needs git tags)"
-	@echo "  make conventions-check  script-enforceable CONV-* rules (CONV-AUTH-03, CONV-DATA-03)"
+	@echo "  make conventions-check  script-enforceable CONV-* rules (AUTH-03, EVT-02/05/06, DATA-03/04/06)"
 	@echo "  make label-contract  (fleet) fleet label contract: .agents/ labels match docs/FLEET.md"
 	@echo "  make release-notes BASE=main HEAD=dev  (fleet) release-note slices grouped by area (promotion PR body)"
 	@echo "  make release-candidate SHA=<sha>  run a promotion candidate locally (worktree + setup + checklist + dev)"
