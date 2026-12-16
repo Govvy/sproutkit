@@ -251,7 +251,8 @@ Source: `apps/api/src/models/`, `apps/api/src/services/`, `docs/MIGRATIONS.md`,
 - **CONV-DATA-06** Application settings are read through `settings` in
   `apps/api/src/settings.py`, not `os.environ`.
   Why: one place defines names, types and defaults.
-  Check: `grep -rnE "os\.environ|os\.getenv" apps/api/src` prints only `apps/api/src/db/embedded.py`.
+  Check: `grep -rnE "os\.environ|os\.getenv" apps/api/src` prints only the lines listed under
+  CONV-DATA-06 in Known deviations.
 - **CONV-DATA-07** A change to a file listed under "High-impact files" in `AGENTS.md` names the
   importers it checked in the plan. A change to a model, `apps/api/src/db/session.py` or
   `apps/api/src/settings.py` states the effect on adopters' migrations and `.env`.
@@ -361,11 +362,12 @@ adding a new one needs a DECISIONS entry.
 | Rule | Deviation |
 |---|---|
 | CONV-EVT-01 | The scheduled daily digest job calls `NotificationService.send_daily_digests` directly with the job session, publishes no `notifications.requested` request and creates no notification row (D-13). |
-| CONV-EVT-02 | `apps/api/src/services/conversations.py:746` builds the subject as `Subjects.CONVERSATIONS + ".renamed"` behind a `hasattr` fallback. The constant exists, so the fallback is dead code. |
+| CONV-EVT-02 | `apps/api/src/services/conversations.py:815` builds the subject as `Subjects.CONVERSATIONS + ".renamed"` behind a `hasattr` fallback. The constant exists, so the fallback is dead code. |
 | CONV-API-02 | `apps/api/src/api/routes/conversations.py` builds its list queries without `apply_query`. `GET /members/support-users` in `apps/api/src/api/routes/members.py` returns the whole designated set in a fixed server order without `parse_query`/`apply_query` (D-10). `GET /auth/oauth/identities` in `apps/api/src/api/routes/oauth.py` returns the caller's whole linked set in a fixed server order without `parse_query`/`apply_query` (D-11). `GET /notifications/types` in `apps/api/src/api/routes/notifications.py` returns the whole type registry in fixed registration order without `parse_query`/`apply_query` (D-12). |
 | CONV-API-04 | `apps/api/src/services/profile_helpers.py`, `profiles.py` and `search_export.py` raise `ApiError` (an HTTP error) from the service layer instead of a `CodedError`. |
-| CONV-AUTH-03 | `apps/api/src/api/routes/jobs.py` (lines 237 and 280) checks `api_key.permissions` inside the route for the `/jobs/{id}` and run routes. |
+| CONV-AUTH-03 | `apps/api/src/api/routes/jobs.py` (lines 242 and 291) checks `api_key.permissions` inside the route for the `/jobs/{id}` and run routes. |
 | CONV-DATA-05 | `apps/api/src/api/routes/admin.py` (two routes) and `notifications.py` call `db.commit()`. |
+| CONV-DATA-06 | `apps/api/src/db/embedded.py:25` reads `EMBEDDED_DB_DIR` and `apps/api/src/extensions.py:30` tests whether `EXTENSION_MODULES` is set, both through `os.environ`. |
 | CONV-CFG-02 | `AUTH_IP_MAIL_MAX_ATTEMPTS` and `AUTH_IP_MAIL_WINDOW_SECONDS` are settings with no `.env.example` entry. |
 | CONV-FE-01, 02, 03 | `pages/settings/workspace/sections/RolesSection.tsx` creates roles in a dialog with `useCreate`. `MembersPage.tsx` uses `ListView` but invites from an inline form with `useCreate`. `WorkspaceCreatePage.tsx` uses `PageHeader` and `useCreate` instead of `CreateView` and `useForm`. `ReceivedInvitationsPage.tsx` complies. |
 | CONV-FE-04 | `useNavigate` is used in `AuthConfig.tsx`, `AppLayout.tsx`, `NotificationCenter.tsx`, `NotFoundPage.tsx`, `LoginPage.tsx`, `InvitationAcceptPage.tsx`, `WorkspaceCreatePage.tsx` and `settings/workspace/sections/GeneralSection.tsx`. |
@@ -373,19 +375,21 @@ adding a new one needs a DECISIONS entry.
 
 ## CI check candidates
 
-Rules a script could enforce. None of these is implemented. Each has its own GitHub issue with its
-own Gate 0 verdict ([ADMISSION.md](../product/ADMISSION.md), Gate 0); this file does not create
+Rules a script could enforce. Rows marked **Implemented** run in `scripts/check-conventions.sh`
+(`make conventions-check`, `ci.yml` job `conventions-check`), which allowlists the Known deviations
+above by file and line; the pytest and `node --test` rows are tracked in their issues. Each row has
+its own GitHub issue with its own Gate 0 verdict ([ADMISSION.md](../product/ADMISSION.md), Gate 0); this file does not create
 them.
 
 | Rule | Proposed mechanism | Issue |
 |---|---|---|
-| CONV-EVT-02, 05, 06 | The `grep` commands above, including the `Subjects.X +` one, as one `make conventions-check` target, run in the `ci` workflow. | #1822 |
+| CONV-EVT-02, 05, 06 | **Implemented.** The checks above, including the `Subjects.X +` one, in `make conventions-check`. The string-literal check runs the same pattern through `perl`, since `grep -P` is not in BSD grep. | #1822 |
 | CONV-EVT-03 | Remaining: a pytest assertion that every transient subject in `Subjects.ALL` is in `TRANSIENT_SUBJECTS` and registered with `fanout=True` (the durable half is in `test_workflow_registry_wiring`). | #1823 |
 | CONV-AUTH-01 | Pytest test over each router's `routes`: every route that depends on `get_current_workspace_id` also depends on a `require_permission` or `require_key_permission` checker, with an allowlist for the routes under Known deviations and the guards named in CONV-AUTH-01. | #1824 |
-| CONV-AUTH-03 | `grep` in the `make conventions-check` target, with the jobs routes allowlisted until they move into `deps.py`. | #1828 |
+| CONV-AUTH-03 | **Implemented.** `grep` in `make conventions-check`, with the jobs routes allowlisted until they move into `deps.py`. | #1828 |
 | CONV-AUTH-04 | `node --test` on `apps/web/src/App.tsx` routes: every route path outside the `/` layout is in the public set of CONV-AUTH-04. | #1825 |
 | CONV-AUTH-05 | `node --test`: every `resources` name in `App.tsx` that is not hidden has a `PERMISSION_MAP` key or is on an allowlist. | #1825 |
 | CONV-API-02, 03 | Pytest test over the app's routes: list routes set `X-Total-Count`; `DELETE` routes declare 204; create `POST` routes declare 201. | #1826 |
 | CONV-API-05 | Already enforced by `apps/api/tests/test_uuid_ids.py`; add a test that every `uuid.UUID`-typed path param is in `FRAMEWORK_VALIDATED_UUID_ROUTES`. | #1828 |
-| CONV-DATA-03, 04, 06 | `find` and `grep` commands above in the `make conventions-check` target. | #1822, #1828 |
+| CONV-DATA-03, 04, 06 | **Implemented.** The `find` and `grep` commands above in `make conventions-check`. | #1822, #1828 |
 | CONV-CFG-02 | Script from the Check above, failing on any name not in `.env.example`; fix the two known names first. | #1827 |

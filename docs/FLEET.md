@@ -102,6 +102,7 @@ repository. The fleet workflows and fleet jobs run only when the repository vari
 | `api-lint` | `ruff check` and `ruff format --check` in `apps/api` | Generic | Copy the job. |
 | `api-test` | `pytest` in `apps/api` | Generic | Copy the job. |
 | `db-check` | `make db-check` (migration heads and model drift) | Generic | Copy the job and `scripts/db-check.sh`. |
+| `conventions-check` | `make conventions-check`: the script-enforceable `CONV-*` rules in `docs/architecture/CONVENTIONS.md` | Generic | Copy the job and `scripts/check-conventions.sh`. |
 | `upgrade-check` | `make upgrade-check`: upgrades each tag in `scripts/upgrade-tags.txt` to the current tree and checks data, heads and schema drift. Runs only in the template repository. | Fleet | Delete the `if:` line. It needs release tags in the repository. |
 | `template-paths` | In a repository created from the template: reports template-owned files changed since the last template sync (advisory). In the template repository: runs the script self-test. | Generic | Copy the job and `scripts/check-template-paths.sh`. The job compares the repository name with the template's name. |
 | `web` (checks `web-build`, `web-test`, `web-e2e`) | One matrix over `npm run build`, `node --test` with a non-zero test count, and `npm run test:e2e` in `apps/web` | Generic | Copy the job. Remove matrix entries you do not need. |
@@ -399,6 +400,7 @@ with `gh api` read-backs: the rulesets `main protection`, `staging protection` a
 | Release notes fail on an unannounced `TEMPLATE_PATHS` change | `scripts/release-notes.sh`, `scripts/release-notes.test.sh` | tested | Tested |
 | Tracked source and doc files end with a newline | `ci.yml` job `trailing-newline` | check | Fails the check |
 | Migrations have one head and match the models | `ci.yml` job `db-check` | check | Fails the check |
+| The script-enforceable `CONV-*` rules hold, apart from the Known deviations | `ci.yml` job `conventions-check` | check | Fails the check |
 
 Checks that a person or agent runs from the repository root:
 

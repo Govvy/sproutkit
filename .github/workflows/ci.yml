@@ -106,6 +106,14 @@ jobs:
       - run: cd apps/api && uv sync --extra dev
       - run: make db-check
 
+  conventions-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+      - run: make conventions-check
+
   upgrade-check:
     if: github.repository == 'kinged007/saas-template'
     runs-on: ubuntu-latest

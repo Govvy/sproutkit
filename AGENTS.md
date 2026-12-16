@@ -35,6 +35,7 @@ it deferred — do not implement it.
 | API lint and format (`ruff check`, `ruff format --check`) | `api-lint` | always |
 | API tests pass | `api-test` | always |
 | One template head and one project head; models match migrations; check-constraint names | `db-check` | always |
+| Script-enforceable `CONV-*` rules (CONV-AUTH-03, EVT-02, EVT-05, EVT-06, DATA-03, DATA-04, DATA-06) | `conventions-check` | always |
 | Web type check and build | `web-build` | always |
 | Web unit tests run and pass | `web-test` | always |
 | Web end-to-end tests pass | `web-e2e`, `e2e` | always |
