@@ -18,9 +18,11 @@
 
 ## Process
 
-Fleet labels: `docs/FLEET.md` is the single source for every `agent:*` label — read it before adding, removing, or renaming one.
+Fleet: `docs/FLEET.md` applies only to the jigz fleet — the setup that delegates work through GitHub labels (`agent:*`). It is the single source for those labels and for the fleet workflows; read it before adding, removing, or renaming an `agent:*` label. If no jigz fleet is configured for this repository, ignore `docs/FLEET.md` and the fleet-labelled enforcement below entirely.
 
-Template admission rules: `docs/product/ADMISSION.md`. Optional fleet workflows: `docs/FLEET.md`.
+Template admission rules: `docs/product/ADMISSION.md`.
+
+Public contributors (people and agents) follow `CONTRIBUTING.md`: PRs target `dev`, the maintainer merges. Fleet labels and loops are the maintainer's personal automation and are not part of contributing — contributors ignore them.
 
 Build only work that belongs to a started milestone (`docs/product/ADMISSION.md` Gate 0),
 security fixes, and fixes that restore documented behaviour. Assess anything else and leave
@@ -28,7 +30,7 @@ it deferred — do not implement it.
 
 ## Enforced rules
 
-"Fleet" rows run only when the repository variable `FLEET_WORKFLOWS` is `true` (`docs/FLEET.md`, Opt in).
+"Fleet" rows (jigz only — ignore them without a jigz configuration) run only when the repository variable `FLEET_WORKFLOWS` is `true` (`docs/FLEET.md`, Opt in).
 
 | Rule | Check | Active |
 |---|---|---|

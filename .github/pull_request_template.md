@@ -1,3 +1,5 @@
+<!-- Base branch must be `dev` — never `main` or `staging`. See CONTRIBUTING.md. -->
+
 ## What and why
 
 <!-- One or two sentences. Link the issue. -->

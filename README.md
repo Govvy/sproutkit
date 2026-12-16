@@ -88,6 +88,13 @@ make api-test     # pytest (sqlite, in-process event bus, no docker required)
 make api-test-nats  # pytest incl. real-NATS integration (skips if NATS is down)
 ```
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md): what can be contributed, how to claim
+an issue, the checks to run, and the branch rules. Short version: pull
+requests target `dev`, never `main`, and the maintainer merges them after
+review.
+
 ## Production-like stack (optional, docker)
 
 NATS JetStream runs as a plain docker container (no docker compose needed):
