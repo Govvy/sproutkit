@@ -30,14 +30,16 @@ Keep the list narrow: `'*'` is a wildcard only as the whole value (`'*, 127.0.0.
 trusts nothing beyond loopback), and under it uvicorn takes the leftmost
 `X-Forwarded-For` entry verbatim, so any peer that can reach the API port picks
 the address recorded against it. Set the flag to your proxy's IP, CIDR, or a
-comma-separated list — entries are parsed by uvicorn, which rejects nothing: one
-it cannot read as an address or a CIDR network is demoted to a literal that matches
-no peer, so the stack starts, nothing is logged, and when that entry was the proxy
-every recorded client IP becomes the proxy's and every IP-keyed limiter collapses
-into one bucket. Check the IP recorded on a row you just triggered after changing
-the list. Running the image outside compose already supplies both
-proxy flags: the CMD wires `--forwarded-allow-ips` to `FORWARDED_ALLOW_IPS`
-with a loopback-only default, quoted so a value with spaces stays one argv.
+comma-separated list. Uvicorn parses the entries and rejects none: an entry it
+cannot read as an address or a CIDR network becomes a literal that matches no
+peer, so the stack starts and nothing is logged. When that entry was the proxy,
+every recorded client IP becomes the proxy's, and the rate limits keyed on the
+client IP become shared by every client: registration and the mail-volume
+backstop each become one bucket, sign-in one bucket per email, and each OAuth
+endpoint one bucket per provider. After changing the list, create an API key
+and check the IP column of its entry in Workspace settings → Audit Log.
+Running the image outside compose already supplies both proxy flags: the CMD
+wires `--forwarded-allow-ips` to `FORWARDED_ALLOW_IPS` with a loopback-only default, quoted so a value with spaces stays one argv.
 Set `FORWARDED_ALLOW_IPS` to your proxy's address; until you do, no header is
 honoured and every address is the proxy's. The CMD does not run migrations
 (only the compose `command:` does), so apply `alembic upgrade heads` yourself
