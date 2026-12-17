@@ -1,20 +1,21 @@
 # sproutkit — Project Context
 
-**Stack:** fastapi | sqlalchemy | typescript
-**Monorepo:** api, sproutkit-web
+**Stack:** FastAPI + SQLAlchemy in `apps/api`; Refine + Vite + TypeScript in `apps/web`.
 
-26 routes | 10 models | 17 env vars | 247 import links
+**Where to look:** `docs/ARCHITECTURE.md` (models, events, request flow),
+`docs/architecture/CONVENTIONS.md` (the `CONV-*` rules), `CONTRIBUTING.md`.
 
-**API areas:** , /effective-permissions, /{api_key_id}, /register, /login, /refresh, /logout, /me, /{invitation_id}, /accept
+**Size:** route, model and file counts are not kept here, because a copied count drifts.
+Measure them when you need them, e.g.
+`git grep -cE "@router\.(get|post|put|patch|delete)\(" -- apps/api/src` and
+`git grep -c "__tablename__" -- apps/api/src`.
 
-**High-impact files** (change carefully):
-- apps/api/src/db/session.py (imported by 17 files)
-- apps/api/src/models/workspace.py (imported by 13 files)
-- apps/web/src/types.ts (imported by 12 files)
-- apps/api/src/settings.py (imported by 9 files)
-- apps/api/src/services/workspaces.py (imported by 9 files)
+**Widely imported (change carefully):** `apps/api/src/settings.py`,
+`apps/api/src/db/session.py`, `apps/api/src/models/workspace.py`,
+`apps/api/src/services/workspaces.py`, `apps/web/src/types.ts`.
 
-**Required env vars:** DATABASE_URL
+**Env:** no variable is required to start. With `DATABASE_URL` unset the API runs on
+embedded Postgres (README).
 
 ## Process
 
