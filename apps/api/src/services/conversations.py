@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from typing import Literal
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import Select, and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.dates import iso_or_none, now_utc
@@ -615,20 +615,26 @@ class ConversationService:
 
     # ---------------------------------------------------------------- list
 
-    async def list_conversations(
+    # Inbox order when the caller sends no sort: most recent activity first,
+    # conversations with no activity last, newest first among ties.
+    DEFAULT_ORDER = (
+        Conversation.last_message_at.desc().nulls_last(),
+        Conversation.created_at.desc(),
+    )
+
+    def conversation_list_stmt(
         self,
         *,
-        workspace_id: str,
         user_id: str,
+        workspace_id: str,
         archived: bool | None = False,
         q: str | None = None,
-        offset: int = 0,
-        limit: int = 20,
-        sort_by: str | None = None,
-        sort_order: str | None = None,
-    ) -> tuple[list[dict], int]:
-        await self._ensure_membership(workspace_id, user_id)
+    ) -> Select:
+        """The caller's conversations in the workspace, filtered by `archived` and `q`.
 
+        Rows are `(Conversation, ConversationParticipant)`. No ordering or paging:
+        the route applies `apply_query` (CONV-API-02), then `conversation_page` runs it.
+        """
         # Base: conversations where user is participant and workspace matches
         # Join with participants
         base_stmt = (
@@ -675,37 +681,19 @@ class ConversationService:
                 )
             )
 
-        # Count total before pagination/sort
-        count_stmt = select(func.count()).select_from(base_stmt.subquery())
-        total_res = await self._session.execute(count_stmt)
+        return base_stmt
+
+    async def conversation_page(
+        self, stmt: Select, *, workspace_id: str, user_id: str, offset: int, limit: int
+    ) -> tuple[list[dict], int]:
+        """Run a `conversation_list_stmt` page: membership check, total, rows, enrichment."""
+        await self._ensure_membership(workspace_id, user_id)
+        total_res = await self._session.execute(
+            select(func.count()).select_from(stmt.order_by(None).subquery())
+        )
         total = int(total_res.scalar_one())
 
-        # Sorting
-        if sort_by == "created_at":
-            col = Conversation.created_at
-        elif sort_by == "title":
-            col = Conversation.title
-        else:
-            # default last_message_at desc
-            col = Conversation.last_message_at
-            sort_order = sort_order or "desc"
-            # Ensure fallback order
-        order = sort_order or "desc"
-        if sort_by in ("created_at", "title", "last_message_at") or sort_by is None:
-            if order == "desc":
-                base_stmt = base_stmt.order_by(
-                    col.desc().nulls_last(), Conversation.created_at.desc()
-                )
-            else:
-                base_stmt = base_stmt.order_by(
-                    col.asc().nulls_first(), Conversation.created_at.asc()
-                )
-        else:
-            # Invalid sort, default
-            base_stmt = base_stmt.order_by(Conversation.last_message_at.desc().nulls_last())
-
-        base_stmt = base_stmt.offset(offset).limit(limit)
-        rows = await self._session.execute(base_stmt)
+        rows = await self._session.execute(stmt.offset(offset).limit(limit))
         conv_parts = list(rows.all())
         conv_ids = [conv.id for conv, _ in conv_parts]
 
@@ -1007,17 +995,23 @@ class ConversationService:
 
     # ---------------------------------------------------------------- messages
 
-    async def list_messages(
+    @staticmethod
+    def message_list_stmt(conversation_id: str) -> Select:
+        """A conversation's messages. No ordering or paging: the route applies
+        `apply_query` (CONV-API-02), then `message_page` runs it."""
+        return select(Message).where(Message.conversation_id == conversation_id)
+
+    async def message_page(
         self,
+        stmt: Select,
         *,
         workspace_id: str,
         conversation_id: str,
         user_id: str,
-        offset: int = 0,
-        limit: int = 50,
-        sort_by: str = "created_at",
-        sort_order: str = "asc",
+        offset: int,
+        limit: int,
     ) -> tuple[list[dict], int]:
+        """Run a `message_list_stmt` page: access checks, total, rows, enrichment."""
         await self._ensure_membership(workspace_id, user_id)
         conv = await self._get_conversation(conversation_id)
         if conv is None or conv.workspace_id != workspace_id:
@@ -1025,18 +1019,11 @@ class ConversationService:
         part = await self._get_participant(conversation_id, user_id)
         if part is None:
             raise ConversationForbidden("you are not a participant of this conversation")
-        # Validate sort
-        if sort_by not in ("created_at",):
-            raise ConversationError("invalid sort field", code="query_field_unknown")
-        stmt = select(Message).where(Message.conversation_id == conversation_id)
-        count_res = await self._session.execute(select(func.count()).select_from(stmt.subquery()))
+        count_res = await self._session.execute(
+            select(func.count()).select_from(stmt.order_by(None).subquery())
+        )
         total = int(count_res.scalar_one())
-        if sort_order == "desc":
-            stmt = stmt.order_by(Message.created_at.desc(), Message.id.desc())
-        else:
-            stmt = stmt.order_by(Message.created_at.asc(), Message.id.asc())
-        stmt = stmt.offset(offset).limit(limit)
-        rows = await self._session.execute(stmt)
+        rows = await self._session.execute(stmt.offset(offset).limit(limit))
         msgs = list(rows.scalars().all())
         # Fetch sender names
         sender_ids = {m.sender_id for m in msgs if m.sender_type == "user"}

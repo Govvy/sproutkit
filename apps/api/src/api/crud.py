@@ -71,10 +71,9 @@ class QuerySpec:
     def validate_sort(self) -> None:
         """Reject a direction list that does not line up with the sort list.
 
-        Called by `parse_query`, `apply_query`, and by the routes that sort
-        in their service layer, so a malformed sort query answers the same
-        on every route whether the client wrote `sort[]`/`order[]` or
-        `_sort`/`_order`.
+        Called by `parse_query` and `apply_query`, so a malformed sort query
+        answers the same on every route whether the client wrote
+        `sort[]`/`order[]` or `_sort`/`_order`.
         """
         if len(self.sort_by) != len(self.sort_order):
             by, order = self._sort_param_names()
@@ -144,8 +143,8 @@ def parse_query(request: Request, *, max_limit: int = 100) -> QuerySpec:
     spec.sort_order = [o.strip().lower() for o in spec.sort_order]
     # The length guard runs before the direction check so an order-only
     # malformed query answers the length guard in both dialects regardless
-    # of the direction value (#1134). Service-layer routes re-run it after
-    # mutating the spec.
+    # of the direction value (#1134). `apply_query` re-runs it on an
+    # explicit sort.
     spec.validate_sort()
     # `apply_query` reads anything but "desc" as ascending, so a misspelled
     # direction would come back 200 and oldest-first with nothing to notice.

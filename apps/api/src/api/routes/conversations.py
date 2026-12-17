@@ -5,7 +5,7 @@ import logging
 from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.api.crud import InvalidQuery, parse_query
+from src.api.crud import InvalidQuery, apply_query, parse_query
 from src.api.deps import (
     get_container,
     get_current_user,
@@ -18,6 +18,7 @@ from src.api.deps import (
 from src.api.errors import ApiError, api_error
 from src.core.permissions import MEMBER_READ, MESSAGE_CREATE, MESSAGE_READ, MESSAGE_UPDATE
 from src.db.session import get_db
+from src.models.conversation import Conversation, Message
 from src.schemas.api import (
     ConversationArchive,
     ConversationCreate,
@@ -45,7 +46,22 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 
 _CONVERSATION_SORTABLE = {"last_message_at", "created_at", "title"}
+# No column filters: `archived` and `q` are handled by the service, not as columns.
+_CONVERSATION_FILTERABLE: set[str] = set()
 _MESSAGE_SORTABLE = {"created_at"}
+_MESSAGE_FILTERABLE: set[str] = set()
+
+
+def _parse_archived(raw: str | None) -> bool | None:
+    """`?archived=` (or `archived_eq`, `filter[archived]`): default False, null-ish means all."""
+    if raw is None:
+        return False
+    lv = raw.strip().lower()
+    if lv in ("true", "1"):
+        return True
+    if lv in ("null", "none", ""):
+        return None
+    return False
 
 
 @router.get("/unread-count")
@@ -78,59 +94,52 @@ async def list_conversations(
     db: AsyncSession = Depends(get_db),
     container=Depends(get_container),
 ):
-    # Parse pagination/sorting via generic parser
     try:
         spec = parse_query(request)
-        spec.validate_sort()
-        # Validate sort fields
-        for s in spec.sort_by:
-            if s not in _CONVERSATION_SORTABLE:
-                raise InvalidQuery(f"sort on unknown field: {s}", code="query_field_unknown")
     except InvalidQuery as exc:
         raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
 
-    # archived filter: support ?archived=true|false, default false;
-    # also support filter syntax archived=true
-    q_params = request.query_params
-    archived_raw = q_params.get("archived")
-    # Also check spec.filters for archived (simple-rest style)
-    for fname, _op, value in spec.filters:
+    # `archived` and `q` are not columns: the service turns them into the
+    # participant join and the cross-field search, so they leave the spec
+    # before `apply_query`, which rejects any filter not in the allowlist.
+    archived_raw: str | None = None
+    q: str | None = None
+    column_filters = []
+    for fname, op, value in spec.filters:
         if fname == "archived":
             archived_raw = value
-    if archived_raw is None:
-        archived = False
-    else:
-        lv = archived_raw.strip().lower()
-        if lv in ("true", "1"):
-            archived = True
-        elif lv in ("false", "0"):
-            archived = False
-        elif lv in ("null", "none", ""):
-            archived = None
+        elif fname == "q":
+            q = value
         else:
-            # parse_query already validated filter op eq, but treat as bool
-            archived = lv == "true"
-
-    q = q_params.get("q")
-    if q is None:
-        for fname, _op, value in spec.filters:
-            if fname == "q":
-                q = value
-
-    sort_by = spec.sort_by[0] if spec.sort_by else "last_message_at"
-    sort_order = spec.sort_order[0] if spec.sort_order else "desc"
+            column_filters.append((fname, op, value))
+    spec.filters = column_filters
+    # `parse_query` skips a bare `?q=` (cross-field search is the caller's).
+    q = request.query_params.get("q", q)
+    archived = _parse_archived(archived_raw)
 
     service = ConversationService(db, container.bus)
+    stmt = service.conversation_list_stmt(
+        user_id=user.id, workspace_id=workspace_id, archived=archived, q=q
+    )
     try:
-        items, total = await service.list_conversations(
+        stmt = apply_query(
+            stmt,
+            Conversation,
+            spec,
+            sortable=_CONVERSATION_SORTABLE,
+            filterable=_CONVERSATION_FILTERABLE,
+        )
+    except InvalidQuery as exc:
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
+    if not spec.sort_by:
+        stmt = stmt.order_by(*ConversationService.DEFAULT_ORDER)
+    try:
+        items, total = await service.conversation_page(
+            stmt,
             workspace_id=workspace_id,
             user_id=user.id,
-            archived=archived,
-            q=q,
             offset=spec.offset,
             limit=spec.limit,
-            sort_by=sort_by,
-            sort_order=sort_order,
         )
     except ConversationForbidden as exc:
         raise api_error(status.HTTP_403_FORBIDDEN, exc) from None
@@ -356,26 +365,27 @@ async def list_messages(
     db: AsyncSession = Depends(get_db),
     container=Depends(get_container),
 ):
-    try:
-        spec = parse_query(request)
-        spec.validate_sort()
-        for s in spec.sort_by:
-            if s not in _MESSAGE_SORTABLE:
-                raise InvalidQuery(f"sort on unknown field: {s}", code="query_field_unknown")
-    except InvalidQuery as exc:
-        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
-    sort_by = spec.sort_by[0] if spec.sort_by else "created_at"
-    sort_order = spec.sort_order[0] if spec.sort_order else "asc"
     service = ConversationService(db, container.bus)
     try:
-        items, total = await service.list_messages(
+        spec = parse_query(request)
+        stmt = apply_query(
+            service.message_list_stmt(conversation_id),
+            Message,
+            spec,
+            sortable=_MESSAGE_SORTABLE,
+            filterable=_MESSAGE_FILTERABLE,
+            default_sort=(("created_at", "asc"),),
+        )
+    except InvalidQuery as exc:
+        raise api_error(status.HTTP_422_UNPROCESSABLE_ENTITY, exc) from None
+    try:
+        items, total = await service.message_page(
+            stmt,
             workspace_id=workspace_id,
             conversation_id=conversation_id,
             user_id=user.id,
             offset=spec.offset,
             limit=spec.limit,
-            sort_by=sort_by,
-            sort_order=sort_order,
         )
     except ConversationForbidden as exc:
         raise api_error(status.HTTP_403_FORBIDDEN, exc) from None
