@@ -9,7 +9,15 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-test("serialises concurrent callers so only one exchanges the token", async () => {
+// Node exposes `navigator.locks` from v24; Node 22 (inside `engines`) has
+// `navigator` but no Web Locks API, so `withRefreshLock` takes the unguarded
+// fallback there, which the last test covers. Skip rather than fail, so an
+// adopter on Node 22 is not shown a template breakage that is not one.
+const noWebLocks = hasRefreshLock()
+  ? false
+  : "this Node has no navigator.locks (Web Locks API); the fallback test below covers it";
+
+test("serialises concurrent callers so only one exchanges the token", { skip: noWebLocks }, async () => {
   const gate = deferred<void>();
   const order: string[] = [];
   const run = (tag: string) =>

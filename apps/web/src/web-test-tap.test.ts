@@ -25,7 +25,20 @@ function git(args: string[]) {
   return run;
 }
 
-test("apps/web/web-test.tap is gitignored", () => {
+// A project downloaded as an archive has no `.git` (and may have no git at
+// all), so there is no ignore rule to test: skip with the reason instead of
+// failing. Inside a work tree the assertions above still fail loudly.
+function noWorkTree(): string | false {
+  const probe = spawnSync("git", ["rev-parse", "--is-inside-work-tree"], { cwd: repoRoot });
+  if (probe.error) return `git is not installed (${probe.error.message})`;
+  if (probe.status !== 0 || probe.stdout.toString().trim() !== "true") {
+    return "not a git work tree (e.g. a downloaded archive)";
+  }
+  return false;
+}
+const skip = noWorkTree();
+
+test("apps/web/web-test.tap is gitignored", { skip }, () => {
   const check = git(["check-ignore", "-q", artifact]);
   assert.equal(
     check.status,
@@ -34,7 +47,7 @@ test("apps/web/web-test.tap is gitignored", () => {
   );
 });
 
-test("a .tap file under apps/web stays out of git status", () => {
+test("a .tap file under apps/web stays out of git status", { skip }, () => {
   writeFileSync(join(repoRoot, fixture), "");
   try {
     // --untracked-files=all overrides a status.showUntrackedFiles=no gitconfig,
