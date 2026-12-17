@@ -42,6 +42,32 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
 - **Encrypted secret store** — Fernet-encrypted values at rest, behind an
   interface so a vault adapter can replace the DB implementation
 
+## Start your project from a release
+
+SproutKit is meant to be the base of your own project, in its own repository.
+Seed it from a release tag, not from `main` or "latest": the update steps in
+[docs/UPGRADING.md](docs/UPGRADING.md) start from that pin, and §1 there explains
+why.
+
+```bash
+# Pick a tag from https://github.com/kinged007/saas-template/releases
+git clone --branch vX.Y.Z https://github.com/kinged007/saas-template.git myapp
+cd myapp && rm -rf .git
+echo 'vX.Y.Z' > .template-version
+git init && git add -A && git commit -m "seed from template vX.Y.Z (<sha>)"
+git remote add template https://github.com/kinged007/saas-template.git
+git remote set-url --push template no-push
+git fetch template --tags
+```
+
+Then run it with the Quick start below. To take a later release, follow
+[docs/UPGRADING.md §2](docs/UPGRADING.md#2-take-an-update)
+(`make upstream-pull TAG=vX.Y.Z`). GitHub's "Use this template" button cannot
+pin a tag, so it is not a supported way to start.
+
+To work on SproutKit itself instead, clone this repository and see
+[Contributing](#contributing).
+
 ## Quick start (development — all terminal, no docker)
 
 The dev stack is self-contained: the API embeds PostgreSQL (via `pgserver`,
