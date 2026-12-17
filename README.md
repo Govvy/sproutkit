@@ -49,6 +49,16 @@ real Postgres 16 binaries, data in `~/.local/share/sproutkit/pgdata`) and
 consumes events asynchronously in-process. Switching to NATS JetStream is a
 single env var swap (`EVENT_BUS_DRIVER=nats`).
 
+**Prerequisites:**
+
+- **`make` and `curl`.** Every command below is a `make` target. macOS: `xcode-select --install`.
+  Debian/Ubuntu: `sudo apt-get install make curl`.
+- **Node.js >= 22.18**, for `apps/web` only; the API needs no Node. `make setup` installs Node
+  when none is found. With an older Node, `make setup` warns and `make dev` stops before
+  installing the web app, naming the version it needs.
+- **Python 3.12**, for `apps/api`. You do not install it yourself: `uv` (installed by
+  `make setup`) fetches the version pinned in `apps/api/.python-version`.
+
 ```bash
 make setup  # one-time: installs uv + Node.js if missing (tries fnm, then apt, then nvm)
 make dev    # install deps, migrate, seed, then run api (:8000) + web (:5173)

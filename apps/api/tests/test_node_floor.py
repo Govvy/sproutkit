@@ -1,4 +1,8 @@
-"""`make check-node` must warn below the Node floor apps/web declares in engines."""
+"""`make check-node` must warn below the Node floor apps/web declares in engines.
+
+By default it never fails, because the API needs no Node. With NODE_STRICT=1 (used by
+`make web-install`, so by `make dev`) a missing or too-old Node stops with an error.
+"""
 
 import json
 import os
@@ -18,10 +22,10 @@ async def _clean_db():
     yield
 
 
-def _check_node(tmp_path, version=None):
-    """Run `make check-node` with a `node` shim reporting `version` (None: no node at all)."""
+def _check_node(tmp_path, version=None, *args, target="check-node"):
+    """Run `make <target>` with a `node` shim reporting `version` (None: no node at all)."""
     bindir = tmp_path / "bin"
-    bindir.mkdir()
+    bindir.mkdir(exist_ok=True)
     if version is None:
         path = str(bindir)
     else:
@@ -34,7 +38,7 @@ def _check_node(tmp_path, version=None):
     env = {k: v for k, v in os.environ.items() if k not in {"MAKEFLAGS", "MFLAGS", "MAKELEVEL"}}
     env["PATH"] = path
     return subprocess.run(
-        [MAKE, "--no-print-directory", "check-node"],
+        [MAKE, "--no-print-directory", target, *args],
         cwd=ROOT,
         env=env,
         capture_output=True,
@@ -78,3 +82,38 @@ def test_silent_without_node(tmp_path):
     out = _check_node(tmp_path)
     assert out.returncode == 0, out.stderr
     assert out.stdout == ""
+
+
+@pytest.mark.parametrize("version", ["18.20.4", "20.11.0", "22.17.9"])
+def test_strict_fails_below_floor_naming_the_version(tmp_path, version):
+    out = _check_node(tmp_path, version, "NODE_STRICT=1")
+    assert out.returncode != 0
+    assert f"requires Node >= 22.18 (found {version})" in out.stderr
+
+
+@pytest.mark.parametrize("version", ["22.18.0", "24.19.0"])
+def test_strict_passes_at_or_above_floor(tmp_path, version):
+    out = _check_node(tmp_path, version, "NODE_STRICT=1")
+    assert out.returncode == 0, out.stderr
+    assert out.stdout == ""
+
+
+def test_strict_fails_without_node(tmp_path):
+    out = _check_node(tmp_path, None, "NODE_STRICT=1")
+    assert out.returncode != 0
+    assert "node not found" in out.stderr
+
+
+def test_web_install_stops_before_npm_below_floor(tmp_path):
+    """`make web-install` (and so `make dev`) stops on the Node check, before npm runs."""
+    # An `npm` shim that leaves a marker, so a regressed check cannot run a real install.
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    marker = tmp_path / "npm-ran"
+    npm = bindir / "npm"
+    npm.write_text(f'#!/bin/sh\ntouch "{marker}"\n')
+    npm.chmod(0o755)
+    out = _check_node(tmp_path, "20.11.0", target="web-install")
+    assert out.returncode != 0
+    assert "requires Node >= 22.18 (found 20.11.0)" in out.stderr
+    assert not marker.exists(), "npm ran despite the too-old Node"
