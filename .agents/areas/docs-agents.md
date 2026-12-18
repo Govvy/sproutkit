@@ -15,7 +15,4 @@ Conventions:
 - `docs/OPERATIONS.md` covers request tracing, retention, backup and restore.
 - `docs/FEATURE_FLAGS.md`: flags are stored in `workspaces.flags`; a missing key means enabled.
 
-Pitfalls:
-- `docs/ARCHITECTURE.md` describes the web app as Refine + Antd; `apps/web/package.json` has no `antd` and the code uses shadcn/ui.
-
 Checks: none defined in the repo's docs or CI.

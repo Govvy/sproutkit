@@ -18,7 +18,7 @@ API keys, notifications, an event bus and framework-level scheduled jobs.
   (`docs/architecture/CONVENTIONS.md`) so agents can work in the repo safely.
 
 - **apps/api** — FastAPI backend (auth, workspaces, members, roles, invitations, API keys, notifications, scheduled jobs, events, WebSocket)
-- **apps/web** — Refine.dev + Ant Design frontend
+- **apps/web** — Refine.dev frontend with shadcn/ui (Radix + Tailwind) components
 - **infra** — Dockerfiles, Helm chart, Terraform (for production / prod-like testing)
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
