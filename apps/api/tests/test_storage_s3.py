@@ -959,6 +959,10 @@ async def test_spool_mkstemp_permission_error_maps_to_access_denied(monkeypatch)
         await adapter.put("k", _stream([b"data"]))
 
 
+# This process's open fds: /proc/self/fd on Linux, /dev/fd on macOS.
+_FD_DIR = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+
+
 async def test_spool_fdopen_failure_closes_fd_and_maps_unavailable(monkeypatch, spool_dir):
     adapter = make_adapter(FakeS3Client())
     recorded: dict[str, int] = {}
@@ -968,7 +972,7 @@ async def test_spool_fdopen_failure_closes_fd_and_maps_unavailable(monkeypatch, 
         raise OSError("fdopen boom")
 
     # Record os.close calls (delegating to the real one) so the test proves
-    # the spool fd was closed; a /proc/self/fd listing alone cannot, since
+    # the spool fd was closed; an fd-directory listing alone cannot, since
     # the listing's own fd reuses the just-closed number.
     real_close = os.close
     close_calls: list[int] = []
@@ -979,10 +983,10 @@ async def test_spool_fdopen_failure_closes_fd_and_maps_unavailable(monkeypatch, 
 
     monkeypatch.setattr(os, "fdopen", boom)
     monkeypatch.setattr(os, "close", recording_close)
-    before = set(os.listdir("/proc/self/fd"))
+    before = set(os.listdir(_FD_DIR))
     with pytest.raises(StorageUnavailable):
         await adapter.put("k", _stream([b"data"]))
-    after = set(os.listdir("/proc/self/fd"))
+    after = set(os.listdir(_FD_DIR))
     assert recorded["fd"] in close_calls
     assert len(after) == len(before)
     assert list(spool_dir.iterdir()) == []
