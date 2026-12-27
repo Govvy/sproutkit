@@ -51,6 +51,15 @@ def test_makefile_floor_matches_engines():
     assert f"WEB_NODE_MINOR := {minor}\n" in makefile
 
 
+@pytest.mark.parametrize("target", ["web-test", "web-build"])
+def test_web_targets_run_the_node_check(target):
+    """The warning is only seen if the targets that need Node ask for it. A dry
+    run prints the commands, so neither npm nor the check itself runs."""
+    out = subprocess.run([MAKE, "-n", target], cwd=ROOT, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    assert "check-node" in out.stdout, out.stdout
+
+
 @pytest.mark.parametrize("version", ["18.20.4", "20.11.0", "22.17.9"])
 def test_warns_below_floor(tmp_path, version):
     out = _check_node(tmp_path, version)
