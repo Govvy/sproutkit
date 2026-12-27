@@ -25,19 +25,66 @@ horizontally behind an ingress; NATS JetStream is the event backbone.
 
 ## 3. Domain model
 
+The template's tables, in three groups. Each line is labelled with the column
+that makes the link, which is on the child table. A circle at the parent end
+means the column can be empty.
+
+Only the links marked `(FK)` are foreign keys in the database. The others are
+plain id columns that the code keeps consistent: deleting a workspace, for
+example, deletes its rows through `apps/api/src/db/cascade.py`. The diagrams show
+the main links, not every id column: `created_by_user_id`, for one, is left out.
+
+`apps/api/tests/test_architecture_doc.py` compares these diagrams, and the event
+tables in section 6, with the code.
+
+**Identity and access**
+
+```mermaid
+erDiagram
+    users ||--o| user_profiles : "user_id (FK)"
+    users ||--o| user_totp_credentials : "user_id (FK)"
+    users ||--o{ oauth_accounts : "user_id (FK)"
+    users ||--o{ refresh_tokens : user_id
+    users ||--o{ auth_tokens : user_id
+    users ||--o{ workspace_members : user_id
+    workspaces ||--o{ workspace_members : workspace_id
+    roles ||--o{ workspace_members : role_id
+    workspaces ||--o{ roles : workspace_id
+    workspaces ||--o{ invitations : workspace_id
+    roles ||--o{ invitations : role_id
+    workspaces ||--o{ api_keys : workspace_id
+    workspaces ||--o{ stored_secrets : workspace_id
 ```
-User ──< WorkspaceMember >── Workspace (slug, name)
-  │        (role_id, status)         │
-  │                                  ├──< Role >── (permissions: string set)
-  │                                  ├──< Invitation > (email, role_id, token, status)
-  │                                  ├──< ApiKey > (name, key_prefix, permissions, revoked_at)
-  │                                  ├──< WebhookSubscription > (url, event filter, active)
-  │                                  │     └──< WebhookDelivery > (status, attempts, backoff)
-  │                                  ├──< JobDefinition > (cron, params, enabled)
-  │                                  │     └──< JobRun > (status, params snapshot, logs)
-  │                                  └──< AuditLogEntry > (immutable, workspace-wide)
-  ├──< RefreshToken >──< Notification > (user_id, type, payload, acknowledged_at)
-  └──< UserProfile > (1:1 users, custom_data JSON, phone/timezone/locale etc.)
+
+**Conversations, notifications and files**
+
+```mermaid
+erDiagram
+    workspaces ||--o{ conversations : workspace_id
+    conversations ||--o{ conversation_participants : conversation_id
+    users |o--o{ conversation_participants : user_id
+    conversations ||--o{ messages : conversation_id
+    users |o--o{ messages : sender_user_id
+    workspaces ||--o{ notifications : workspace_id
+    users ||--o{ notifications : user_id
+    users ||--o{ notification_preferences : user_id
+    workspaces ||--o{ stored_files : workspace_id
+```
+
+A stored file can name what it belongs to, such as a message, in `owner_type`
+and `owner_id`.
+
+**Jobs, webhooks and audit**
+
+```mermaid
+erDiagram
+    workspaces |o--o{ job_definitions : workspace_id
+    job_definitions ||--o{ job_runs : definition_id
+    job_runs ||--o{ job_logs : run_id
+    workspaces ||--o{ webhook_subscriptions : workspace_id
+    webhook_subscriptions ||--o{ webhook_deliveries : subscription_id
+    workspaces |o--o{ audit_log_entries : workspace_id
+    users |o--o{ audit_log_entries : actor_user_id
 ```
 
 - **Workspace** — the tenancy boundary. Every workspace-scoped request carries
@@ -133,7 +180,7 @@ From that boundary on every key gets a fresh monthly budget, so a key that had
 ## 6. Events & pub/sub
 
 ```
-events/subjects.py     subject constants (workspaces.*, apikeys.*, audit.*, notifications.*, jobs.*)
+events/subjects.py     subject constants (workspaces.*, apikeys.*, audit.*, notifications.*, conversations.*, jobs.*)
 events/bus.py          EventBus ABC: publish, subscribe(name=), start, stop
 events/inprocess.py    InProcessEventBus  (dev: asyncio in-process)
 events/nats.py         NatsEventBus       (prod: NATS JetStream, streams + durable consumers)
@@ -203,15 +250,19 @@ Durable subjects (persisted; each handler receives every event once, load-balanc
 | `workspaces.member.removed` | publish `notifications.requested` for the removed member |
 | `notifications.requested` | deliver the request per recipient (channel preference, row, immediate email); distinct from the transient `notifications.created` fan-out below |
 | `workspaces.invitation.created` | email unregistered invitees; a failed send is audited (`invitation.email_failed`) |
-| `workspaces.created` | provisioning/analytics hook (TODO) |
+| `workspaces.created` | create the new workspace's scheduled job definitions |
 | `audit.entry.created` | persist an AuditLogEntry row |
-| `apikeys.created` / `apikeys.revoked` | security/monitoring hook (TODO) |
+| `apikeys.created` / `apikeys.updated` / `apikeys.revoked` | security/monitoring hook (TODO) |
+| `conversations.message.created` | publish `notifications.requested` for the participants other than the sender |
+| `jobs.execute` | run one scheduled job (see §7) |
 
-Transient subject (core NATS, realtime fan-out, no persistence):
+Transient subjects (core NATS, realtime fan-out, no persistence):
 
 | Subject | Workflow |
 | --- | --- |
 | `notifications.created` | push to the user's WebSocket sessions |
+| `conversations.message.live` | push the new message to the participants' WebSocket sessions |
+| `conversations.renamed` | push the new title to the participants' WebSocket sessions |
 
 Every user/automatic action publishes an audit event (`audit.entry.created`):
 `user.register/login/token_refresh/logout`, `workspace.created/updated/deleted`,
