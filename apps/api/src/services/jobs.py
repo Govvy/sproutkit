@@ -52,6 +52,8 @@ from src.models.workspace import Workspace
 logger = logging.getLogger(__name__)
 
 MAX_ERROR_LENGTH = 8000
+# Postgres advisory lock for `sync_definitions`: any number nothing else uses.
+_SYNC_LOCK_ID = 7_301_559_204_118
 
 
 class JobError(CodedError):
@@ -145,6 +147,7 @@ class JobService:
         Definitions whose spec disappeared are disabled so they stop firing.
         """
         register_builtin_jobs()
+        await self._lock_sync()
 
         if workspace_ids is None:
             result = await self._session.execute(select(Workspace.id))
@@ -160,13 +163,39 @@ class JobService:
         await self._disable_orphaned_definitions({spec.key for spec in job_registry.all()})
         await self._session.commit()
 
+    async def _lock_sync(self) -> None:
+        """Let one API server provision at a time, until this transaction ends.
+
+        Servers that start together would each find a definition missing and
+        each add it. SQLite needs no lock: it has one writer.
+        """
+        if self._session.get_bind().dialect.name == "postgresql":
+            await self._session.execute(select(func.pg_advisory_xact_lock(_SYNC_LOCK_ID)))
+
+    async def _merge_duplicates(self, rows: list[JobDefinition]) -> JobDefinition:
+        """Keep the oldest definition and hand it the runs of the others."""
+        kept, *extra = rows
+        for row in extra:
+            await self._session.execute(
+                update(JobRun)
+                .where(JobRun.definition_id == row.id)
+                .values(definition_id=kept.id)
+                .execution_options(synchronize_session=False)
+            )
+            await self._session.delete(row)
+            logger.warning("removed duplicate job definition %s (%s)", row.key, row.id)
+        return kept
+
     async def _upsert_definition(self, spec: JobSpec, workspace_id: str | None) -> None:
         stmt = select(JobDefinition).where(JobDefinition.key == spec.key)
         if workspace_id is None:
             stmt = stmt.where(JobDefinition.workspace_id.is_(None))
         else:
             stmt = stmt.where(JobDefinition.workspace_id == workspace_id)
-        row = (await self._session.execute(stmt)).scalar_one_or_none()
+        stmt = stmt.order_by(JobDefinition.created_at.asc(), JobDefinition.id.asc())
+        rows = list((await self._session.execute(stmt)).scalars().all())
+        # Servers without the lock above could leave duplicates behind.
+        row = await self._merge_duplicates(rows) if rows else None
         if row is None:
             row = JobDefinition(
                 key=spec.key,
