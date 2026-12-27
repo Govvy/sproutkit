@@ -177,7 +177,10 @@ class NatsEventBus(EventBus):
         if self._nc is not None:
             return
         logger.info("connecting to NATS at %s", self._url)
-        self._nc = await nats.connect(self._url)
+        # Never stop retrying. The client's default gives up after about two
+        # minutes and closes for good, and nothing would then restart this
+        # process: every publish would fail until someone did it by hand.
+        self._nc = await nats.connect(self._url, max_reconnect_attempts=-1)
         self._js = self._nc.jetstream()
         pending_subs, self._pending_subs = self._pending_subs, []
         durable = {
