@@ -1,6 +1,7 @@
 import { useLayoutEffect, useReducer, useRef } from "react";
 import { useCan, useGetIdentity, useList } from "@refinedev/core";
-import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
+import { Card, CARD_TITLE_CLASSES, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
+import { cn } from "@/lib/utils";
 import { CheckCircle2, Circle, X } from "lucide-react";
 import { Link } from "react-router";
 
@@ -138,12 +139,12 @@ export function DashboardPage() {
             <div className="flex items-start justify-between gap-2">
               <div>
                 {/* CardTitle renders a div, so each card title on this
-                    page is spelled out as an h2 with the classes CardTitle applies;
-                    card-title-classes.test.ts keeps the copies in step with the
-                    primitive. Focus must stay on this one (it is what announces the card
+                    page is spelled out as an h2, one level below the page title,
+                    with the classes CardTitle applies.
+                    Focus must stay on this one (it is what announces the card
                     is back), but the heading is not keyboard reachable, so the default
                     ring only reads as a full-width input. Ring off, focus on. */}
-                <h2 tabIndex={-1} ref={restoreHeading} className="font-semibold leading-none tracking-tight outline-none">Get set up</h2>
+                <h2 tabIndex={-1} ref={restoreHeading} className={cn(CARD_TITLE_CLASSES, "outline-none")}>Get set up</h2>
                 <CardDescription>
                   Finish these steps to get the most out of your workspace.
                 </CardDescription>
@@ -175,7 +176,7 @@ export function DashboardPage() {
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         <Card>
           <CardHeader>
-            <h2 className="font-semibold leading-none tracking-tight">Members</h2>
+            <h2 className={CARD_TITLE_CLASSES}>Members</h2>
             <CardDescription>Manage workspace members and their roles</CardDescription>
           </CardHeader>
           <CardContent>
@@ -187,7 +188,7 @@ export function DashboardPage() {
 
         <Card>
           <CardHeader>
-            <h2 className="font-semibold leading-none tracking-tight">Inbox</h2>
+            <h2 className={CARD_TITLE_CLASSES}>Inbox</h2>
             <CardDescription>View your notifications and updates</CardDescription>
           </CardHeader>
           <CardContent>

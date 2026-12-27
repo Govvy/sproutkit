@@ -28,6 +28,7 @@ export function setupSteps({
 }: {
   canInvite?: boolean;
   invitationCount: number;
+  /** `api-keys:create` and `api-keys:list`: the step's progress is read from the key list. */
   canTrackKeyStep?: boolean;
   apiKeyCount: number;
 }): SetupStep[] {
