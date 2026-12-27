@@ -27,6 +27,7 @@ test("returns undefined when there is no usable link", () => {
 test("normalises same-origin spellings to a root-relative path", () => {
   assert.equal(notificationLinkUrl(withUrl("//same-origin.invalid/x")), "/x");
   assert.equal(notificationLinkUrl(withUrl("?q=1")), "/?q=1");
+  assert.equal(notificationLinkUrl(withUrl("/a/../b")), "/b");
   assert.equal(
     notificationLinkUrl(withUrl("https://same-origin.invalid/x")),
     "/x",

@@ -57,8 +57,9 @@ const sweep = (message: string, pattern: RegExp): void => {
 
 
 // The cast body is shared so both sweeps widen together: `[^}]*` covers the member separators this repo
-// uses (`;`, `,`, `|`), cannot cross a `}`, and cannot cross a line break.
-const cast = String.raw`\((\w+) as \{ message\?: string\b[^}]*\s*\}\)\??\.message`;
+// uses (`;`, `,`, `|`) and cannot cross a `}`. It would cross a line break; the line-based walk above is
+// what keeps a cast split over two lines out of scope. `message` has to be the first member.
+const cast = String.raw`\((\w+) as \{ message\?: string\b[^}]*\}\)\??\.message`;
 const nullishSweep = new RegExp(String.raw`String\(` + cast + String.raw` \?\? \1\)`);
 const orStringSweep = new RegExp(cast + String.raw` \|\| String\(\1\)`);
 

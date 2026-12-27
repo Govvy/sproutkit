@@ -19,6 +19,8 @@ test("canRevokeInvitation offers Delete on a live invitation only", () => {
   assert.equal(canRevokeInvitation(inv("declined")), false);
   assert.equal(canRevokeInvitation(inv("revoked")), false);
   assert.equal(canRevokeInvitation(inv("accepted")), false);
+  // `expired` is also a stored status, apart from the flag on a pending row.
+  assert.equal(canRevokeInvitation(inv("expired")), false);
 });
 
 test("isActionableInvitation offers Accept/Decline on a live pending row only", () => {
@@ -27,6 +29,7 @@ test("isActionableInvitation offers Accept/Decline on a live pending row only", 
   assert.equal(isActionableInvitation(inv("declined")), false);
   assert.equal(isActionableInvitation(inv("accepted")), false);
   assert.equal(isActionableInvitation(inv("revoked")), false);
+  assert.equal(isActionableInvitation(inv("expired")), false);
 });
 
 test("isActionableInvitation treats an absent expired flag as live", () => {

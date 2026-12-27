@@ -16,7 +16,7 @@ test("icon size is the default a call site can override", () => {
   assert.match(source, /\bsize\s*=\s*"icon"/);
   // The default only matters if it reaches the Button: dropping `size={size}`
   // would silently give every call site cva's wide `default` box (#1411).
-  assert.match(source, /\bsize=\{size\}/);
+  assert.match(source, /\bsize\s*=\s*\{size\}/);
 });
 
 test("the doc comment does not claim the Omit enforces aria-label", () => {
