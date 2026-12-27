@@ -129,7 +129,7 @@ def main() -> int:
                 status = proc.poll()
                 if status is not None:
                     print(f"{name} exited (status {status}), stopping the other...")
-                    exit_code = status if status != 0 else exit_code
+                    exit_code = status
                     break
             if exit_code is not None:
                 break
