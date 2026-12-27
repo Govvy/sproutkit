@@ -12,11 +12,19 @@ import ast
 import os
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from fastapi import Request
+from sqlalchemy import select
 
-from src.api.crud import InvalidQuery
+from src.api.crud import InvalidQuery, _filter_value, apply_query, parse_query
+from src.models.core import Notification
+from src.models.webhook import WebhookDelivery
+from src.models.workspace import User
+
+_MOMENT = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 CRUD = SRC / "api" / "crud.py"
@@ -207,3 +215,50 @@ def test_parse_sort_dialect_symmetry_for_well_formed_queries():
     repeated, _ = _parse("sort[]=name&sort[]=created_at&order[]=desc&order[]=asc")
     assert comma.sort_by == repeated.sort_by == ["name", "created_at"]
     assert comma.sort_order == repeated.sort_order == ["desc", "asc"]
+
+
+@pytest.mark.parametrize(
+    ("column", "op", "value", "expected"),
+    [
+        (User.is_active, "eq", "true", True),
+        (User.is_active, "ne", "0", False),
+        (User.is_active, "in", "true,false", [True, False]),
+        # Text stays text, however much it looks like a number.
+        (User.email, "eq", "2026", "2026"),
+        (User.email, "eq", "inf", "inf"),
+        (User.email, "in", "1,2", ["1", "2"]),
+        (User.email, "contains", "2026", "2026"),
+        (Notification.acknowledged_at, "gte", "2026-01-02T03:04:05Z", _MOMENT),
+        (Notification.acknowledged_at, "gte", "2026-01-02T03:04:05", _MOMENT),
+        (Notification.acknowledged_at, "isnull", "", None),
+        (WebhookDelivery.response_status, "eq", "404", 404),
+    ],
+)
+def test_filter_values_take_the_type_of_their_column(column, op, value, expected):
+    """Postgres answers a mismatch with an error; SQLite, used by this suite,
+    does not, so the converted value itself is checked."""
+    converted = _filter_value(column, op, value)
+    assert converted == expected
+    assert type(converted) is type(expected)
+
+
+@pytest.mark.parametrize(
+    ("column", "query", "code"),
+    [
+        (User.is_active, "is_active=maybe", "query_value_invalid"),
+        (User.is_active, "is_active_like=tr", "query_operator_unsupported"),
+        (User.is_active, "is_active_gte=true", "query_operator_unsupported"),
+        (Notification.acknowledged_at, "acknowledged_at_gte=soon", "query_value_invalid"),
+        (WebhookDelivery.response_status, "response_status=ok", "query_value_invalid"),
+    ],
+)
+def test_filter_values_that_do_not_fit_are_refused(column, query, code):
+    with pytest.raises(InvalidQuery) as refused:
+        apply_query(
+            select(column.class_),
+            column.class_,
+            parse_query(Request({"type": "http", "query_string": query.encode()})),
+            sortable=set(),
+            filterable={column.key},
+        )
+    assert refused.value.code == code
