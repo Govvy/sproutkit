@@ -308,6 +308,69 @@ async def test_retry_then_exhaustion(app):
         await session.close()
 
 
+async def test_delivery_interrupted_mid_request_is_retried(app, monkeypatch):
+    """A process that stops during the request must not strand the delivery.
+
+    A deploy cancels the dispatcher this way; a crash leaves the same row.
+    """
+    from datetime import timedelta
+
+    from src.core.dates import now_utc
+    from src.services import webhooks
+
+    workspace_id = str(uuid.uuid4())
+    sending = asyncio.Event()
+    sent = 0
+
+    async def hang(request: httpx.Request) -> httpx.Response:
+        sending.set()
+        await asyncio.Event().wait()
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        nonlocal sent
+        sent += 1
+        return httpx.Response(200)
+
+    session, service = await _service(app)
+    try:
+        await service.create_subscription(
+            workspace_id, url="https://example.com/hook", events=["member.joined"]
+        )
+        await fan_out_event(
+            session,
+            subject=Subjects.WORKSPACE_MEMBER_JOINED,
+            payload={"workspace_id": workspace_id},
+            event_id="interrupted",
+            correlation_id=None,
+            occurred_at="2026-01-01T00:00:00+00:00",
+        )
+    finally:
+        await session.close()
+
+    async def dispatch(handler) -> int:
+        async with (
+            SessionFactory() as own,
+            httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client,
+        ):
+            return await dispatch_due(own, service._secrets, client=client)
+
+    interrupted = asyncio.create_task(dispatch(hang))
+    await asyncio.wait_for(sending.wait(), timeout=5)
+    # While the request is in flight, no other replica may send it too.
+    assert await dispatch(accept) == 0
+    interrupted.cancel()
+    await asyncio.gather(interrupted, return_exceptions=True)
+
+    later = now_utc() + timedelta(hours=1)
+    monkeypatch.setattr(webhooks, "now_utc", lambda: later)
+    assert await dispatch(accept) == 1
+    assert sent == 1
+    async with SessionFactory() as own:
+        delivery = (await _deliveries(own, workspace_id))[0]
+    assert delivery.status == WebhookDeliveryStatus.SUCCESS
+    assert delivery.next_retry_at is None
+
+
 async def test_deliver_once_signs_envelope():
     from src.models.webhook import WebhookDelivery
 

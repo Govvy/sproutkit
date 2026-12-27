@@ -41,6 +41,10 @@ DELIVERY_HEADER = "X-Webhook-Delivery"
 TIMESTAMP_HEADER = "X-Webhook-Timestamp"
 
 DELIVERY_TIMEOUT_SECONDS = 10.0
+# How long a claimed delivery belongs to the replica sending it. If that process
+# stops before it records the outcome, the delivery becomes due again after this.
+# Well above any normal attempt, so a slow receiver does not get a second copy.
+CLAIM_LEASE_SECONDS = 300.0
 MAX_ATTEMPTS = 6
 # Backoff after attempt N (1-based): 1m, 5m, 30m, 2h, 12h. Attempt 6 is the
 # last; failing it exhausts the delivery instead of scheduling a retry.
@@ -441,7 +445,8 @@ async def dispatch_due(
     Returns the number of deliveries attempted. Each claim is a conditional
     update on (id, status, next_retry_at) so exactly one replica attempts a
     delivery; the attempt outcome (success / retry / exhausted) is written in
-    the same session before moving on.
+    the same session before moving on. The claim is a lease, not a removal from
+    the queue, so a delivery whose sender died is attempted again.
     """
     now = now_utc()
     stmt = (
@@ -465,7 +470,7 @@ async def dispatch_due(
                 WebhookDelivery.status == WebhookDeliveryStatus.PENDING,
                 WebhookDelivery.next_retry_at == claimed_at,
             )
-            .values(next_retry_at=None)
+            .values(next_retry_at=now_utc() + timedelta(seconds=CLAIM_LEASE_SECONDS))
         )
         if result.rowcount != 1:
             await session.rollback()
