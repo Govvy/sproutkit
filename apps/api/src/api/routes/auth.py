@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.deps import (
@@ -26,6 +26,7 @@ from src.core.security.tokens import OpaqueToken
 from src.db.session import get_db
 from src.email import factory as email_factory
 from src.email import templates
+from src.email.base import EmailMessage
 from src.models.workspace import User
 from src.schemas.api import (
     ChangePasswordRequest,
@@ -68,15 +69,28 @@ def _frontend_url(path: str, token: str) -> str:
     return f"{settings.frontend_url.rstrip('/')}{path}{token}"
 
 
-async def _send_verification(service: AuthService, user) -> None:
+async def _send_after_reply(message: EmailMessage) -> None:
+    """Background task for every email these routes send.
+
+    Waiting for the mail server would hold up the caller, and on
+    /forgot-password it would show which addresses have an account.
+    """
+    try:
+        await email_factory.send_email(message)
+    except Exception:
+        logger.exception("failed to send email to %s", message.to)
+
+
+async def _send_verification(service: AuthService, user, background: BackgroundTasks) -> None:
     """Best-effort verification email; fail-closed (row kept, failure logged)."""
     if getattr(user, "email_verified_at", None) is not None:
         return
     raw = await service.request_verification(user)
-    await email_factory.send_email(
+    background.add_task(
+        _send_after_reply,
         templates.email_verification(
             user.email, verify_url=_frontend_url("/verify-email?token=", raw)
-        )
+        ),
     )
 
 
@@ -154,6 +168,7 @@ async def register(
     body: RegisterRequest,
     request: Request,
     response: Response,
+    background: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     container=Depends(get_container),
 ) -> TokenResponse:
@@ -198,7 +213,7 @@ async def register(
     )
     user = await _join_single_workspace_best_effort(db, container, user)
     try:
-        await _send_verification(service, user)
+        await _send_verification(service, user, background)
     except Exception:
         logger.exception("failed to send verification email for user %s", user.id)
     # The send (or its attempt) is the metered event for the IP-wide mail
@@ -223,6 +238,7 @@ async def register(
 async def forgot_password(
     body: ForgotPasswordRequest,
     request: Request,
+    background: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     container=Depends(get_container),
 ) -> dict:
@@ -237,14 +253,12 @@ async def forgot_password(
         str(body.email), ip_address=_client_ip(request)
     )
     if raw is not None:
-        try:
-            await email_factory.send_email(
-                templates.password_reset(
-                    str(body.email), reset_url=_frontend_url("/reset-password?token=", raw)
-                )
-            )
-        except Exception:
-            logger.exception("failed to send password-reset email for %s", body.email)
+        background.add_task(
+            _send_after_reply,
+            templates.password_reset(
+                str(body.email), reset_url=_frontend_url("/reset-password?token=", raw)
+            ),
+        )
     # Every call spends one unit of the auth-limiter budget — known and
     # unknown addresses alike, so a 429 never reveals whether the email is
     # registered. Like resend-verification there is no success reset: the
@@ -290,6 +304,7 @@ async def verify_email(
 @router.post("/resend-verification", status_code=202)
 async def resend_verification(
     request: Request,
+    background: BackgroundTasks,
     # Key-reachable by design; rate-limited per (IP, email) — see #1289 and
     # `require_session_user`'s docstring.
     user=Depends(get_current_user),
@@ -305,7 +320,7 @@ async def resend_verification(
     service = AuthService(db, container.bus)
     fresh = await db.get(type(user), user.id)
     try:
-        await _send_verification(service, fresh or user)
+        await _send_verification(service, fresh or user, background)
     except Exception:
         logger.exception("failed to resend verification email for user %s", user.id)
     # Every send spends one unit of the auth-limiter budget, which the window

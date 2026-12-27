@@ -1001,8 +1001,7 @@ _DELIVERY_ALLOW_SEND_FILES = {
 _DELIVERY_ALLOW_SEND_FUNCTIONS = {
     # (rel path, enclosing function): the only non-delivery senders.
     ("workflows/__init__.py", "on_invitation_created"),  # invitation email, not a user notification
-    ("api/routes/auth.py", "_send_verification"),
-    ("api/routes/auth.py", "forgot_password"),
+    ("api/routes/auth.py", "_send_after_reply"),  # sign-up and password-reset emails
 }
 
 
