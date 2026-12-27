@@ -284,8 +284,6 @@ async def expire_invitation(invitation_id: str) -> None:
     calling test naming the row, and the row must still carry an expiry (the
     column is NOT NULL, so a NULL here means the fixture wrote something else).
     """
-    from datetime import timedelta
-
     from src.core.dates import now_utc
     from src.db.session import SessionFactory
     from src.models.core import Invitation
@@ -309,13 +307,13 @@ async def run_job_via_scheduler(
     Backdates the provisioned definition's `next_run_at` so a tick claims it as
     a missed occurrence, then waits for the durable worker to finish the run.
     Ticks the production `app.state.job_scheduler` built in `main.py`, so the
-    container -> scheduler wiring is under test too. Returns the run plus its
-    captured log messages.
+    container -> scheduler wiring is under test too, so it needs the `app`
+    fixture's lifespan to be open. Returns the run plus its captured log messages.
 
     A tick also runs housekeeping when due: `_last_housekeeping` starts at 0.0
     while being compared against `loop.time()`, so on a host up longer than
     HOUSEKEEPING_INTERVAL_SECONDS (1h) the first tick additionally runs
-    `fail_stale_runs` + `prune_history` across other jobs' run rows.
+    `fail_stale_runs` + `prune_history` across all jobs' run rows.
     """
     from sqlalchemy import select
 

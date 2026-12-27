@@ -7,12 +7,16 @@ import hashlib
 import hmac
 import json
 import uuid
+from datetime import timedelta
 
 import httpx
+from sqlalchemy import select
 
+from src.container import Container
+from src.core.dates import now_utc
 from src.db.session import SessionFactory
 from src.events.subjects import Subjects
-from src.models.webhook import WebhookDeliveryStatus
+from src.models.webhook import WebhookDelivery, WebhookDeliveryStatus
 from src.services.webhooks import (
     MAX_ATTEMPTS,
     WebhookService,
@@ -23,6 +27,7 @@ from src.services.webhooks import (
     sign_payload,
     verify_signature,
 )
+from tests.conftest import create_workspace, login, register_user, ws_headers
 
 
 def test_sign_verify_round_trip():
@@ -53,8 +58,6 @@ WS4 = str(uuid.uuid4())
 
 
 async def _service(app):
-    from src.container import Container
-
     assert isinstance(app.state.container, Container)
     store = app.state.container.secret_store
     session = SessionFactory()
@@ -62,10 +65,6 @@ async def _service(app):
 
 
 async def _deliveries(session, workspace_id):
-    from sqlalchemy import select
-
-    from src.models.webhook import WebhookDelivery
-
     rows = await session.execute(
         select(WebhookDelivery).where(WebhookDelivery.workspace_id == workspace_id)
     )
@@ -150,8 +149,6 @@ async def test_fan_out_carries_correlation_id_into_payload(app):
 
 
 async def test_transfer_produces_two_paired_role_changed_deliveries(app_client):
-    from tests.conftest import create_workspace, login, register_user, ws_headers
-
     await register_user(app_client, email="wh-owner@example.com")
     await register_user(app_client, email="wh-heir@example.com")
     owner = await login(app_client, email="wh-owner@example.com")
@@ -293,10 +290,6 @@ async def test_retry_then_exhaustion(app):
             for _ in range(MAX_ATTEMPTS):
                 delivery = (await _deliveries(session, WS3))[0]
                 # Fast-forward past the scheduled retry.
-                from datetime import timedelta
-
-                from src.core.dates import now_utc
-
                 delivery.next_retry_at = now_utc() - timedelta(seconds=1)
                 await session.commit()
                 await dispatch_due(session, service._secrets, client=client)
@@ -309,8 +302,6 @@ async def test_retry_then_exhaustion(app):
 
 
 async def test_deliver_once_signs_envelope():
-    from src.models.webhook import WebhookDelivery
-
     seen: dict = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -341,8 +332,6 @@ async def test_deliver_once_signs_envelope():
 
 
 async def test_api_permission_isolation(app_client):
-    from tests.conftest import create_workspace, login, register_user, ws_headers
-
     await register_user(app_client, email="wh1@example.com")
     tokens = await login(app_client, email="wh1@example.com")
     ws = await create_workspace(app_client, tokens, name="WH One")
@@ -383,8 +372,6 @@ async def test_api_permission_isolation(app_client):
 
 
 async def test_get_subscription_by_id(app_client):
-    from tests.conftest import create_workspace, login, register_user, ws_headers
-
     await register_user(app_client, email="whget1@example.com")
     tokens = await login(app_client, email="whget1@example.com")
     ws = await create_workspace(app_client, tokens, name="WH Get One")
@@ -448,8 +435,6 @@ async def test_get_subscription_by_id(app_client):
 
 
 async def test_private_url_rejected(app_client):
-    from tests.conftest import create_workspace, login, register_user, ws_headers
-
     await register_user(app_client, email="wh3@example.com")
     tokens = await login(app_client, email="wh3@example.com")
     ws = await create_workspace(app_client, tokens, name="WH Three")

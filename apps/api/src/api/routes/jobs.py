@@ -234,11 +234,11 @@ async def _require_run_access(
     """
     if run.workspace_id is None:
         require_deployment_admin(principal)
-        return
+        return  # a deployment admin, who is never charged key quota
     if principal.api_key is not None:
         api_key = principal.api_key
         if api_key.workspace_id != run.workspace_id:
-            require_deployment_admin(principal)
+            require_deployment_admin(principal)  # always denies: a key is never one
         if "*" in api_key.permissions or JOB_READ in api_key.permissions:
             await record_key_use(api_key, db, response)
             return
@@ -282,12 +282,12 @@ async def _require_job_access(
     required = JOB_UPDATE if need_edit else JOB_READ
     if definition.workspace_id is None:
         require_deployment_admin(principal)
-        return
+        return  # a deployment admin, who is never charged key quota
     # workspace-scoped job — check the workspace of the definition, not the header
     if principal.api_key is not None:
         api_key = principal.api_key
         if api_key.workspace_id != definition.workspace_id:
-            require_deployment_admin(principal)
+            require_deployment_admin(principal)  # always denies: a key is never one
         if "*" in api_key.permissions or required in api_key.permissions:
             await record_key_use(api_key, db, response)
             return

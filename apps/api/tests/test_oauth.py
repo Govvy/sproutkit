@@ -601,11 +601,11 @@ async def test_oauth_same_provider_new_subject_links_same_user(app_client, oauth
     assert await _user_count() == before
     async with SessionFactory() as s:
         user_id = (await s.execute(select(User.id).where(User.email == SSO_EMAIL))).scalar_one()
-    scoped = await _link_count("testidp", user_id)
-    assert scoped == 2
+    same_provider_count = await _link_count("testidp", user_id)
+    assert same_provider_count == 2
     # Total across providers catches a row another provider adds, which the
-    # scoped testidp count above cannot see.
-    assert await _link_count(None, user_id) == scoped
+    # testidp count above cannot see.
+    assert await _link_count(provider=None, user_id=user_id) == same_provider_count
 
 
 async def test_oauth_callback_survives_join_failure(app_client, oauth_on, monkeypatch):
@@ -867,7 +867,7 @@ async def test_oauth_callback_2fa_park_leaves_budget_unchanged(app_client, oauth
         account.email_verified_at = now_utc()
         await s.commit()
 
-    _mock_oauth(monkeypatch, email=SSO_EMAIL)
+    _mock_oauth(monkeypatch)
     first = await _bogus_callback(app_client)
     assert first.status_code == 302, first.text
 

@@ -1364,6 +1364,8 @@ class WorkspaceService:
         actor: User,
         ip_address: str | None = None,
     ) -> Role:
+        # New writes only: a name stored with padding before this rule keeps it, and
+        # a lookup by the trimmed name misses that role until it is renamed.
         name = name.strip()
         if not name:
             raise WorkspaceError("role name cannot be blank", code="role_name_blank")

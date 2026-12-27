@@ -1,4 +1,4 @@
-import asyncio  # noqa: E402
+import asyncio
 from datetime import timedelta
 
 import pytest

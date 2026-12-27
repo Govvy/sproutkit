@@ -474,8 +474,7 @@ class NotificationService:
         """Notifications for one user in one workspace, newest first.
 
         `workspace_id` is required so the scope cannot be widened by
-        omitting it, the same way `ApiKeyService` re-applies its owner
-        predicate instead of trusting the caller.
+        omitting it, as in `unread_count` and `acknowledge_all`.
         """
         stmt = select(Notification).where(
             Notification.user_id == user_id,
