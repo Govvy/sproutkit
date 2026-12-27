@@ -200,6 +200,19 @@ INFO level; individual keys are not logged. No live file can be removed in
 the normal scheduler path: each deletion re-checks its precondition against
 fresh state.
 
+**Give each installation its own storage.** An orphan is any object without a
+file record in this installation's database, whoever created it. The job looks
+at every object under `STORAGE_PREFIX`, or in the whole bucket or directory
+when the prefix is empty. If staging and production share a bucket without
+prefixes, each deletes the other's files on its next run. Use a separate bucket
+for each installation, or a separate prefix for every one of them: one
+installation without a prefix still sees all the others.
+
+The same applies after restoring an older database or starting with a new one:
+files it has no record of are orphans. The job can only be disabled in the
+running app, so start with a copy of the files or an empty bucket, and connect
+the real storage once the job is disabled.
+
 ## Backup / restore
 
 - **Managed Postgres** (`DATABASE_URL` set): use the provider's automated
