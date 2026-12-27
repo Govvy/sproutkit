@@ -172,16 +172,17 @@ workflows/*.py         subscribers orchestrated by a small WorkflowRegistry
     can be lost until that replica starts again.
   - Messages are kept for 7 days, acked or not. There is no count or size
     bound, so storage volume is the only other limit; operators size the
-    NATS volume for 7 days of event traffic. A handler that fails for longer
-    than 7 days loses the events that expire.
+    NATS volume for 7 days of event traffic. Events that no replica consumes
+    within 7 days expire.
   - Each handler is its own durable consumer, `st-<subject>--<handler name>`,
     **shared by name across replicas** (queue-group semantics). Several
     handlers on one subject each receive every event. A handler added to an
     existing stream receives only events published after it was added; on a
     stream created by the same start it receives everything from the start.
-  - Handlers ack after success / nack on failure (redelivery, bounded by
-    `max_deliver`). Publishes issued before the bus connects are buffered and
-    flushed on start.
+  - Handlers ack after success / nack on failure. A failed event is redelivered
+    after a growing wait, from 1 second to 5 minutes. After 10 attempts, about
+    19 minutes in all, it is not delivered to that handler again. Publishes
+    issued before the bus connects are buffered and flushed on start.
   - Durable subscriptions on transient subjects are rejected (a durable
     consumer there would never receive anything and would silently accumulate).
   - A work-queue stream left from an older build makes `start()` fail with a

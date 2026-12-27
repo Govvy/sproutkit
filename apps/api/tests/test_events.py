@@ -296,6 +296,38 @@ async def test_inprocess_failing_handler_does_not_affect_the_other():
     assert ok == [{"n": 1}, {"n": 2}]
 
 
+async def test_nats_failed_event_waits_longer_before_each_redelivery():
+    """The attempts must outlast a short database outage, not run out at once."""
+    from types import SimpleNamespace
+
+    from src.events.nats import MAX_DELIVER, NatsEventBus
+
+    delays: list[float] = []
+
+    class FakeMsg:
+        subject = "audit.entry.created"
+        data = b'{"metadata": {"subject": "audit.entry.created"}, "payload": {}}'
+
+        def __init__(self, attempt: int) -> None:
+            self.metadata = SimpleNamespace(num_delivered=attempt)
+
+        async def nak(self, delay: float | None = None) -> None:
+            delays.append(delay or 0)
+
+    async def handler(_payload, _metadata):
+        raise ConnectionError("database restarting")
+
+    callback = NatsEventBus("nats://unused:4222")._deliver_js(handler)
+    for attempt in range(1, MAX_DELIVER + 1):
+        await callback(FakeMsg(attempt))
+
+    # The server ignores the wait after the last attempt.
+    waits = delays[: MAX_DELIVER - 1]
+    assert waits[0] >= 1
+    assert waits == sorted(waits)
+    assert sum(waits) >= 10 * 60
+
+
 async def test_template_and_project_handler_on_workspaces_created_run_once(monkeypatch):
     from unittest.mock import AsyncMock
 

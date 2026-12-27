@@ -37,6 +37,10 @@ STREAM_SUBJECTS = [
     Subjects.NOTIFICATIONS_REQUESTED,
 ]
 MAX_DELIVER = 10
+# Wait before each redelivery of an event whose handler failed. Without a wait
+# the server redelivers at once and every attempt is spent within milliseconds.
+# Together about 19 minutes, enough for a database restart or failover.
+REDELIVERY_DELAYS_SECONDS = (1, 5, 15, 30, 60, 120, 300, 300, 300)
 ACK_WAIT_SECONDS = 30.0
 STREAM_MAX_AGE_SECONDS = 7 * 24 * 3600.0
 UPGRADING_REF = "docs/UPGRADING.md section 6"
@@ -93,8 +97,8 @@ class NatsEventBus(EventBus):
       consumer, so several handlers on one subject each receive every event.
       Events survive restarts, are delivered with acks, and load-balance across
       replicas (shared durable name = queue-group semantics). Messages are
-      acked after the handler completes, nacked on failure (bounded by
-      MAX_DELIVER).
+      acked after the handler completes, nacked on failure (redelivered after
+      REDELIVERY_DELAYS_SECONDS, bounded by MAX_DELIVER).
     - Fanout subscriptions (`fanout=True`) use core NATS: every replica
       receives the event, which is what realtime WebSocket push needs.
     - Transient publishes (see Subjects.TRANSIENT_SUBJECTS) go over core
@@ -354,7 +358,8 @@ class NatsEventBus(EventBus):
                 await msg.ack()
             except Exception:
                 logger.exception("handler failed for %s, nacking", msg.subject)
-                await msg.nak()
+                attempt = min(msg.metadata.num_delivered, len(REDELIVERY_DELAYS_SECONDS))
+                await msg.nak(delay=REDELIVERY_DELAYS_SECONDS[attempt - 1])
 
         return callback
 
