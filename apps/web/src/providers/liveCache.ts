@@ -261,6 +261,19 @@ export function invalidateUnreadCounts(): void {
 }
 
 /**
+ * Refetch everything the socket keeps up to date. The server does not replay
+ * what it pushed while the socket was down, and later frames would only hide
+ * the gap.
+ */
+export function refetchLiveData(): void {
+  void queryClient.invalidateQueries({
+    queryKey: [...DATA_ROOT],
+    predicate: (query: Query) =>
+      /"(conversations|notifications)["/]/.test(JSON.stringify(query.queryKey)),
+  });
+}
+
+/**
  * The user read a conversation: zero its unread badge locally and refresh the
  * aggregate counters (cheap SQL counts; they also account for the notification
  * pointers the backend acknowledges on read).
