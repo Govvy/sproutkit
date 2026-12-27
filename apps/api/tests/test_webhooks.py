@@ -489,3 +489,85 @@ async def test_redeliver_resets_failed(app):
         assert redelivered.next_retry_at is not None
     finally:
         await session.close()
+
+
+def _delivery(subscription_id: str, workspace_id: str = WS1):
+    from datetime import timedelta
+
+    from src.core.dates import now_utc
+    from src.models.webhook import WebhookDelivery
+
+    return WebhookDelivery(
+        id=str(uuid.uuid4()),
+        subscription_id=subscription_id,
+        workspace_id=workspace_id,
+        event_type="member.joined",
+        subject=Subjects.WORKSPACE_MEMBER_JOINED,
+        payload={},
+        next_retry_at=now_utc() - timedelta(seconds=1),
+    )
+
+
+async def test_slow_receiver_holds_up_only_its_own_deliveries(app):
+    calls = {"slow.example.com": 0, "fast.example.com": 0}
+    reached, release = asyncio.Event(), asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls[request.url.host] += 1
+        if request.url.host == "slow.example.com":
+            reached.set()
+            await release.wait()
+        return httpx.Response(200)
+
+    session, service = await _service(app)
+    try:
+        for workspace_id, host in ((WS1, "slow"), (WS2, "fast")):
+            sub, _secret = await service.create_subscription(
+                workspace_id, url=f"https://{host}.example.com/hook", events=["member.joined"]
+            )
+            session.add_all([_delivery(sub.id, workspace_id) for _ in range(2)])
+        await session.commit()
+
+        busy: set[str] = set()
+
+        async def dispatch() -> int:
+            async with SessionFactory() as own:
+                return await dispatch_due(own, service._secrets, client=client, busy=busy)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            slow = asyncio.create_task(dispatch())
+            await asyncio.wait_for(reached.wait(), timeout=5)
+            assert await asyncio.wait_for(dispatch(), timeout=5) == 2
+            assert calls == {"slow.example.com": 1, "fast.example.com": 2}
+            release.set()
+            assert await slow == 2
+        assert busy == set()
+    finally:
+        await session.close()
+
+
+async def test_deliver_once_limits_the_whole_attempt(monkeypatch):
+    monkeypatch.setattr("src.services.webhooks.DELIVERY_TIMEOUT_SECONDS", 0.1)
+
+    class Slow(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            while True:
+                await asyncio.sleep(0.01)
+                yield b"x"
+
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, stream=Slow()))
+    async with httpx.AsyncClient(transport=transport) as client:
+        result = await asyncio.wait_for(
+            deliver_once(_delivery(str(uuid.uuid4())), "https://example.com", None, client=client),
+            timeout=5,
+        )
+    assert result == (False, None, "no response within 0.1 seconds")
+
+
+async def test_deliver_once_error_can_be_stored():
+    transport = httpx.MockTransport(lambda _request: httpx.Response(500, content=b"a\x00b"))
+    async with httpx.AsyncClient(transport=transport) as client:
+        _ok, _status, error = await deliver_once(
+            _delivery(str(uuid.uuid4())), "https://example.com", None, client=client
+        )
+    assert error == "unexpected status 500: ab"
