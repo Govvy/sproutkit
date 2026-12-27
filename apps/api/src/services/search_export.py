@@ -432,25 +432,22 @@ class SearchExportService:
             .scalars()
             .all()
         )
-        conv_ids = [c.id for c in convs]
-        messages: list[Message] = []
-        truncated = False
-        if conv_ids:
-            messages = (
-                (
-                    await self._session.execute(
-                        select(Message)
-                        .where(Message.conversation_id.in_(conv_ids))
-                        .order_by(Message.created_at.asc())
-                        .limit(_EXPORT_MESSAGES_CAP + 1)
-                    )
+        # Joined rather than an id list: Postgres takes at most 32767 parameters.
+        messages = (
+            (
+                await self._session.execute(
+                    select(Message)
+                    .join(Conversation, Conversation.id == Message.conversation_id)
+                    .where(Conversation.workspace_id == workspace_id)
+                    .order_by(Message.created_at.asc())
+                    .limit(_EXPORT_MESSAGES_CAP + 1)
                 )
-                .scalars()
-                .all()
             )
-            if len(messages) > _EXPORT_MESSAGES_CAP:
-                messages = messages[:_EXPORT_MESSAGES_CAP]
-                truncated = True
+            .scalars()
+            .all()
+        )
+        truncated = len(messages) > _EXPORT_MESSAGES_CAP
+        messages = messages[:_EXPORT_MESSAGES_CAP]
         notifs = (
             (
                 await self._session.execute(
