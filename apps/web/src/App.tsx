@@ -312,9 +312,9 @@ export function App() {
               <Route key={r.path} path={toAbsolutePath(r.path)} element={r.element} />
             ))}
             {/* Unreachable guard: both splats score the same, so the "/" layout's nested
-                path="*" (declared first) wins and renders NotFoundPage — moving this route
-                above "/" would flip that. Authenticated's fallback sends a signed-out
-                visitor to /login. */}
+                path="*" (declared first) wins for any path no other route claims and
+                renders NotFoundPage — moving this route above "/" would flip that.
+                Authenticated's fallback sends a signed-out visitor to /login. */}
             <Route path="*" element={<Navigate to="/" replace />} />
           </Route>
           <Route
