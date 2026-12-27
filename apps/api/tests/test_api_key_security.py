@@ -766,8 +766,9 @@ async def test_key_reaches_only_its_creators_notifications(app_client):
     a key resolves to its creator's `User` and reaches nothing that creator
     could not reach with a session. That is a claim about reach, so it is
     asserted as one — which scopes the endpoint *offers* is a different
-    statement. Drop the `user_id` predicate from the notification queries and
-    this is what goes red."""
+    statement. Drop the `user_id` predicate from the list, ack or delete query
+    and this is what goes red; the bulk and preference routes are in
+    `test_key_bulk_and_preference_routes_stay_with_their_creator`."""
     client = app_client
     owner = await register_user(client, "notif-owner@example.com")
     ws = await create_workspace(client, owner)
@@ -822,6 +823,55 @@ async def test_key_reaches_only_its_creators_notifications(app_client):
     ]:
         resp = await client.request(method, url, json=body, headers=kh)
         assert resp.status_code == status, (method, url, resp.status_code, resp.text)
+
+
+async def test_key_bulk_and_preference_routes_stay_with_their_creator(app_client):
+    """The routes that take no id, so nothing but the `user_id` predicate
+    separates one member's rows from another's."""
+    client = app_client
+    owner = await register_user(client, "scope-owner@example.com")
+    ws = await create_workspace(client, owner)
+    owner_headers = ws_headers(owner, ws["id"])
+    alice = await _add_member(client, owner_headers, ws["id"], "alice@example.com", "editor")
+    bob = await _add_member(client, owner_headers, ws["id"], "bob@example.com", "editor")
+    bob_headers = ws_headers(bob, ws["id"])
+    key = await _create_key(
+        client,
+        ws_headers(alice, ws["id"]),
+        "alice-notifs",
+        ["notification:read", "notification:update"],
+    )
+    kh = _key_headers(key["key"], ws["id"])
+
+    async def ok(method, path, headers, **kwargs):
+        resp = await client.request(
+            method, f"/api/v1/notifications{path}", headers=headers, **kwargs
+        )
+        assert resp.status_code == 200, (method, path, resp.text)
+        return resp.json()
+
+    # Far more than the few notifications Alice's own membership produces, some
+    # of which the bus may still be writing.
+    mine = await _insert_notification(ws["id"], await _user_id(client, alice), "Alice's alert")
+    bob_id = await _user_id(client, bob)
+    theirs = {await _insert_notification(ws["id"], bob_id, "Bob's alert") for _ in range(20)}
+    assert 1 <= (await ok("get", "/unread-count", kh))["count"] < len(theirs)
+
+    # read-all acknowledges Alice's rows and leaves every one of Bob's unread.
+    assert (await ok("patch", "/read-all", kh))["acknowledged"] < len(theirs)
+    acknowledged = {n["id"]: n["acknowledged"] for n in await ok("get", "", kh)}
+    assert acknowledged[mine] is True
+    assert (await ok("get", "/unread-count", bob_headers))["count"] >= len(theirs)
+
+    # Preferences: Alice's key neither reads nor writes Bob's.
+    untouched = {"channels": {}, "digest_enabled": False}
+    bobs = {"channels": {"member_joined": "off"}, "digest_enabled": True}
+    alices = {"channels": {"member_joined": "email"}, "digest_enabled": False}
+    await ok("put", "/preferences", bob_headers, json=bobs)
+    assert await ok("get", "/preferences", kh) == untouched
+    assert await ok("put", "/preferences", kh, json=alices) == alices
+    assert await ok("get", "/preferences", bob_headers) == bobs
+    assert await ok("get", "/preferences", ws_headers(alice, ws["id"])) == alices
 
 
 # ------------------------------------------------- authentication hygiene

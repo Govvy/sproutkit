@@ -231,7 +231,6 @@ async def test_admin_demoting_themselves_reads_neutrally(app_client):
     assert await _wait_for(lambda: _count_eq(admin_me["id"], "member_role_changed", 1))
     row = await _latest_role_change(admin_me["id"])
     assert row.body == "Your role is now viewer."
-    assert admin_me["display_name"] not in row.body
 
 
 async def test_transfer_ownership_notifies_both_users(app_client):
@@ -282,10 +281,9 @@ async def test_transfer_ownership_notifies_both_users(app_client):
     # changed their own role.
     owner_row = await _latest_role_change(owner_me["id"])
     assert owner_row.body == "You transferred ownership. Your role is now admin."
-    assert owner_me["display_name"] not in owner_row.body
     # The heir was changed by someone else, so the name still shows.
     heir_row = await _latest_role_change(heir_me["id"])
-    assert heir_row.body.endswith("changed your role from admin to owner.")
+    assert heir_row.body == (f"{owner_me['display_name']} changed your role from admin to owner.")
     assert owner_me["display_name"] in heir_row.body
 
 
@@ -377,6 +375,10 @@ async def test_role_changed_body_never_names_an_unknown_role():
     # wordings and the null-to_role wording are locked together.
     assert await _emit(self_change=True, from_role="editor", to_role="viewer") == (
         "Your role is now viewer."
+    )
+    # A null from_role is a plain change too, not an ownership transfer.
+    assert await _emit(self_change=True, from_role=None, to_role="admin") == (
+        "Your role is now admin."
     )
     assert await _emit(
         self_change=True, reason="ownership_transfer", from_role="owner", to_role="admin"
