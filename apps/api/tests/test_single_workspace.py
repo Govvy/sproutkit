@@ -340,10 +340,11 @@ async def test_join_survives_missing_viewer_role(app_client, single_workspace_on
     async with SessionFactory() as session:
         await session.execute(delete(Role).where(Role.workspace_id == ws_id, Role.name == "viewer"))
         await session.commit()
-    # No 500: login succeeds and the newcomer still joins (fallback role).
+    # No 500: login succeeds and the newcomer still joins, on the next role in
+    # the fallback chain (viewer, editor, admin).
     tokens = await register_user(app_client, "second@example.com")
     me = await app_client.get("/api/v1/auth/me", headers=auth_headers(tokens))
-    assert [w["id"] for w in me.json()["workspaces"]] == [ws_id]
+    assert [(w["id"], w["role"]) for w in me.json()["workspaces"]] == [(ws_id, "editor")]
 
 
 async def _retire_system_roles(app_client, created_at: list) -> str:

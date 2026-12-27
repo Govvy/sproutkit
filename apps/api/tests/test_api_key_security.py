@@ -949,6 +949,7 @@ async def test_superuser_key_cannot_reach_superuser_routes(app_client):
     key_headers = _key_headers(key["key"], ws["id"])
     victim_id = await _user_id(client, await register_user(client, "victim@example.com"))
     runs = await _seed_runs(ws["id"])
+    global_definition = await _seed_definition(None)
 
     surfaces = [
         ("get", "/api/v1/admin/users"),
@@ -957,10 +958,12 @@ async def test_superuser_key_cannot_reach_superuser_routes(app_client):
         ("get", f"/api/v1/users/{victim_id}/export"),
         ("delete", f"/api/v1/users/{victim_id}"),
         # The same rule, reached through routes that resolve their own
-        # superuser check (`_require_run_access`) rather than through
-        # `require_superuser`.
+        # superuser check (`_require_run_access`, `_require_job_access`)
+        # rather than through `require_superuser`.
         ("get", f"/api/v1/jobs/runs/{runs['global']}"),
         ("get", f"/api/v1/jobs/runs/{runs['global']}/logs"),
+        ("get", f"/api/v1/jobs/{global_definition}"),
+        ("get", f"/api/v1/jobs/{global_definition}/runs"),
     ]
     for method, url in surfaces:
         resp = await client.request(method, url, headers=key_headers)
@@ -1212,58 +1215,54 @@ async def test_job_run_access_uses_the_keys_own_permissions(app_client):
     # to return without record_key_use. Each row names the permission its route
     # requires, so the key carries exactly that and no more — the second
     # request's refusal can then only be the quota's doing.
-    for method, url, key_name, required, charged_status, body, refused_body in [
-        ("get", f"/api/v1/jobs/runs/{runs['workspace']}", "quota-run", JOB_READ, 200, None, None),
-        (
-            "get",
-            f"/api/v1/jobs/runs/{runs['workspace']}/logs",
-            "quota-logs",
-            JOB_READ,
-            200,
-            None,
-            None,
-        ),
-        (
-            "get",
-            f"/api/v1/jobs/{runs['definition']}",
-            "quota-definition",
-            JOB_READ,
-            200,
-            None,
-            None,
-        ),
-        (
-            "get",
-            f"/api/v1/jobs/{runs['definition']}/runs",
-            "quota-runs",
-            JOB_READ,
-            200,
-            None,
-            None,
-        ),
-        (
-            "patch",
-            f"/api/v1/jobs/{runs['definition']}",
-            "quota-patch",
-            JOB_UPDATE,
-            200,
-            {"cron_schedule": "30 4 * * *"},
-            {"cron_schedule": "45 5 * * *"},
-        ),
-        (
-            "post",
-            f"/api/v1/jobs/{runs['definition']}/execute",
-            "quota-execute",
-            JOB_UPDATE,
-            201,
-            {},
-            {},
-        ),
+    definition_url = f"/api/v1/jobs/{runs['definition']}"
+    run_url = f"/api/v1/jobs/runs/{runs['workspace']}"
+    # One key per permission, uncapped, for the necessity half of each row.
+    only = {
+        permission: await _create_key(client, headers, f"only-{permission}", [permission])
+        for permission in (JOB_READ, JOB_UPDATE)
+    }
+    for row in [
+        {"method": "get", "url": "/api/v1/jobs", "required": JOB_READ},
+        {"method": "get", "url": run_url, "required": JOB_READ},
+        {"method": "get", "url": f"{run_url}/logs", "required": JOB_READ},
+        {"method": "get", "url": definition_url, "required": JOB_READ},
+        {"method": "get", "url": f"{definition_url}/runs", "required": JOB_READ},
+        {
+            "method": "patch",
+            "url": definition_url,
+            "required": JOB_UPDATE,
+            "body": {"cron_schedule": "30 4 * * *"},
+            "refused_body": {"cron_schedule": "45 5 * * *"},
+        },
+        {
+            "method": "post",
+            "url": f"{definition_url}/execute",
+            "required": JOB_UPDATE,
+            "status": 201,
+            "body": {},
+            "refused_body": {},
+        },
     ]:
-        capped = await _create_key(client, headers, key_name, [required], usage_quota=1)
+        method, url, required = row["method"], row["url"], row["required"]
+        body, refused_body = row.get("body"), row.get("refused_body")
+
+        # The other jobs permission does not open the route, so `required` is
+        # the one the route checks and not merely one that happens to be enough.
+        other_permission = JOB_UPDATE if required == JOB_READ else JOB_READ
+        denied = await client.request(
+            method,
+            url,
+            json=refused_body,
+            headers=_key_headers(only[other_permission]["key"], ws["id"]),
+        )
+        assert denied.status_code == 403, (method, url, denied.text)
+        assert denied.json()["detail"] == f"missing permission: {required}", (method, url)
+
+        capped = await _create_key(client, headers, f"{method} {url}", [required], usage_quota=1)
         capped_headers = _key_headers(capped["key"], ws["id"])
         first = await client.request(method, url, json=body, headers=capped_headers)
-        assert first.status_code == charged_status, (url, first.text)
+        assert first.status_code == row.get("status", 200), (method, url, first.text)
         assert first.headers["X-API-Key-Quota"] == "1", url
         assert first.headers["X-API-Key-Remaining"] == "0", url
         if url.endswith("/runs"):
@@ -1277,8 +1276,8 @@ async def test_job_run_access_uses_the_keys_own_permissions(app_client):
         assert second.status_code == 403, (url, second.text)
         assert "quota" in second.json()["detail"].lower(), url
         async with SessionFactory() as db:
-            row = await db.get(ApiKey, capped["id"])
-            assert row.usage_count == 1, (url, "a refused request must not spend a unit")
+            stored = await db.get(ApiKey, capped["id"])
+            assert stored.usage_count == 1, (url, "a refused request must not spend a unit")
 
     # The refused PATCH never reached the write: the definition still holds
     # the schedule the charged request set.
@@ -1529,7 +1528,8 @@ async def test_key_cannot_probe_definition_existence(app_client):
             ("get", f"/api/v1/jobs/{definition_id}/runs", None),
         ]:
             resp = await client.request(method, url, json=body, headers=kh)
-            answers.add((resp.status_code, resp.json().get("detail")))
+            is_json = resp.headers.get("content-type", "").startswith("application/json")
+            answers.add((resp.status_code, resp.json().get("detail") if is_json else resp.text))
             # A refusal carries no second signal: the quota headers and the
             # list route's X-Total-Count are set only on an authorizing branch.
             # These four asserts cannot fail today — Starlette builds a fresh
@@ -1580,6 +1580,7 @@ async def test_key_cannot_probe_definition_existence(app_client):
     assert missing_session.status_code == 404, missing_session.text
     global_session = await client.get(f"/api/v1/jobs/{global_id}", headers=auth_headers(owner))
     assert global_session.status_code == 403, global_session.text
+    assert global_session.json()["detail"] == "superuser access required", global_session.text
 
 
 async def test_permission_refusal_stays_distinct_from_the_deployment_admin_refusal(app_client):

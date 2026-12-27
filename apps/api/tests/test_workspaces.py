@@ -851,9 +851,14 @@ async def test_suspend_refuses_a_status_the_table_blocks():
                 return editor
             return None
 
+        async def commit(self):
+            raise AssertionError("suspend was refused: nothing may be committed")
+
     service = WorkspaceService(_StubSession())
-    with pytest.raises(WorkspaceConflict, match="cannot suspend a member in this state"):
+    with pytest.raises(WorkspaceConflict) as refused:
         await service.suspend_member("ws-1", "member-2", actor=actor)
+    # Exact: this string is the API's 409 body.
+    assert str(refused.value) == "cannot suspend a member in this state"
 
     # The refusal is not a write: the row keeps the status that was refused,
     # rather than being flipped to "suspended" or silently returned.

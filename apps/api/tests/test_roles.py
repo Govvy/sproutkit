@@ -582,6 +582,22 @@ async def test_create_role_accepts_a_name_padded_to_the_50_char_bound(app_client
     assert await _role_id(client, headers, name)
 
 
+async def test_create_role_rejects_a_padded_name_over_the_50_char_bound(app_client):
+    client = app_client
+    owner = await register_user(client, "cr-pad51@example.com")
+    ws = await create_workspace(client, owner)
+    resp = await client.post(
+        "/api/v1/roles",
+        json={"name": f"  {'x' * 51}  ", "permissions": []},
+        headers=ws_headers(owner, ws["id"]),
+    )
+    assert resp.status_code == 422, resp.text
+    # Pin the field: any other 422 would also satisfy a status-only assertion.
+    detail = resp.json()["detail"][0]
+    assert detail["loc"] == ["body", "name"]
+    assert detail["type"] == "string_too_long"
+
+
 async def test_permission_catalog_excludes_legacy_key_only_scope(app_client):
     # A stale role row holding a legacy key-only scope must not resurface it.
     # Read as an editor: the owner holds "*" and short-circuits the intersection.
