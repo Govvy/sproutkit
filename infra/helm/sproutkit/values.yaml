@@ -33,6 +33,10 @@ api:
   # AUTH_PASSWORD_ENABLED and OAUTH_AUTO_LINK_VERIFIED_EMAIL_ONLY have no
   # values field; supply a non-default value through the secret.
   oauthProviders: []
+  # Address or CIDR of the ingress controller, comma-separated. Until it is set,
+  # every visitor has the ingress's address, so they all share one sign-up limit
+  # and audit entries show the wrong address (docs/OPERATIONS.md).
+  forwardedAllowIps: ""
   readinessProbe:
     path: /api/v1/readyz
   livenessProbe:
@@ -47,8 +51,9 @@ web:
 existingSecret: ""
 secretKey: "change-me"
 fernetKeys: "change-me"
-databaseUrl: "postgresql+asyncpg://sproutkit:change-me@postgres:5432/sproutkit"
-natsUrl: "nats://nats:4222"
+# Empty: the postgres and nats instances that this chart deploys.
+databaseUrl: ""
+natsUrl: ""
 eventBusDriver: "nats"
 corsOrigins: "https://sproutkit.example.com"
 frontendUrl: "https://sproutkit.example.com"
