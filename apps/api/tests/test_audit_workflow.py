@@ -560,6 +560,21 @@ def test_nginx_locations_forward_the_trusted_proto_variable():
         )
 
 
+def test_nginx_index_is_revalidated_and_hashed_assets_are_not_a_fallback():
+    """Without a cache rule a browser may reuse the old index.html for days
+    after a deploy, and that page asks for a script that no longer exists.
+    """
+    text = NGINX_CONF.read_text()
+    spa = re.search(r"location / \{(.*?)\n    \}", text, re.S)
+    assets = re.search(r"location /assets/ \{(.*?)\n    \}", text, re.S)
+    assert spa and assets
+    assert "expires -1;" in spa.group(1)
+    assert "expires 1y;" in assets.group(1)
+    assert "try_files $uri =404;" in assets.group(1)
+    # An add_header here would drop the server-level X-Robots-Tag.
+    assert "add_header" not in spa.group(1) + assets.group(1)
+
+
 def test_nginx_trusted_proxy_set_is_not_everyone():
     """The geo set defaults to untrusted, trusts no default route, and still
     covers the subnet compose pins nginx to."""
