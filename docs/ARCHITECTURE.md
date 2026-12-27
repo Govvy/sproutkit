@@ -84,9 +84,10 @@ User ──< WorkspaceMember >── Workspace (slug, name)
   - `admin` — manage members, roles, invitations, jobs
   - `editor` — read, manage API keys
   - `viewer` — read-only
-- Role names are stripped on write (`POST /roles`, `PATCH /roles/{id}`) and
-  compared exactly on read, so a row written before the strip existed can hold
-  a padded name that no lookup (auto-join, name-based role lookups) matches.
+- Role names are stripped on write (`POST /roles`, `PATCH /roles/{id}`).
+  Lookups by name fold case but not padding, so a row written before the strip
+  existed can hold a padded name that no lookup (auto-join, name-based role
+  lookups) matches.
   Remediation: rename the row with `PATCH /roles/{id}` — the payload name is
   stripped and the row's own id is excluded from the duplicate check, so
   resubmitting the row's padded name rewrites it stripped. A row named `Owner`
@@ -123,12 +124,14 @@ use a short negative-cache on `(sid -> revoked)` with TTL, not a redesign.
 Pre-deploy access tokens without `sid` are grandfathered (valid until
 expiry, ≤15 min residual window).
 
-Upgrading from a release without the quota window: migration `0019` seeds
-`usage_window_count` from the lifetime `usage_count` and `usage_window_start`
-from the start of the current month, so a key that had already exhausted its
-old lifetime quota stays rejected until the next month boundary.
-From that boundary on every key gets a fresh monthly budget, so a key that had
-*not* exhausted its old lifetime cap is now renewable rather than one-shot.
+Upgrading from a release without the quota window: for keys that have a
+`usage_quota`, migration `0019` seeds `usage_window_count` from the lifetime
+`usage_count` and `usage_window_start` from the start of the current month, so a
+key that had already exhausted its old lifetime quota stays rejected until the
+next month boundary. From that boundary on every key gets a fresh monthly
+budget, so a key that had *not* exhausted its old lifetime cap is now renewable
+rather than one-shot. A key without a quota keeps an empty window, which opens
+on its first use.
 
 ## 6. Events & pub/sub
 
