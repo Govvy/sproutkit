@@ -46,7 +46,7 @@ async def test_per_message_from_addr_overrides_default(monkeypatch):
         def ehlo(self):
             pass
 
-        def starttls(self):
+        def starttls(self, *, context=None):
             pass
 
         def sendmail(self, sender, recipients, raw):
@@ -135,8 +135,8 @@ async def test_smtp_driver_sends_mime_with_tls_and_login(monkeypatch):
         def ehlo(self):
             pass
 
-        def starttls(self):
-            calls["tls"] = True
+        def starttls(self, *, context=None):
+            calls["tls"] = context
 
         def login(self, user, password):
             calls["login"] = (user, password)
@@ -145,6 +145,7 @@ async def test_smtp_driver_sends_mime_with_tls_and_login(monkeypatch):
             calls["sent"] = (sender, recipients, raw)
 
     import smtplib
+    import ssl
 
     monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
     sender = SmtpEmailSender(
@@ -159,7 +160,9 @@ async def test_smtp_driver_sends_mime_with_tls_and_login(monkeypatch):
     )
     await sender.send(_msg())
     assert (calls["host"], calls["port"]) == ("mail.example.com", 587)
-    assert calls["tls"] is True
+    # The server must prove who it is before it gets the password or the message.
+    assert calls["tls"].verify_mode == ssl.CERT_REQUIRED
+    assert calls["tls"].check_hostname is True
     assert calls["login"] == ("user", "pass")
     from_addr, recipients, raw = calls["sent"]
     assert from_addr == "noreply@example.com"
@@ -210,8 +213,8 @@ async def test_smtp_driver_skips_tls_and_login_without_creds(monkeypatch):
         def ehlo(self):
             pass
 
-        def starttls(self):
-            calls["tls"] = True
+        def starttls(self, *, context=None):
+            calls["tls"] = context
 
         def login(self, user, password):
             calls["login"] = True
@@ -249,7 +252,7 @@ async def test_smtp_driver_skips_login_with_half_set_creds(monkeypatch, caplog):
         def ehlo(self):
             pass
 
-        def starttls(self):
+        def starttls(self, *, context=None):
             pass
 
         def login(self, user, password):
