@@ -146,6 +146,9 @@ async def _discard_db_file() -> None:
 async def _fresh_db() -> None:
     """Hand the test a database no other connection can be looking at.
 
+    `_clean_db` runs this before every test, and `test_db_isolation.py` calls it
+    mid-test, so a step added to the reset belongs here to reach both.
+
     # ponytail: unlink rather than drop_all, so a background bus worker or job
     # task still draining at the end of a test keeps its lock and its stale
     # read snapshot on an inode nobody else can open. Ceiling: POSIX-only (a

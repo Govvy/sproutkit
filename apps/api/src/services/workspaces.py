@@ -1227,10 +1227,11 @@ class WorkspaceService:
         the query plan.
 
         Raises when the workspace has no non-owner role at all: there is
-        nothing to join with, and the caller skips the join rather than
-        granting owner. An owner-only workspace and one holding only a legacy
-        owner-cased row both reach that, since is_owner_role_name drops those
-        from the candidates."""
+        nothing to join with, and granting owner is not an option. Nothing here
+        skips the join; `_join_single_workspace_best_effort` in
+        `api/routes/auth.py` does, by logging the error and carrying on. An
+        owner-only workspace and one holding only a legacy owner-cased row both
+        reach that, since is_owner_role_name drops those from the candidates."""
         from src.settings import settings
 
         # `_ROLE_PICK_ORDER` so an indistinguishable pair resolves to the same

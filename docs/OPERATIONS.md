@@ -24,7 +24,11 @@ rows, audit log entries, webhook deliveries) is correct as long as that flag
 names your proxy. `infra/docker/docker-compose.prod.yml` pins the compose
 network to `172.30.0.0/24` and defaults `FORWARDED_ALLOW_IPS` to that subnet —
 the api service publishes no ports, so nginx is its only peer — and
-`infra/docker/.env` overrides it.
+`infra/docker/.env` overrides it. The test that keeps this trust list narrow
+reads the compose default only, so an override is yours to check. If Docker
+reports that the subnet overlaps an existing network, change the subnet and the
+`FORWARDED_ALLOW_IPS` default in that file together; the same test fails if
+only one of them moves.
 
 Keep the list narrow: `'*'` is a wildcard only as the whole value (`'*, 127.0.0.1'`
 trusts nothing beyond loopback), and under it uvicorn takes the leftmost
@@ -54,8 +58,8 @@ signups site-wide share one register window, so one abuser behind that
 shared address blocks every new user from registering until it drains.
 
 Only `X-Forwarded-For` is honoured. `X-Real-IP` and `CF-Connecting-IP` are read
-by neither uvicorn nor this code, so a proxy configured to send only
-`X-Real-IP` records the proxy's address.
+by neither uvicorn nor this code, and nor is RFC 7239 `Forwarded`, so a proxy
+configured to send only one of those records the proxy's address.
 
 ## Client scheme attribution
 
@@ -169,7 +173,8 @@ Settings (env vars, days; `0` disables that cutoff):
 | `STORAGE_ABANDONED_UPLOAD_RETENTION_HOURS` | 24 | pending uploads older than this many hours (`storage.cleanup`; 0 disables that category) |
 
 The `system.retention_cleanup` builtin job (global, daily 04:00 UTC, enabled
-by default) enforces the day-based cutoffs. Audit rows are append-only and
+by default) enforces the day-based cutoffs above, except
+`API_KEY_RETENTION_DAYS`. Audit rows are append-only and
 kept forever unless the operator explicitly opts into deletion by setting a
 non-zero `AUDIT_LOG_RETENTION_DAYS` — this breaks the ARCHITECTURE.md
 "never updated or deleted" guarantee, so only enable it where a data-
@@ -183,7 +188,7 @@ hard-deletes every key whose `revoked_at` is past the cutoff. That
 hard-delete has no workspace filter, so one run removes rows in every
 workspace of every tenant. The clock runs from `revoked_at`, not from
 `expires_at`: a key revoked by a user starts the window then, and a key
-expired by the job starts when the job revoked it, so nothing is deleted
+expired by the job starts when the job revoked it, so nothing is hard-deleted
 on the day it expires. Each revocation publishes an `apikeys.revoked` event
 and an `apikey.revoked` audit entry with `reason: "expired"` and no actor.
 

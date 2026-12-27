@@ -302,8 +302,8 @@ def build_workflows(
         logger.error("invitation email failed for %s (invitation %s)", email, invitation_id)
         if not invitation_id:
             return
-        # Published after the send, so a failing publish nacks the message and
-        # the invite email is delivered again.
+        # Published after the send: on NATS a failing publish nacks the message,
+        # which retries the send; the in-process bus logs it and moves on.
         await publish_audit(
             bus,
             correlation_id=metadata.correlation_id,

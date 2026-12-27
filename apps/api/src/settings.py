@@ -198,10 +198,10 @@ class Settings(BaseSettings):
     # or blank name falls through viewer -> editor -> admin -> an arbitrary
     # remaining non-owner role; a workspace with no non-owner role grants no
     # membership. The name only picks the role a new member gets: changing an
-    # existing member's role, suspending one and reactivating one check the
-    # role name ("owner"/"admin", any case) and transferring ownership checks
-    # "owner", so a custom role here cannot do any of them however open its
-    # permission list is (src/services/workspaces.py).
+    # existing member's role, suspending or reactivating one, and re-sending or
+    # revoking an invitation check the role name ("owner"/"admin", any case) and
+    # transferring ownership checks "owner", so a custom role here cannot do any
+    # of them however open its permission list is (src/services/workspaces.py).
     single_workspace_default_role: str = "viewer"
 
     # Scheduled jobs
