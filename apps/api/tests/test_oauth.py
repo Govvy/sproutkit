@@ -689,7 +689,7 @@ async def test_oauth_2fa_user_is_joined(app_client, oauth_on, monkeypatch):
         account.email_verified_at = now_utc()
         await s.commit()
 
-    _mock_oauth(monkeypatch, email=SSO_EMAIL)
+    _mock_oauth(monkeypatch)
     _, resp = await _callback(app_client, monkeypatch)
     assert resp.status_code == 302, resp.text
     _assert_oauth_state_cleared(resp)
