@@ -560,6 +560,30 @@ def test_nginx_locations_forward_the_trusted_proto_variable():
         )
 
 
+def test_prod_compose_passes_settings_and_keeps_uploads():
+    """Settings in .env reach the API, and uploads outlive its container."""
+    api = yaml.safe_load(COMPOSE.read_text())["services"]["api"]
+    assert api["env_file"] == [{"path": ".env", "required": False}]
+    mounts = [volume.split(":")[1] for volume in api["volumes"]]
+    assert api["environment"]["STORAGE_DIR"] in mounts
+
+
+def test_proxies_let_the_largest_upload_through():
+    """A proxy limit below the route's own answers 413 before the API sees it."""
+    from src.main import MULTIPART_OVERHEAD_ALLOWANCE_BYTES
+    from src.services.stored_files import GENERIC_UPLOAD_MAX_BYTES
+
+    needed = GENERIC_UPLOAD_MAX_BYTES + MULTIPART_OVERHEAD_ALLOWANCE_BYTES
+    ingress = COMPOSE.parents[1] / "helm/sproutkit/templates/ingress.yaml"
+    for path, pattern in (
+        (NGINX_CONF, r"client_max_body_size (\d+)m;"),
+        (ingress, r'proxy-body-size: "(\d+)m"'),
+    ):
+        match = re.search(pattern, path.read_text())
+        assert match, f"no body size limit in {path.name}"
+        assert int(match.group(1)) * 1024 * 1024 >= needed, path.name
+
+
 def test_nginx_trusted_proxy_set_is_not_everyone():
     """The geo set defaults to untrusted, trusts no default route, and still
     covers the subnet compose pins nginx to."""

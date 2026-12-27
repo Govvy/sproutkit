@@ -53,6 +53,12 @@ services:
       context: ../..
       dockerfile: infra/docker/Dockerfile.api
     restart: unless-stopped
+    # Any API setting (mail, OAuth, S3 storage, ...) can go in .env. Compose reads
+    # that file only to fill in ${...} here, so the API needs it passed on. The
+    # values under `environment` win over it.
+    env_file:
+      - path: .env
+        required: false
     environment:
       ENVIRONMENT: production
       DEBUG: "false"
@@ -66,6 +72,10 @@ services:
       # relevant for split-origin deployments; same-origin proxying needs none.
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:8080}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080}
+      # Uploaded files, unless STORAGE_DRIVER=s3.
+      STORAGE_DIR: /data/storage
+    volumes:
+      - sproutkit_storage:/data/storage
     depends_on:
       postgres:
         condition: service_healthy
@@ -94,6 +104,7 @@ services:
 volumes:
   sproutkit_pg:
   sproutkit_nats:
+  sproutkit_storage:
 
 # Pinned so FORWARDED_ALLOW_IPS can name the api's peer exactly instead of
 # guessing whichever /24 Docker hands out next.
