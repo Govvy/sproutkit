@@ -55,6 +55,7 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    settings.check_published_secrets()
     # An emails_url the origin guard refuses can never sign in, so report it at
     # boot. Logged, not raised: SSO is optional per provider, and one bad entry
     # must not keep the API down for everyone else. The check reads the config
