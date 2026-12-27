@@ -233,6 +233,8 @@ async def test_workspace_families_carry_an_offset(app_client):
     await _joined_member(client, owner, ws, "new@example.com")  # an accepted invitation
     me = (await client.get("/api/v1/auth/me", headers=auth_headers(owner))).json()
     await _seed_acknowledged_notification_and_revoked_key(me["id"], ws["id"])
+    # Written by the bus, so it can land after the request that caused it returns.
+    await wait_for_audit_action(ws["id"], "workspace.created")
 
     for url, expected in {
         "/api/v1/workspaces": {"created_at", "joined_at"},
