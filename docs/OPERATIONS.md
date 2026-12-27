@@ -202,19 +202,42 @@ fresh state.
 
 ## Backup / restore
 
-- **Managed Postgres** (`DATABASE_URL` set): use the provider's automated
-  backups (e.g. RDS snapshots with point-in-time recovery). For ad-hoc dumps:
-  `pg_dump "$DATABASE_URL" > backup.sql`, restore with `psql "$DATABASE_URL"
-  < backup.sql`.
+A full backup has three parts: the database, the uploaded files and the
+encryption keys.
+
+- **Postgres** (`DATABASE_URL` set): with a managed database, use the
+  provider's automated backups (e.g. RDS snapshots with point-in-time
+  recovery). For ad-hoc dumps, remove `+asyncpg` from the address first,
+  because `pg_dump` and `psql` do not accept it. Use a `pg_dump` that is at
+  least as new as the server, and restore into an empty database:
+
+  ```bash
+  DB_URL=$(printf '%s' "$DATABASE_URL" | sed 's/+asyncpg//')
+  pg_dump --no-owner "$DB_URL" > backup.sql
+  psql -v ON_ERROR_STOP=1 --single-transaction "$DB_URL" < backup.sql
+  ```
+
 - **Embedded Postgres** (default dev, data dir from `src/db/embedded.py`):
-  stop the API first (the server owns the data dir), then either `pg_dump -h
-  <socket> backup.sql` or copy the whole data directory. Restore by
-  replaying the dump or putting the directory back before restart.
+  stop the API (the server owns the data dir), then copy the whole data
+  directory. Restore by putting the directory back before restart.
+- **Uploaded files**: back up the bucket (`STORAGE_DRIVER=s3`) or the
+  directory (`STORAGE_DIR`, by default `~/.local/share/sproutkit/storage` of
+  the user that runs the API) together with the database. **Restore the files
+  before starting the API**: the daily `storage.cleanup` job deletes the record
+  of every file it cannot find, and every file that has no record.
 - **SQLite dev DB** (`USE_SQLITE=1`, `apps/api/dev.db`): stop the API, then
   `cp dev.db dev.db.bak`. Restore by copying back.
 - Secrets at rest are Fernet-encrypted: keep `FERNET_KEYS` (and the
   `SECRET_ENCRYPT_VERSION` pointer) with the backup or restored rows cannot
   be decrypted.
+
+### Uploads with more than one API server
+
+With `STORAGE_DRIVER=local`, each API server sees only its own disk. If they do
+not share that directory, files uploaded to one are missing on the others, and
+`storage.cleanup` deletes their records. The Helm chart runs two API pods
+without a shared or persistent disk, so set `STORAGE_DRIVER=s3` and the
+`STORAGE_S3_*` settings there, through `existingSecret`.
 
 ## Release candidate click-through
 
