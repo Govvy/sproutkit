@@ -499,7 +499,6 @@ async def change_password(
     except AuthError as exc:
         get_auth_limiter().fail(key)
         raise api_error(status.HTTP_400_BAD_REQUEST, exc) from None
-    get_auth_limiter().reset(key)
     if user.totp_enabled:
         if not body.code:
             raise ApiError(
@@ -514,9 +513,11 @@ async def change_password(
         except TwoFactorError as exc:
             raise api_error(status.HTTP_400_BAD_REQUEST, exc) from None
         if not ok:
+            get_auth_limiter().fail(key)
             raise ApiError(
                 status.HTTP_400_BAD_REQUEST, "invalid code", code="two_factor_code_invalid"
             )
+    get_auth_limiter().reset(key)
     fresh = await db.get(type(user), user.id)
     await service.change_password(fresh or user, body.new_password, ip_address=_client_ip(request))
 
@@ -568,6 +569,7 @@ async def set_password(
         except TwoFactorError as exc:
             raise api_error(status.HTTP_400_BAD_REQUEST, exc) from None
         if not ok:
+            get_auth_limiter().fail(key)
             raise ApiError(
                 status.HTTP_400_BAD_REQUEST, "invalid code", code="two_factor_code_invalid"
             )

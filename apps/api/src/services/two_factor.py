@@ -77,7 +77,7 @@ class TwoFactorService:
     async def confirm_setup(self, user: User, *, setup_token: str, code: str) -> list[str]:
         """Verify the setup code, enable 2FA, return plaintext backup codes (once)."""
         _prune(_pending_setups, now_utc())
-        pending = _pending_setups.pop(setup_token, None)
+        pending = _pending_setups.get(setup_token)
         if pending is None or pending[0] != user.id:
             raise TwoFactorError(
                 "setup session expired or invalid", code="two_factor_setup_invalid"
@@ -85,7 +85,9 @@ class TwoFactorService:
         secret = secret_from_base32(pending[1])
         counter = verify(secret, code)
         if counter is None:
+            # The setup stays valid: the page still shows the QR code it belongs to.
             raise TwoFactorError("invalid code", code="two_factor_code_invalid")
+        del _pending_setups[setup_token]
         codes = generate_backup_codes()
         cred = await self.get_credential(user.id)
         if cred is None:
