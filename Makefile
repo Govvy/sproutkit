@@ -200,7 +200,7 @@ api-test:
 	cd apps/api && uv run --extra dev pytest
 
 api-lint:
-	cd apps/api && uv run --extra dev ruff check . && uv run --extra dev ruff format --check .
+	cd apps/api && uv run --extra dev ruff check . ../../scripts/dev.py && uv run --extra dev ruff format --check . ../../scripts/dev.py
 
 web-install:
 	cd apps/web && npm install
