@@ -149,6 +149,34 @@ async def test_fan_out_carries_correlation_id_into_payload(app):
         await session.close()
 
 
+async def test_redelivered_event_is_fanned_out_once(app):
+    """The bus redelivers an event whose handler failed after the fan-out."""
+    workspace_id = str(uuid.uuid4())
+    session, service = await _service(app)
+
+    async def fan_out(event_id: str) -> int:
+        return await fan_out_event(
+            session,
+            subject=Subjects.WORKSPACE_MEMBER_JOINED,
+            payload={"workspace_id": workspace_id},
+            event_id=event_id,
+            correlation_id=None,
+            occurred_at="2026-01-01T00:00:00+00:00",
+        )
+
+    try:
+        for path in ("one", "two"):
+            await service.create_subscription(
+                workspace_id, url=f"https://example.com/{path}", events=["member.joined"]
+            )
+        assert await fan_out("first") == 2
+        assert await fan_out("first") == 0
+        assert await fan_out("second") == 2
+        assert len(await _deliveries(session, workspace_id)) == 4
+    finally:
+        await session.close()
+
+
 async def test_transfer_produces_two_paired_role_changed_deliveries(app_client):
     from tests.conftest import create_workspace, login, register_user, ws_headers
 

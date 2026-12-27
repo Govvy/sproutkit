@@ -350,11 +350,26 @@ async def fan_out_event(
         .scalars()
         .all()
     )
+    if not rows:
+        return 0
+    # The bus redelivers an event whose handler failed after this fan-out.
+    already_queued = set(
+        (
+            await session.execute(
+                select(WebhookDelivery.subscription_id).where(
+                    WebhookDelivery.workspace_id == workspace_id,
+                    WebhookDelivery.event_id == event_id,
+                )
+            )
+        ).scalars()
+    )
     # The bus defaults uncorrelated publishes to "", which normalizes to
     # NULL on the row and in the body (not an empty-string field).
     correlation_id = correlation_id or None
     count = 0
     for sub in rows:
+        if sub.id in already_queued:
+            continue
         if sub.events and event_type not in (sub.events or []):
             continue
         session.add(
