@@ -652,8 +652,9 @@ async def _gone_user_is_gone(app_client, monkeypatch, entry: str):
     assert "access_token" not in resp.json()
     if entry == "login":
         # Login charges both budgets (per-IP key plus account:<email> key),
-        # so one 401 records two checks and two fails.
-        assert [op for op, _ in calls] == ["check", "check", "fail", "fail"], calls
+        # and checks both before and after the password check, so one 401
+        # records four checks and two fails.
+        assert [op for op, _ in calls] == ["check"] * 4 + ["fail"] * 2, calls
     elif entry == "refresh":
         # Refresh charges its single key on this 401 instead of resetting.
         # /register meters on its own per-IP limiter, not this one (#1343).

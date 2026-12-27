@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Literal
@@ -91,6 +92,8 @@ class AuthService:
         email = email.lower()
         if not settings.auth_allow_registration:
             raise AuthError("registration is disabled", code="registration_disabled")
+        # Before the lookup, so little time passes between it and the insert.
+        password_hash = await PasswordHasher.hash_async(password) if password else None
         if await self.get_by_email(email):
             raise AuthError("an account with this email already exists", code="email_taken")
         # Derive names — prefer explicit first/last, fallback to splitting display_name
@@ -107,7 +110,7 @@ class AuthService:
         )
         user = User(
             email=email,
-            password_hash=PasswordHasher.hash(password) if password else None,
+            password_hash=password_hash,
             display_name=display,
             is_superuser=self._is_superadmin_email(email),
         )
@@ -406,14 +409,27 @@ class AuthService:
     # ------------------------------------------------------------------ auth
 
     async def login_password(
-        self, email: str, password: str, *, ip_address: str | None = None
+        self,
+        email: str,
+        password: str,
+        *,
+        ip_address: str | None = None,
+        check_limit: Callable[[], None] | None = None,
     ) -> User:
+        """Check the credentials.
+
+        `check_limit` runs once more after the password check, whatever its
+        outcome, so attempts made at the same time cannot exceed the budget.
+        """
         if not settings.auth_password_enabled:
             raise AuthError("password login is disabled", code="password_login_disabled")
         user = await self.get_by_email(email)
         if user is None or user.password_hash is None:
             raise AuthError("invalid credentials", code="credentials_invalid")
-        if not PasswordHasher.verify(password, user.password_hash):
+        valid = await PasswordHasher.verify_async(password, user.password_hash)
+        if check_limit is not None:
+            check_limit()
+        if not valid:
             raise AuthError("invalid credentials", code="credentials_invalid")
         if not user.is_active:
             raise AuthError("account is disabled", code="account_inactive")
@@ -740,7 +756,7 @@ class AuthService:
         user = await self._session.get(User, row.user_id)
         if user is None or not user.is_active:
             raise AuthError("account is disabled", code="account_inactive")
-        user.password_hash = PasswordHasher.hash(new_password)
+        user.password_hash = await PasswordHasher.hash_async(new_password)
         await self._session.execute(
             update(RefreshToken)
             .where(
@@ -776,7 +792,7 @@ class AuthService:
         Unlike revoke_other_sessions the current session dies too — the
         caller must force a re-login. Same write pair reset_password does;
         hash -> revoke-all -> commit -> audit order is load-bearing."""
-        user.password_hash = PasswordHasher.hash(new_password)
+        user.password_hash = await PasswordHasher.hash_async(new_password)
         await self._session.execute(
             update(RefreshToken)
             .where(

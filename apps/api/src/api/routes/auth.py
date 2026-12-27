@@ -328,10 +328,14 @@ async def login(
     key = _limit_key(request, body.email)
     account_key = _account_limit_key(body.email)
     limiter = get_auth_limiter()
-    limiter.check(key)
-    # Distributed guessing: one inbox attacked from many addresses is still
-    # one account, so it shares one budget on top of the per-IP one.
-    limiter.check(account_key)
+
+    def check_limit() -> None:
+        limiter.check(key)
+        # Distributed guessing: one inbox attacked from many addresses is still
+        # one account, so it shares one budget on top of the per-IP one.
+        limiter.check(account_key)
+
+    check_limit()
     if not settings.auth_password_enabled:
         raise ApiError(
             status.HTTP_403_FORBIDDEN, "password login is disabled", code="password_login_disabled"
@@ -339,7 +343,10 @@ async def login(
     service = AuthService(db, container.bus)
     try:
         user = await service.login_password(
-            body.email, body.password, ip_address=_client_ip(request)
+            body.email,
+            body.password,
+            ip_address=_client_ip(request),
+            check_limit=check_limit,
         )
     except AuthError as exc:
         limiter.fail(key)
@@ -494,7 +501,10 @@ async def change_password(
     service = AuthService(db, container.bus)
     try:
         await service.login_password(
-            user.email, body.current_password, ip_address=_client_ip(request)
+            user.email,
+            body.current_password,
+            ip_address=_client_ip(request),
+            check_limit=lambda: get_auth_limiter().check(key),
         )
     except AuthError as exc:
         get_auth_limiter().fail(key)
@@ -630,7 +640,10 @@ async def totp_disable(
     get_auth_limiter().check(key)
     try:
         await AuthService(db, container.bus).login_password(
-            user.email, body.password, ip_address=_client_ip(request)
+            user.email,
+            body.password,
+            ip_address=_client_ip(request),
+            check_limit=lambda: get_auth_limiter().check(key),
         )
     except AuthError as exc:
         get_auth_limiter().fail(key)
@@ -651,7 +664,10 @@ async def totp_backup_codes(
     get_auth_limiter().check(key)
     try:
         await AuthService(db, container.bus).login_password(
-            user.email, body.password, ip_address=_client_ip(request)
+            user.email,
+            body.password,
+            ip_address=_client_ip(request),
+            check_limit=lambda: get_auth_limiter().check(key),
         )
     except AuthError as exc:
         get_auth_limiter().fail(key)
