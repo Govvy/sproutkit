@@ -77,9 +77,12 @@ const manager = actor(["member:read", "member:create", "member:update"]);
 // query behind the picker is ungated.
 const inviteFormActor = actor(["member:read", "member:create"]);
 
-// Every permission the manager holds, under a role name that is neither owner
-// nor admin.
-const customManager = actor(["member:read", "member:create", "member:update"], "custom");
+// Every permission both row controls need, under a role name that is neither
+// owner nor admin.
+const customManager = actor(
+  ["member:read", "member:create", "member:update", "member:delete"],
+  "custom",
+);
 
 // A route registered after mockApi takes precedence over its catch-all.
 const invitations = (page: Page) =>
@@ -97,6 +100,7 @@ test.describe("invitations", () => {
   test("the negative actor carries neither superuser nor a wildcard", async ({ page }) => {
     await mockApi(page, { signedIn: true, identity: manager });
     await page.goto("/members");
+    await expect(page.getByRole("heading", { name: "Invited members" })).toBeVisible();
 
     // A negative assertion in this file only means something if the actor it
     // runs under holds nothing at the top level: superuser and `"*"` both
@@ -126,7 +130,7 @@ test.describe("invitations", () => {
     await expect(deleteButton(page, "expired@example.com")).toHaveCount(0);
   });
 
-  test("member:update under a non-manager role name gets no Re-send", async ({ page }) => {
+  test("a non-manager role name gets neither Re-send nor Delete", async ({ page }) => {
     await mockApi(page, { signedIn: true, identity: customManager });
     await invitations(page);
     await page.goto("/members");
@@ -137,8 +141,10 @@ test.describe("invitations", () => {
     // canManageRoles is `useCan(members:edit) && isManagerRoleName(role)`:
     // member:update satisfies the first half and the role name fails the
     // second, which is the client mirror of the 403 `resend_invitation` returns
-    // for this actor.
-    await expect(row(page, "expired@example.com").getByRole("button", { name: "Re-send" })).toHaveCount(0);
+    // for this actor. Delete sits behind the same half, so the role name hides
+    // both (member:delete is held here so that it is the only thing hiding it).
+    await expect(resendButton(page, "expired@example.com")).toHaveCount(0);
+    await expect(deleteButton(page, "expired@example.com")).toHaveCount(0);
   });
 
   test("a role with member:delete gets Delete on the pending rows", async ({ page }) => {
@@ -309,7 +315,7 @@ test.describe("invitations", () => {
     // survives while the refresh handlers stay in the per-mutate() options:
     // hoisting them into useCustomMutation() would replace refine's handler and
     // silently drop the detail. The sonner Toaster section is the page's only
-    // named live region; the toast <li> itself has no role.
+    // named live region; the toast <li> has no named role.
     await expect(
       page
         .getByRole("region", { name: "Notifications alt+T" })

@@ -40,12 +40,11 @@ const MESSAGE_ROWS = Array.from({ length: 25 }, (_, i) => ({
  * absence: settle past the mount window first. Sonner keeps a mounted toast
  * up ~4s, so an absence measured after this wait holds for its lifetime.
  */
-async function expectNoRefineToast(page: import("playwright/test").Page) {
+async function expectNoErrorToast(page: import("playwright/test").Page) {
   await page.waitForTimeout(2_000);
   // Refine's error notifications go through sonner's `toast.error`, which
   // renders the toast with `data-type="error"`, so scope the check to error
-  // toasts instead of every sonner toast: a success toast on one of these
-  // flows (say one for the Retry action) must not trip the failure paths.
+  // toasts: a toast of another type is not a failure being reported twice.
   await expect(page.locator('[data-sonner-toast][data-type="error"]')).toHaveCount(0);
 }
 
@@ -74,7 +73,7 @@ test.describe("inbox message fetch", () => {
     await expect(page.getByText("No messages yet.")).toHaveCount(0);
     // The destructive empty-pane text is the failure signal; refine's default
     // toast is suppressed on this query too.
-    await expectNoRefineToast(page);
+    await expectNoErrorToast(page);
     // Long enough to see the client's own budget (1s + 2s) fire if it ever does.
     await page.waitForTimeout(5_000);
     expect(attempts).toBe(1);
@@ -98,7 +97,7 @@ test.describe("inbox message fetch", () => {
 
     await expect(page.getByText("Could not load messages.")).toBeVisible();
     await expect(page.getByText("No messages yet.")).toHaveCount(0);
-    await expectNoRefineToast(page);
+    await expectNoErrorToast(page);
     await page.waitForTimeout(5_000);
     expect(attempts).toBe(1);
   });
@@ -165,7 +164,7 @@ test.describe("inbox message fetch", () => {
     // The inline note is the only failure signal on a warm cache: refine's
     // default toast stays suppressed on this query, so it cannot echo the note
     // transiently next to it.
-    await expectNoRefineToast(page);
+    await expectNoErrorToast(page);
     // The guard for the placement: `toBeVisible` and `toBeInViewport` both pass when
     // the note is the first child of a pane that happens not to be scrolled. It is
     // measured against the message scroller — the one the note must not live in —

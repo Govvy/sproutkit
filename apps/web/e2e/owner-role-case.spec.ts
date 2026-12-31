@@ -37,6 +37,12 @@ const member = (email: string, roleId: string, roleName: string) => ({
   joined_at: "2026-01-01T00:00:00Z",
 });
 
+/** One list for every case, so a pair that must differ only by viewer cannot drift. */
+const WORKSPACE_MEMBERS = [
+  member("owner@example.com", "1", "Owner"),
+  member("admin@example.com", "2", "admin"),
+];
+
 /**
  * A manager identity holding neither `"*"` nor superuser: both short-circuit
  * every `useCan` on the page, so the gates under test would pass or fail for
@@ -80,10 +86,7 @@ const row = (page: Page, email: string) => page.getByRole("row").filter({ hasTex
 test.describe("owner role named in another case", () => {
   test("an `Owner` member row is offered no control the API refuses", async ({ page }) => {
     await mockApi(page, { signedIn: true, identity: identity("owner") });
-    await members(page, [
-      member("owner@example.com", "1", "Owner"),
-      member("admin@example.com", "2", "admin"),
-    ]);
+    await members(page, WORKSPACE_MEMBERS);
     await roles(page, [role("1", "Owner"), role("2", "admin")]);
     await page.goto("/members");
 
@@ -134,17 +137,18 @@ test.describe("owner role named in another case", () => {
       signedIn: true,
       identity: identity("Owner", { singleWorkspace: false }),
     });
-    await members(page, [
-      member("owner@example.com", "1", "Owner"),
-      member("admin@example.com", "2", "admin"),
-    ]);
+    await members(page, WORKSPACE_MEMBERS);
     await page.goto("/settings/workspace");
 
     await expect(page.getByRole("heading", { name: "Danger zone" })).toBeVisible();
     // The block renders for the folded owner name, and a candidate exists, so
     // the select and the button that needs it are both on the page.
     await expect(page.locator("#transfer-member")).toBeVisible();
-    await expect(page.getByRole("button", { name: "Transfer ownership" })).toBeVisible();
+    const transfer = page.getByRole("button", { name: "Transfer ownership" });
+    await expect(transfer).toBeDisabled();
+    await page.locator("#transfer-member").click();
+    await page.getByRole("option", { name: /admin@example\.com/ }).click();
+    await expect(transfer).toBeEnabled();
   });
 
   test("an `admin` identity is offered no Transfer ownership", async ({ page }) => {
@@ -155,10 +159,7 @@ test.describe("owner role named in another case", () => {
       signedIn: true,
       identity: identity("admin", { singleWorkspace: false }),
     });
-    await members(page, [
-      member("owner@example.com", "1", "Owner"),
-      member("admin@example.com", "2", "admin"),
-    ]);
+    await members(page, WORKSPACE_MEMBERS);
     await page.goto("/settings/workspace");
 
     await expect(page.getByRole("heading", { name: "Danger zone" })).toBeVisible();
