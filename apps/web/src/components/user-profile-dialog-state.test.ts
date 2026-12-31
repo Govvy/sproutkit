@@ -27,6 +27,15 @@ test("a failed load keeps preloaded data instead of the dead end", () => {
   );
 });
 
+test("a failed load with cached profile data needs no fallback", () => {
+  for (const fallback of [null, undefined]) {
+    assert.equal(
+      profileBodyState({ isLoading: false, isError: true, profile: preloaded, fallback }),
+      "profile",
+    );
+  }
+});
+
 test("failed loads with no data and no preloaded fallback hit the dead end", () => {
   assert.equal(
     profileBodyState({ isLoading: false, isError: true, profile: null, fallback: null }),
