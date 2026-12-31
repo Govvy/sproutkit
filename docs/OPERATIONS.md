@@ -96,6 +96,21 @@ the shipped ranges do not contain it, so narrowing leaves the LB untrusted and
 the bug in place. The one conf is baked into the web image (Dockerfile.web), so
 every deployment running that image shares this edit.
 
+## Secrets
+
+Outside `ENVIRONMENT=development` and `test`, the API does not start while
+`SECRET_KEY` is empty or still has the default value from this repository or
+its Helm chart: anyone could sign a valid access token with it. Set a random
+value, for example from `openssl rand -hex 32`. Changing it makes issued access
+tokens and signed download links invalid; browsers get a new token by
+themselves.
+
+A default value in `FERNET_KEYS` is logged as an error on every start. To
+replace it, append a random key (`old,new`) and set `SECRET_ENCRYPT_VERSION` to
+its position. Keep the old key in the list, or the secrets already stored
+cannot be decrypted. The Helm chart has no value for `SECRET_ENCRYPT_VERSION`:
+supply both through `existingSecret`.
+
 ## Metrics
 
 `GET /api/v1/metrics` exposes Prometheus text exposition. Outside local

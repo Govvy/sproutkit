@@ -49,6 +49,8 @@ web:
 # with keys: SECRET_KEY, FERNET_KEYS, DATABASE_URL, NATS_URL, OAUTH_PROVIDERS
 # (required when oauthProviders are used)
 existingSecret: ""
+# Set your own random secretKey and fernetKeys: the API does not start with this
+# secretKey, and logs an error for this fernetKeys.
 secretKey: "change-me"
 fernetKeys: "change-me"
 # Empty: the postgres and nats instances that this chart deploys.
