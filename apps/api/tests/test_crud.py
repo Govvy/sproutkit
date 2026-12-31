@@ -185,6 +185,39 @@ def test_reads_are_utf8_under_an_ascii_locale(tmp_path):
     assert done.stdout.strip() == "[]"
 
 
+# --- apply_query: the id tiebreaker (#849) ----------------------------------
+
+
+@pytest.mark.parametrize(
+    ("query", "order"),
+    [
+        ("sort[]=name&order[]=asc", "roles.name ASC, roles.id ASC"),
+        ("sort[]=name&order[]=desc", "roles.name DESC, roles.id DESC"),
+        # Mixed directions: ties follow the last term, not the first.
+        (
+            "sort[]=name&order[]=desc&sort[]=created_at&order[]=asc",
+            "roles.name DESC, roles.created_at ASC, roles.id ASC",
+        ),
+        # An explicit id sort is already total.
+        ("sort[]=id&order[]=desc", "roles.id DESC"),
+        # No sort: the order the route set is left alone.
+        ("", "roles.system DESC"),
+    ],
+)
+def test_tiebreaker_applies_to_any_model(query, order):
+    """The HTTP tests pin it for `ApiKey`; every other list route shares this helper."""
+    from sqlalchemy import select
+
+    from src.api.crud import apply_query
+    from src.models.workspace import Role
+
+    spec, err = _parse(query)
+    assert err is None
+    stmt = select(Role) if query else select(Role).order_by(Role.system.desc())
+    stmt = apply_query(stmt, Role, spec, sortable={"id", "name", "created_at"}, filterable=set())
+    assert str(stmt).split("ORDER BY ")[1] == order
+
+
 # --- parser: sort-dialect symmetry (#1057, #1013, #1134) -------------------
 
 
