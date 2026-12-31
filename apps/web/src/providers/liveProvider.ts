@@ -1,7 +1,7 @@
 import type { LiveProvider } from "@refinedev/core";
 
 import { tokenStore } from "../utils/storage";
-import { applyMessageCreated, applyNotificationCreated } from "./liveCache";
+import { applyMessageCreated, applyNotificationCreated, refetchLiveData } from "./liveCache";
 
 // Same-origin WebSocket: in dev the vite proxy forwards /api/v1/ws to the
 // backend (works through outer proxies and locally); in production nginx does
@@ -35,6 +35,14 @@ let ws: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let pingTimer: ReturnType<typeof setInterval> | null = null;
 let reconnectAttempt = 0;
+// Set when a socket that was receiving events goes away.
+let missedEvents = false;
+let receiving = false;
+
+function markDropped(): void {
+  if (receiving) missedEvents = true;
+  receiving = false;
+}
 
 function stopPing(): void {
   if (pingTimer) clearInterval(pingTimer);
@@ -58,6 +66,7 @@ function scheduleReconnect(): void {
 
 function closeSocket(): void {
   stopPing();
+  markDropped();
   if (!ws) return;
   ws.onclose = null;
   ws.onerror = null;
@@ -89,12 +98,20 @@ function connect(): void {
     } catch {
       return;
     }
-    if (!message?.event || message.event === "pong" || message.event === "connected") return;
+    if (message?.event === "connected") {
+      // From here on events arrive again, so a refetch now leaves no gap.
+      receiving = true;
+      if (missedEvents) refetchLiveData();
+      missedEvents = false;
+      return;
+    }
+    if (!message?.event || message.event === "pong") return;
     dispatch(message.event, message.data);
   };
 
   ws.onclose = (event) => {
     stopPing();
+    markDropped();
     console.warn(`[live] websocket closed (code=${event.code}) — reconnecting`);
     scheduleReconnect();
   };

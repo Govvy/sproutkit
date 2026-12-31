@@ -31,30 +31,19 @@ const CONVERSATION = {
   updated_at: "2026-01-02T10:00:00Z",
 };
 
+/** Someone other than the signed-in user, so the avatar opens their profile. */
+const PARTICIPANT = {
+  type: "user",
+  id: "user-2",
+  display_name: "Grace Hopper",
+  first_name: "Grace",
+  last_name: "Hopper",
+  email: "grace@example.com",
+  avatar_url: null,
+};
+
 /** The AppLayout `<main>` — the sidebar's `SidebarInset` `<main>` comes first. */
 const pageBody = (page: Page) => page.locator("main").last();
-
-/**
- * The visible buttons in `scope`. A `display:none` button is outside the
- * accessibility tree, so it can neither be reached nor announced.
- */
-async function visibleButtons(scope: Locator) {
-  const found: Locator[] = [];
-  for (const button of await scope.locator("button").all()) {
-    if (await button.isVisible()) found.push(button);
-  }
-  return found;
-}
-
-/** The visible buttons in `scope`, waiting for the pane to mount. */
-async function mountedButtons(scope: Locator) {
-  await expect
-    .poll(() => visibleButtons(scope).then((buttons) => buttons.length), {
-      message: "the pane under audit never rendered a button",
-    })
-    .toBeGreaterThan(0);
-  return visibleButtons(scope);
-}
 
 /**
  * Answer `GET /notifications/unread-count` and `GET
@@ -115,24 +104,37 @@ const NAMED = /^-\s[\w-]+(?:\s+"[^"]+"|:.*\S)/;
  * Every visible button in `scope` carries an accessible name, read from the
  * accessibility snapshot rather than the JSX so a button named by its own text
  * passes without an aria-label; and every icon-only one carries both
- * `title` and `aria-label`, equal to each other.
+ * `title` and `aria-label`, equal to each other. `role="button"` elements count
+ * too: the clickable avatars are spans, because they sit inside button rows.
+ *
+ * The whole audit is retried, from collecting the buttons on, so a pane that is
+ * still mounting or re-rendering is read again instead of half before and half
+ * after. A mismatch that stays fails with the button it was found on.
  */
 async function expectButtonsNamed(scope: Locator) {
-  const iconOnly: Locator[] = [];
-  for (const button of await mountedButtons(scope)) {
-    const node = (await button.ariaSnapshot()).split("\n")[0];
-    expect(node, "button without an accessible name").toMatch(NAMED);
-    if ((await button.innerText()).trim() === "") iconOnly.push(button);
-  }
-  expect(iconOnly.length, "no icon-only button rendered — the scope under audit moved").toBeGreaterThan(0);
-  for (const button of iconOnly) {
-    await expect(button).toHaveAttribute("title", /\S/);
-    await expect(button).toHaveAttribute("aria-label", /\S/);
-    expect(
-      await button.getAttribute("title"),
-      `title and aria-label disagree — align title to the accessible name: ${await button.evaluate((el) => el.outerHTML)}`,
-    ).toBe(await button.getAttribute("aria-label"));
-  }
+  await expect(async () => {
+    const buttons = await scope.locator('button:visible, [role="button"]:visible').all();
+    let iconOnly = 0;
+    for (const button of buttons) {
+      const { html, text, title, label } = await button.evaluate(
+        (el) => ({
+          html: el.outerHTML,
+          text: (el as HTMLElement).innerText.trim(),
+          title: el.getAttribute("title"),
+          label: el.getAttribute("aria-label"),
+        }),
+        undefined,
+        { timeout: 1_000 },
+      );
+      const node = (await button.ariaSnapshot({ timeout: 1_000 })).split("\n")[0];
+      expect(node, `button without an accessible name: ${html}`).toMatch(NAMED);
+      if (text !== "") continue;
+      iconOnly += 1;
+      expect(label, `icon-only button without an aria-label: ${html}`).toMatch(/\S/);
+      expect(title, `title and aria-label disagree — align title to the accessible name: ${html}`).toBe(label);
+    }
+    expect(iconOnly, "no icon-only button rendered — the scope under audit moved").toBeGreaterThan(0);
+  }).toPass({ timeout: 10_000 });
 }
 
 /**
@@ -152,6 +154,9 @@ async function expectToggleIconTracksName(scope: Locator) {
 }
 
 test.describe("inbox icon buttons", () => {
+  // Below the `md` breakpoint the pane toggles are hidden and drop out of the audit.
+  test.use({ viewport: { width: 1280, height: 720 } });
+
   test("every icon-only button in the list pane is named", async ({ page }) => {
     await mockApi(page, { signedIn: true });
     await page.goto("/inbox");
@@ -161,7 +166,7 @@ test.describe("inbox icon buttons", () => {
   });
 
   test("every icon-only button in the thread header is named", async ({ page }) => {
-    await mockApi(page, { signedIn: true, lists: { conversations: [CONVERSATION] } });
+    await mockApi(page, { signedIn: true, lists: { conversations: [{ ...CONVERSATION, participants: [PARTICIPANT] }] } });
     await page.goto("/inbox");
     await page.getByRole("button", { name: /Release plan/ }).click();
     await expect(page.getByRole("heading", { name: "Release plan" })).toBeVisible();
@@ -172,6 +177,10 @@ test.describe("inbox icon buttons", () => {
     const header = page.getByRole("heading", { name: "Release plan" }).locator("xpath=../../..");
     await expectButtonsNamed(header);
     await expect(header.getByRole("button", { name: "Edit title", exact: true })).toBeVisible();
+    // The avatar's own text is initials, so its action is only in the name.
+    await expect(
+      header.getByRole("button", { name: "Open profile for Grace H.", exact: true }),
+    ).toBeVisible();
   });
 
   test("every icon-only button in the notifications pane is named", async ({ page }) => {

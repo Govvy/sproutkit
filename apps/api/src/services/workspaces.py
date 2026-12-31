@@ -78,7 +78,8 @@ _TRANSFER_ELIGIBLE: dict[str, bool] = {
 # an idempotent no-op stays a 200 and an undecided status is refused instead of
 # silently inheriting today's meaning. Mirrors `SUSPEND_ALLOWED` /
 # `REACTIVATE_ALLOWED` in `apps/web/src/pages/member-actions.ts`; pinned by
-# `test_suspend_and_reactivate_decide_every_member_status`.
+# `test_suspend_and_reactivate_decide_every_member_status`. All three tables are
+# compared with the web copy by `tests/test_member_status_table_parity.py`.
 _SUSPEND_ALLOWED: dict[str, bool] = {
     MemberStatus.ACTIVE.value: True,
     MemberStatus.INVITED.value: True,
@@ -933,6 +934,24 @@ class WorkspaceService:
 
     # ------------------------------------------------------------- invitations
 
+    async def require_can_invite_to(self, workspace_id: str, role: Role, *, actor: User) -> None:
+        """Refuse an invitation into a role above the actor's own.
+
+        Managers may assign any role but owner (`set_member_role`), so they are
+        not capped. Anyone else who can invite could otherwise invite a second
+        account of theirs as admin. The route calls this, not `create_invitation`,
+        because the seed also invites on behalf of a suspended owner.
+        """
+        _, actor_role = await self._require_active_member(workspace_id, actor)
+        if is_manager_role_name(actor_role.name):
+            return
+        denied = sorted(set(role.permissions) - set(actor_role.permissions))
+        if denied:
+            raise WorkspaceForbidden(
+                f"cannot grant permissions you do not have: {', '.join(denied)}",
+                code="permission_not_held",
+            )
+
     async def create_invitation(
         self,
         *,
@@ -1227,10 +1246,11 @@ class WorkspaceService:
         the query plan.
 
         Raises when the workspace has no non-owner role at all: there is
-        nothing to join with, and the caller skips the join rather than
-        granting owner. An owner-only workspace and one holding only a legacy
-        owner-cased row both reach that, since is_owner_role_name drops those
-        from the candidates."""
+        nothing to join with, and granting owner is not an option. Nothing here
+        skips the join; `_join_single_workspace_best_effort` in
+        `api/routes/auth.py` does, by logging the error and carrying on. An
+        owner-only workspace and one holding only a legacy owner-cased row both
+        reach that, since is_owner_role_name drops those from the candidates."""
         from src.settings import settings
 
         # `_ROLE_PICK_ORDER` so an indistinguishable pair resolves to the same
@@ -1364,6 +1384,8 @@ class WorkspaceService:
         actor: User,
         ip_address: str | None = None,
     ) -> Role:
+        # New writes only: a name stored with padding before this rule keeps it, and
+        # a lookup by the trimmed name misses that role until it is renamed.
         name = name.strip()
         if not name:
             raise WorkspaceError("role name cannot be blank", code="role_name_blank")

@@ -21,10 +21,11 @@ from tests.conftest import (
 
 
 @pytest.fixture(autouse=True)
-def _default_role_is_viewer(monkeypatch):
+def _single_workspace_defaults(monkeypatch):
     # `settings` is a module singleton built at import, so a developer's
-    # SINGLE_WORKSPACE_DEFAULT_ROLE (env or .env) would reach these tests.
+    # exported SINGLE_WORKSPACE* values would reach these tests.
     monkeypatch.setattr(settings, "single_workspace_default_role", "viewer")
+    monkeypatch.setattr(settings, "single_workspace", False)
 
 
 @pytest.fixture
@@ -128,7 +129,7 @@ async def test_configured_custom_role_is_granted(app_client, single_workspace_on
     resp = await app_client.post(
         "/api/v1/roles", json={"name": "ops", "permissions": []}, headers=headers
     )
-    assert resp.status_code in (200, 201), resp.text
+    assert resp.status_code == 201, resp.text
     monkeypatch.setattr(settings, "single_workspace_default_role", "ops")
 
     joined = await register_user(app_client, "second@example.com")
@@ -146,7 +147,7 @@ async def test_role_created_with_padded_name_is_granted(
     resp = await app_client.post(
         "/api/v1/roles", json={"name": "  ops  ", "permissions": []}, headers=headers
     )
-    assert resp.status_code in (200, 201), resp.text
+    assert resp.status_code == 201, resp.text
     monkeypatch.setattr(settings, "single_workspace_default_role", "ops")
 
     joined = await register_user(app_client, "second@example.com")
@@ -154,7 +155,7 @@ async def test_role_created_with_padded_name_is_granted(
     assert [(w["id"], w["role"]) for w in me.json()["workspaces"]] == [(ws_id, "ops")]
 
 
-async def test_custom_default_role_cannot_manage_existing_members(
+async def test_custom_default_role_cannot_manage_members_or_transfer_ownership(
     app_client, single_workspace_on, monkeypatch
 ):
     # The .env.example / settings.py note is only true because these paths
@@ -166,15 +167,18 @@ async def test_custom_default_role_cannot_manage_existing_members(
         json={"name": "ops", "permissions": ["member:read", "member:create", "member:update"]},
         headers=headers,
     )
-    assert created.status_code in (200, 201), created.text
+    assert created.status_code == 201, created.text
     ops_id = created.json()["id"]
     monkeypatch.setattr(settings, "single_workspace_default_role", "ops")
 
     joined = await register_user(app_client, "ops@example.com")
     ops = {**auth_headers(joined), "X-Workspace-ID": ws_id}
+    # Someone else's membership: on their own, a self-target refusal could
+    # answer before the role-name check this test is about.
+    await register_user(app_client, "colleague@example.com")
     members = await app_client.get("/api/v1/members", headers=headers)
     assert members.status_code == 200, members.text
-    target = next(m for m in members.json() if m["email"] == "ops@example.com")
+    target = next(m for m in members.json() if m["email"] == "colleague@example.com")
 
     # Assigning a role to a new member is permission-gated, so the open
     # permission list is enough.
@@ -340,10 +344,11 @@ async def test_join_survives_missing_viewer_role(app_client, single_workspace_on
     async with SessionFactory() as session:
         await session.execute(delete(Role).where(Role.workspace_id == ws_id, Role.name == "viewer"))
         await session.commit()
-    # No 500: login succeeds and the newcomer still joins (fallback role).
+    # No 500: login succeeds and the newcomer still joins, on the next role in
+    # the fallback chain (viewer, editor, admin).
     tokens = await register_user(app_client, "second@example.com")
     me = await app_client.get("/api/v1/auth/me", headers=auth_headers(tokens))
-    assert [w["id"] for w in me.json()["workspaces"]] == [ws_id]
+    assert [(w["id"], w["role"]) for w in me.json()["workspaces"]] == [(ws_id, "editor")]
 
 
 async def _retire_system_roles(app_client, created_at: list) -> str:
@@ -652,8 +657,9 @@ async def _gone_user_is_gone(app_client, monkeypatch, entry: str):
     assert "access_token" not in resp.json()
     if entry == "login":
         # Login charges both budgets (per-IP key plus account:<email> key),
-        # so one 401 records two checks and two fails.
-        assert [op for op, _ in calls] == ["check", "check", "fail", "fail"], calls
+        # and checks both before and after the password check, so one 401
+        # records four checks and two fails.
+        assert [op for op, _ in calls] == ["check"] * 4 + ["fail"] * 2, calls
     elif entry == "refresh":
         # Refresh charges its single key on this 401 instead of resetting.
         # /register meters on its own per-IP limiter, not this one (#1343).
@@ -720,7 +726,8 @@ async def test_register_survives_join_failure(app_client, single_workspace_on, c
     assert me.status_code == 200, me.text
     assert me.json()["workspaces"] == []
     # The operator gets the real reason, not the configured default role.
-    assert "has no non-owner role to join" in caplog.text
+    joins = [r for r in caplog.records if r.exc_info and "no non-owner role" in str(r.exc_info[1])]
+    assert [r.levelname for r in joins] == ["ERROR"], caplog.text
 
 
 async def test_delete_nonexistent_returns_404_in_single_mode(app_client, single_workspace_on):

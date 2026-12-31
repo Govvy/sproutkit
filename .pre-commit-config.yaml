@@ -12,6 +12,17 @@ repos:
         files: ^apps/api/.*\.py$
         entry: uv run --project apps/api --extra dev ruff format --check
         language: system
+      # From the repo root ruff finds no config for scripts/, so name the API's.
+      - id: ruff-check
+        name: ruff check (scripts/dev.py)
+        files: ^scripts/dev\.py$
+        entry: uv run --project apps/api --extra dev ruff check --config apps/api/pyproject.toml
+        language: system
+      - id: ruff-format
+        name: ruff format (scripts/dev.py)
+        files: ^scripts/dev\.py$
+        entry: uv run --project apps/api --extra dev ruff format --check --config apps/api/pyproject.toml
+        language: system
 
   - repo: local
     hooks:

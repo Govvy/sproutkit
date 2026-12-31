@@ -146,6 +146,9 @@ async def _discard_db_file() -> None:
 async def _fresh_db() -> None:
     """Hand the test a database no other connection can be looking at.
 
+    `_clean_db` runs this before every test, and `test_db_isolation.py` calls it
+    mid-test, so a step added to the reset belongs here to reach both.
+
     # ponytail: unlink rather than drop_all, so a background bus worker or job
     # task still draining at the end of a test keeps its lock and its stale
     # read snapshot on an inode nobody else can open. Ceiling: POSIX-only (a
@@ -284,8 +287,6 @@ async def expire_invitation(invitation_id: str) -> None:
     calling test naming the row, and the row must still carry an expiry (the
     column is NOT NULL, so a NULL here means the fixture wrote something else).
     """
-    from datetime import timedelta
-
     from src.core.dates import now_utc
     from src.db.session import SessionFactory
     from src.models.core import Invitation
@@ -309,13 +310,13 @@ async def run_job_via_scheduler(
     Backdates the provisioned definition's `next_run_at` so a tick claims it as
     a missed occurrence, then waits for the durable worker to finish the run.
     Ticks the production `app.state.job_scheduler` built in `main.py`, so the
-    container -> scheduler wiring is under test too. Returns the run plus its
-    captured log messages.
+    container -> scheduler wiring is under test too, so it needs the `app`
+    fixture's lifespan to be open. Returns the run plus its captured log messages.
 
     A tick also runs housekeeping when due: `_last_housekeeping` starts at 0.0
     while being compared against `loop.time()`, so on a host up longer than
     HOUSEKEEPING_INTERVAL_SECONDS (1h) the first tick additionally runs
-    `fail_stale_runs` + `prune_history` across other jobs' run rows.
+    `fail_stale_runs` + `prune_history` across all jobs' run rows.
     """
     from sqlalchemy import select
 
@@ -339,7 +340,10 @@ async def run_job_via_scheduler(
 
     scheduled = await fastapi_app.state.job_scheduler.tick()
 
-    for _ in range(int(timeout_s * 10)):
+    finished: tuple[JobRun, list[str]] | None = None
+
+    async def poll() -> bool:
+        nonlocal finished
         async with SessionFactory() as session:
             run = (
                 (
@@ -352,21 +356,19 @@ async def run_job_via_scheduler(
                 .scalars()
                 .first()
             )
-            if run is not None and run.status in ("success", "failed", "timed_out"):
-                messages = (
-                    (
-                        await session.execute(
-                            select(JobLogEntry.message)
-                            .where(JobLogEntry.run_id == run.id)
-                            .order_by(JobLogEntry.seq)
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-                return run, list(messages)
-        await asyncio.sleep(0.1)
-    raise AssertionError(f"job {key} did not finish within {timeout_s}s (scheduled={scheduled})")
+            if run is None or run.status not in ("success", "failed", "timed_out"):
+                return False
+            messages = await session.scalars(
+                select(JobLogEntry.message)
+                .where(JobLogEntry.run_id == run.id)
+                .order_by(JobLogEntry.seq)
+            )
+            finished = run, list(messages)
+            return True
+
+    await wait_for(poll, timeout_secs=timeout_s, interval=0.1)
+    assert finished, f"job {key} did not finish within {timeout_s}s (scheduled={scheduled})"
+    return finished
 
 
 async def wait_for(predicate, timeout_secs: float = 3.0, interval: float = 0.02) -> bool:

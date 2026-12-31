@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.errors import ApiError
 from src.core.dates import iso_or_none
-from src.core.permissions import JOB_READ
+from src.core.permissions import JOB_READ, MEMBER_READ, MESSAGE_READ, NOTIFICATION_READ
 from src.events.bus import EventBus
 from src.events.publisher import publish_audit
 from src.models.api_key import ApiKey
@@ -48,6 +48,16 @@ from src.services.serializers import (
 
 # (resource label, per-query row cap)
 _SEARCH_LIMIT = 5
+
+# What an API key must hold to see each search result type: the permission its
+# own list endpoint asks for. A type missing here is never shown to a key.
+_KEY_PERMISSION_BY_RESULT_TYPE = {
+    "conversation": MESSAGE_READ,
+    "message": MESSAGE_READ,
+    "member": MEMBER_READ,
+    "job": JOB_READ,
+    "notification": NOTIFICATION_READ,
+}
 
 # Export row caps: the bundle is one in-memory JSON string, so messages and
 # notifications (the unbounded sections) are capped. ponytail: stream the
@@ -190,7 +200,16 @@ class SearchExportService:
         self._session = session
         self._bus = bus
 
-    async def search(self, *, workspace_id: str, user_id: str, q: str) -> dict:
+    async def search(
+        self,
+        *,
+        workspace_id: str,
+        user_id: str,
+        q: str,
+        key_permissions: list[str] | None = None,
+    ) -> dict:
+        """Search what `user_id` can see, capped by the API key's own
+        permissions when the request came with one."""
         await _ensure_membership(self._session, workspace_id, user_id)
         like = f"%{escape_like(q.strip())}%"
         can_view_jobs = await self._can(workspace_id, user_id, JOB_READ)
@@ -345,6 +364,12 @@ class SearchExportService:
                 }
             )
 
+        if key_permissions is not None and "*" not in key_permissions:
+            results = [
+                r
+                for r in results
+                if _KEY_PERMISSION_BY_RESULT_TYPE.get(r["type"]) in key_permissions
+            ]
         return {"query": q, "results": results}
 
     async def _can(self, workspace_id: str, user_id: str, permission: str) -> bool:
@@ -432,25 +457,22 @@ class SearchExportService:
             .scalars()
             .all()
         )
-        conv_ids = [c.id for c in convs]
-        messages: list[Message] = []
-        truncated = False
-        if conv_ids:
-            messages = (
-                (
-                    await self._session.execute(
-                        select(Message)
-                        .where(Message.conversation_id.in_(conv_ids))
-                        .order_by(Message.created_at.asc())
-                        .limit(_EXPORT_MESSAGES_CAP + 1)
-                    )
+        # Joined rather than an id list: Postgres takes at most 32767 parameters.
+        messages = (
+            (
+                await self._session.execute(
+                    select(Message)
+                    .join(Conversation, Conversation.id == Message.conversation_id)
+                    .where(Conversation.workspace_id == workspace_id)
+                    .order_by(Message.created_at.asc())
+                    .limit(_EXPORT_MESSAGES_CAP + 1)
                 )
-                .scalars()
-                .all()
             )
-            if len(messages) > _EXPORT_MESSAGES_CAP:
-                messages = messages[:_EXPORT_MESSAGES_CAP]
-                truncated = True
+            .scalars()
+            .all()
+        )
+        truncated = len(messages) > _EXPORT_MESSAGES_CAP
+        messages = messages[:_EXPORT_MESSAGES_CAP]
         notifs = (
             (
                 await self._session.execute(

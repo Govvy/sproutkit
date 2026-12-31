@@ -110,6 +110,7 @@ async def create_invitation(
             code="role_not_found",
         )
     try:
+        await service.require_can_invite_to(workspace_id, role, actor=user)
         invite = await service.create_invitation(
             workspace=workspace,
             email=body.email,
@@ -117,6 +118,8 @@ async def create_invitation(
             invited_by=user,
             ip_address=request.client.host if request.client else None,
         )
+    except WorkspaceForbidden as exc:
+        raise api_error(status.HTTP_403_FORBIDDEN, exc) from None
     except WorkspaceError as exc:
         raise api_error(status.HTTP_409_CONFLICT, exc) from None
     return _invite_dict(invite)

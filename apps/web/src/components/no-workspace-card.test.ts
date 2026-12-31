@@ -10,7 +10,7 @@ const dashboard = read("../pages/DashboardPage.tsx");
 const section = read("../pages/settings/profile/sections/WorkspacesSection.tsx");
 
 // `node --test` cannot render a `.tsx` component here (no jsdom), so these read
-// the source the same way `card-title-classes.test.ts` and
+// the source the same way `dashboard-card-headings.test.ts` and
 // `single-workspace-subscriber.test.ts` do. Playwright covers what renders.
 
 // `assert.match` echoes the whole haystack, which is the whole component. These

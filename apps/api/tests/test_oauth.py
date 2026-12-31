@@ -601,11 +601,11 @@ async def test_oauth_same_provider_new_subject_links_same_user(app_client, oauth
     assert await _user_count() == before
     async with SessionFactory() as s:
         user_id = (await s.execute(select(User.id).where(User.email == SSO_EMAIL))).scalar_one()
-    scoped = await _link_count("testidp", user_id)
-    assert scoped == 2
+    same_provider_count = await _link_count("testidp", user_id)
+    assert same_provider_count == 2
     # Total across providers catches a row another provider adds, which the
-    # scoped testidp count above cannot see.
-    assert await _link_count(None, user_id) == scoped
+    # testidp count above cannot see.
+    assert await _link_count(provider=None, user_id=user_id) == same_provider_count
 
 
 async def test_oauth_callback_survives_join_failure(app_client, oauth_on, monkeypatch):
@@ -689,7 +689,7 @@ async def test_oauth_2fa_user_is_joined(app_client, oauth_on, monkeypatch):
         account.email_verified_at = now_utc()
         await s.commit()
 
-    _mock_oauth(monkeypatch, email=SSO_EMAIL)
+    _mock_oauth(monkeypatch)
     _, resp = await _callback(app_client, monkeypatch)
     assert resp.status_code == 302, resp.text
     _assert_oauth_state_cleared(resp)
@@ -867,7 +867,7 @@ async def test_oauth_callback_2fa_park_leaves_budget_unchanged(app_client, oauth
         account.email_verified_at = now_utc()
         await s.commit()
 
-    _mock_oauth(monkeypatch, email=SSO_EMAIL)
+    _mock_oauth(monkeypatch)
     first = await _bogus_callback(app_client)
     assert first.status_code == 302, first.text
 
@@ -995,6 +995,37 @@ def test_normalize_identity_email_verified_missing_is_unverified():
     identity = oauth_svc.normalize_identity(
         provider_id="p", claims=None, userinfo={"sub": "1", "email": "a@example.com"}
     )
+    assert identity["email_verified"] is False
+
+
+_ENTRA_CLAIMS = {"sub": "1", "email": "a@example.com", "xms_edov": True}
+
+
+@pytest.mark.parametrize("flag", [True, "true", 1, "1"])
+def test_normalize_identity_entra_domain_verified_email_counts_as_verified(flag):
+    identity = oauth_svc.normalize_identity(
+        provider_id="p", claims={**_ENTRA_CLAIMS, "xms_edov": flag}, userinfo={}
+    )
+    assert identity["email_verified"] is True
+
+
+@pytest.mark.parametrize(
+    ("claims", "userinfo"),
+    [
+        pytest.param({**_ENTRA_CLAIMS, "xms_edov": False}, {}, id="domain-not-verified"),
+        pytest.param({**_ENTRA_CLAIMS, "xms_edov": "0"}, {}, id="domain-not-verified-string"),
+        pytest.param({**_ENTRA_CLAIMS, "email_verified": False}, {}, id="explicitly-unverified"),
+        pytest.param(
+            {"sub": "1", "preferred_username": "a@example.com", "xms_edov": True},
+            {},
+            id="address-from-another-claim",
+        ),
+        pytest.param({"sub": "1"}, _ENTRA_CLAIMS, id="unsigned"),
+    ],
+)
+def test_normalize_identity_entra_flag_is_refused(claims, userinfo):
+    identity = oauth_svc.normalize_identity(provider_id="p", claims=claims, userinfo=userinfo)
+    assert identity["email"] == "a@example.com"
     assert identity["email_verified"] is False
 
 

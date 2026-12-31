@@ -11,6 +11,7 @@ from tests.conftest import (
     login,
     register_user,
     run_job_via_scheduler,
+    wait_for,
     ws_headers,
 )
 
@@ -63,14 +64,19 @@ async def _boom(ctx) -> None:
 
 
 async def wait_for_terminal(client, headers, run_id, timeout_s=10.0):
-    for _ in range(int(timeout_s * 10)):
+    data = None
+
+    async def poll() -> bool:
+        nonlocal data
         resp = await client.get(f"/api/v1/jobs/runs/{run_id}", headers=headers)
         assert resp.status_code == 200, resp.text
         data = resp.json()
-        if data["status"] in ("success", "failed", "timed_out"):
-            return data
-        await asyncio.sleep(0.1)
-    raise AssertionError(f"run {run_id} did not finish in time")
+        return data["status"] in ("success", "failed", "timed_out")
+
+    assert await wait_for(poll, timeout_secs=timeout_s, interval=0.1), (
+        f"run {run_id} did not finish within {timeout_s}s; last seen {data}"
+    )
+    return data
 
 
 def _by_key(jobs, key):

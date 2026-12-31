@@ -1,12 +1,14 @@
 """Conversation participants: the message:update route guard, set_participants,
 and mention-driven participant additions."""
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from src.db.session import SessionFactory
 from src.models.conversation import Conversation, Message
+from src.models.core import Notification
 from tests.conftest import (
     auth_headers,
     create_workspace,
@@ -206,6 +208,68 @@ async def test_participant_list_is_deduplicated(app_client):
 
 
 # -------------------------------------------------------------------- mentions
+
+
+async def test_former_members_receive_nothing_new(app, app_client, monkeypatch):
+    """Removed and suspended members stay listed on the conversation, but a new
+    message or title must not reach them."""
+    client = app_client
+    owner, ws, (removed, suspended) = await _setup(client)
+    member = await _add_member(client, owner["tokens"], ws, "c@example.com", "viewer")
+    headers = ws_headers(owner["tokens"], ws["id"])
+    opened = await client.post(
+        "/api/v1/conversations",
+        json={
+            "title": "Kickoff",
+            "participant_user_ids": [removed["id"], suspended["id"], member["id"]],
+            "initial_message": "hello",
+        },
+        headers=headers,
+    )
+    assert opened.status_code == 201, opened.text
+    conversation = f"/api/v1/conversations/{opened.json()['id']}"
+
+    rows = (await client.get("/api/v1/members", headers=headers)).json()
+    membership = {r["id"]: r["membership_id"] for r in rows}
+    gone = await client.delete(f"/api/v1/members/{membership[removed['id']]}", headers=headers)
+    assert gone.status_code == 204, gone.text
+    paused = await client.post(
+        f"/api/v1/members/{membership[suspended['id']]}/suspend", headers=headers
+    )
+    assert paused.status_code == 200, paused.text
+
+    pushed: dict[str, set[str]] = {}
+
+    async def push_many(user_ids, payload, event=None):
+        pushed.setdefault(event, set()).update(user_ids)
+
+    monkeypatch.setattr(app.state.container.connection_manager, "push_many", push_many)
+    sent = await client.post(f"{conversation}/messages", json={"body": "secret"}, headers=headers)
+    assert sent.status_code == 201, sent.text
+    renamed = await client.patch(conversation, json={"title": "New title"}, headers=headers)
+    assert renamed.status_code == 200, renamed.text
+    for _ in range(100):
+        if len(pushed) == 2:
+            break
+        await asyncio.sleep(0.02)
+
+    assert len(pushed) == 2, pushed
+    for event, user_ids in pushed.items():
+        assert user_ids == {owner["id"], member["id"]}, event
+
+    async with SessionFactory() as session:
+        for _ in range(100):
+            notified = set(
+                (
+                    await session.execute(
+                        select(Notification.user_id).where(Notification.body == "secret")
+                    )
+                ).scalars()
+            )
+            if notified:
+                break
+            await asyncio.sleep(0.02)
+    assert notified == {member["id"]}
 
 
 async def test_mention_adds_the_user_to_the_conversation(app_client):

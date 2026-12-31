@@ -44,6 +44,21 @@ async def _authenticate(websocket: WebSocket):
     return user
 
 
+async def _answer_pings(websocket: WebSocket) -> None:
+    """Read client frames until the client disconnects."""
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                frame = json.loads(raw)
+            except ValueError:
+                continue
+            if frame.get("type") == "ping":
+                await websocket.send_json({"event": "pong"})
+    except WebSocketDisconnect:
+        pass
+
+
 @router.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     """Realtime gateway.
@@ -59,18 +74,17 @@ async def websocket_endpoint(websocket: WebSocket):
     user = await _authenticate(websocket)
     if user is None:
         return
-    await manager.connect(user.id, websocket)
-    await websocket.send_json({"event": "connected", "data": {"user_id": user.id}})
+    sender = await manager.connect(user.id, websocket)
+    reader: asyncio.Task[None] | None = None
     try:
-        while True:
-            raw = await websocket.receive_text()
-            try:
-                frame = json.loads(raw)
-            except ValueError:
-                continue
-            if frame.get("type") == "ping":
-                await websocket.send_json({"event": "pong"})
-    except WebSocketDisconnect:
-        pass
+        await websocket.send_json({"event": "connected", "data": {"user_id": user.id}})
+        reader = asyncio.create_task(_answer_pings(websocket))
+        # The sender finishes first when the client stopped reading. Returning
+        # then ends the connection; a close frame could not be sent anyway.
+        await asyncio.wait({reader, sender}, return_when=asyncio.FIRST_COMPLETED)
+        if reader.done():
+            reader.result()
     finally:
+        if reader is not None:
+            reader.cancel()
         await manager.disconnect(user.id, websocket)

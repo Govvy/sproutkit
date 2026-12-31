@@ -563,3 +563,53 @@ async def test_login_does_not_spend_ip_mail_budget(app_client, monkeypatch):
     tokens = await register_user(app_client, "nomail@example.com")  # budget unspent
     assert tokens["access_token"]
     assert len(sent) == 1
+
+
+async def test_forgot_replies_before_the_email_is_sent(app_client, monkeypatch):
+    """Waiting for the send would show which addresses have an account."""
+    import asyncio
+    import json
+
+    import src.email.factory as factory
+    from src.main import app
+
+    await register_user(app_client, "reply-first@example.com")
+    replied = asyncio.Event()
+    sent: list[str] = []
+
+    async def _send_email(message):
+        await asyncio.wait_for(replied.wait(), timeout=2)
+        sent.append(message.to)
+        return True
+
+    monkeypatch.setattr(factory, "send_email", _send_email)
+
+    # httpx's ASGI transport returns only once background tasks are done, so
+    # call the app directly to see when the reply went out.
+    body = json.dumps({"email": "reply-first@example.com"}).encode()
+    messages = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive():
+        return messages.pop() if messages else {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.body" and not message.get("more_body"):
+            replied.set()
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/v1/auth/forgot-password",
+        "raw_path": b"/api/v1/auth/forgot-password",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"host", b"test"), (b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 1),
+        "server": ("test", 80),
+    }
+    await app(scope, receive, send)
+
+    assert sent == ["reply-first@example.com"]

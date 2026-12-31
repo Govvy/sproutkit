@@ -165,6 +165,7 @@ Used when an error is raised without a specific code.
 | `query_range_invalid` | The page range is invalid. |
 | `query_sort_invalid` | The sort order is invalid. |
 | `query_sort_mismatch` | Sort fields and orders differ in length. |
+| `query_value_invalid` | A filter value does not fit the type of its field. |
 | `refresh_token_expired` | The refresh token has expired. |
 | `refresh_token_invalid` | The refresh token is unknown, revoked or replayed. |
 | `refresh_token_missing` | No refresh token was sent. |

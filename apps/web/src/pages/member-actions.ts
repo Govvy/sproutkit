@@ -2,6 +2,9 @@ import type { Member, MemberStatus } from "@/types";
 
 type MemberRow = Pick<Member, "status">;
 
+// The three tables below are also written in the API's `services/workspaces.py`;
+// `apps/api/tests/test_member_status_table_parity.py` fails if they differ.
+
 /**
  * A strict subset of the statuses `WorkspaceService.suspend_member` in
  * `apps/api/src/services/workspaces.py` will act on: it suspends any member

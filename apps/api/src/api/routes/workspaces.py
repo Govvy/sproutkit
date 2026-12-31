@@ -43,6 +43,7 @@ router = APIRouter(prefix="/workspaces", tags=["workspaces"])
 async def search_workspace(
     q: str,
     user=Depends(get_current_user),
+    principal=Depends(resolve_auth_principal),
     workspace_id: str = Depends(get_current_workspace_id),
     _=Depends(require_permission(WORKSPACE_READ)),
     db: AsyncSession = Depends(get_db),
@@ -56,7 +57,10 @@ async def search_workspace(
         )
     try:
         return await SearchExportService(db, container.bus).search(
-            workspace_id=workspace_id, user_id=user.id, q=q.strip()
+            workspace_id=workspace_id,
+            user_id=user.id,
+            q=q.strip(),
+            key_permissions=principal.api_key.permissions if principal.api_key else None,
         )
     except ConversationForbidden as exc:
         raise api_error(status.HTTP_403_FORBIDDEN, exc) from None
@@ -181,6 +185,8 @@ async def list_workspaces(
     stmt = stmt.offset(spec.offset).limit(spec.limit)
     rows = await db.execute(stmt)
     memberships = await service.list_workspaces(user.id)
+    # Both queries return active memberships only, so `.get()` below can miss only
+    # when a membership ends between them.
     roles_by_ws = {w.id: role.name for w, role, _ in memberships}
     joined_by_ws = {w.id: m.created_at for w, _, m in memberships}
     perms_by_ws = {w.id: role.permissions for w, role, _ in memberships}

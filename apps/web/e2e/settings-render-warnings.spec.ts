@@ -58,7 +58,7 @@ test("the truncated empty state writes no state across components", async ({ pag
       route.fulfill({
         status: 200,
         contentType: "application/json",
-        headers: { "X-Total-Count": "124" },
+        headers: { "x-total-count": "124" },
         body: JSON.stringify(members),
       }),
   );

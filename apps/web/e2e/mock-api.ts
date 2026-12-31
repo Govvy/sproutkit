@@ -150,53 +150,16 @@ export async function mockApi(
 }
 
 /**
- * Same session mocks with the two 2FA endpoints added: password sign-in is
- * answered with a `2fa_required` challenge and `/auth/2fa/login` accepts any
- * code and establishes the session. Separate from `mockApi` because its route
- * for `/auth/login` would turn the plain sign-in helper into a challenge loop.
+ * `mockApi` with a 2FA challenge in front of the session: password sign-in is
+ * answered with `2fa_required`, and `/auth/2fa/login` accepts any code and
+ * establishes the session. Only the two sign-in routes differ; Playwright gives
+ * a request to the route registered last, so they win over `mockApi`'s own.
  */
 export async function mockApiTwoFactor(
   page: Page,
-  { signedIn, revokeOn = [] }: { signedIn: boolean; revokeOn?: string[] },
+  options: { signedIn: boolean; revokeOn?: string[] },
 ) {
-  const session = { signedIn };
-  const revocations = new Set<string>();
-  await page.route("**/api/v1/**", async (route) => {
-    const reply = (status: number, body: unknown) =>
-      route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
-    const { pathname } = new URL(route.request().url());
-    if (pathname.endsWith("/auth/refresh")) {
-      if (!session.signedIn) return reply(401, { detail: "No refresh token" });
-      return reply(200, { access_token: ACCESS_TOKEN, token_type: "bearer" });
-    }
-    if (pathname.endsWith("/auth/me")) {
-      if (!session.signedIn) return reply(401, { detail: "Not authenticated" });
-      return reply(200, IDENTITY);
-    }
-    if (pathname.endsWith("/auth/config")) {
-      return reply(200, {
-        registration_enabled: true,
-        password_enabled: true,
-        oauth_enabled: false,
-        providers: [],
-      });
-    }
-    if (pathname.endsWith("/auth/logout")) {
-      session.signedIn = false;
-      return route.fulfill({ status: 204, body: "" });
-    }
-    if (revokeOn.some((suffix) => pathname.endsWith(suffix)) && !revocations.has(pathname)) {
-      session.signedIn = false;
-      revocations.add(pathname);
-      return reply(401, { detail: "session revoked" });
-    }
-    return route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      headers: { "x-total-count": "0" },
-      body: "[]",
-    });
-  });
+  const session = await mockApi(page, options);
   // Password sign-in challenges 2FA; the verify call establishes the session.
   await page.route("**/api/v1/auth/login", async (route) =>
     route.fulfill({
@@ -208,12 +171,12 @@ export async function mockApiTwoFactor(
     }),
   );
   await page.route("**/api/v1/auth/2fa/login", async (route) => {
-    session.signedIn = true;
+    session.signIn();
     return route.fulfill({
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({ access_token: ACCESS_TOKEN, token_type: "bearer" }),
     });
   });
-  return { signIn: () => void (session.signedIn = true) };
+  return session;
 }

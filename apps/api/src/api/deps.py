@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import format_datetime
@@ -203,7 +204,9 @@ def require_deployment_admin(principal: AuthPrincipal) -> None:
     )
 
 
-async def resolve_or_deny(principal: AuthPrincipal, lookup, missing_detail: str):
+async def resolve_or_deny[T](
+    principal: AuthPrincipal, lookup: Awaitable[T | None], missing_detail: str
+) -> T:
     """Resolve a record, or raise the only answer the caller may get.
 
     No key is ever a deployment admin (`AuthPrincipal.is_deployment_admin`), so
@@ -452,7 +455,8 @@ async def can_target_profile_update(
 ) -> bool:
     """True when the caller may read and edit `user_id`'s full profile.
 
-    Self and deployment admins always may. Everyone else needs `profile:update`
+    Signed-in users always may for themselves, and so may deployment admins for
+    anyone. Everyone else, API keys included, needs `profile:update`
     in `X-Workspace-ID` plus an active membership for the target in that same
     workspace, so the scope never reaches a user outside the caller's own
     workspace. Without the header there is no workspace to evaluate the
@@ -481,7 +485,10 @@ async def _target_profile_update(
     """The strict check behind both entry points; raises 403/404 on refusal."""
     # A malformed id can never name a member, so it 404s before any UUID bind.
     uuid_or_404(user_id, "user")
-    if principal.is_deployment_admin or principal.user.id == user_id:
+    # Self needs a session: an API key resolves to its creator, so "self" would
+    # hand any key its creator's profile, preferences and session list.
+    is_self = principal.api_key is None and principal.user.id == user_id
+    if principal.is_deployment_admin or is_self:
         # This branch skips the membership lookup, so it is also the only path
         # where nothing has checked that the target is a real user: without the
         # lookup a superuser id writes an orphan `user_profiles` /

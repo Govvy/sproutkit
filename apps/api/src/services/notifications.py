@@ -22,6 +22,9 @@ logger = logging.getLogger(__name__)
 DIGEST_TYPE = "*"
 DIGEST_EXCLUDED_TYPES = ("conversation_message",)
 NO_IMMEDIATE_EMAIL_TYPES: frozenset[str] = frozenset({"conversation_message"})
+# Digest emails sent at once. One at a time, a few hundred slow sends outlast
+# the job's timeout.
+DIGEST_BATCH = 5
 CHANNELS = ("in-app", "email", "off")
 DEFAULT_CHANNEL = "in-app"
 # Preferences may only be written for a registered type, so nobody can fill a
@@ -416,19 +419,28 @@ class NotificationService:
         notification row — see D-13). Recipient/item selection, exclusion,
         limit, content and counting mirror the pre-migration job handler.
         """
+        from src.email.base import EmailMessage
         from src.email.factory import send_email
         from src.email.templates import digest_email
         from src.models.workspace import User
         from src.settings import settings
 
+        async def send(batch: list[EmailMessage]) -> int:
+            return sum(await asyncio.gather(*(send_email(message) for message in batch)))
+
         sent = 0
+        batch: list[EmailMessage] = []
+        # Random order, so a run that does time out skips different users each
+        # day instead of always the same ones.
         opted = (
             (
                 await self._session.execute(
-                    select(NotificationPreference.user_id).where(
+                    select(NotificationPreference.user_id)
+                    .where(
                         NotificationPreference.type == DIGEST_TYPE,
                         NotificationPreference.digest_enabled.is_(True),
                     )
+                    .order_by(func.random())
                 )
             )
             .scalars()
@@ -459,10 +471,11 @@ class NotificationService:
             items = [{"title": n.title, "body": n.body} for n in unread]
             token = await self.token_for(user_id, DIGEST_TYPE)
             unsub = unsubscribe_url_for(token or "", "all", settings.frontend_url)
-            ok = await send_email(digest_email(user.email, items=items, unsubscribe_url=unsub))
-            if ok:
-                sent += 1
-        return sent
+            batch.append(digest_email(user.email, items=items, unsubscribe_url=unsub))
+            if len(batch) == DIGEST_BATCH:
+                sent += await send(batch)
+                batch = []
+        return sent + await send(batch)
 
     async def list_for_user(
         self,
@@ -474,8 +487,7 @@ class NotificationService:
         """Notifications for one user in one workspace, newest first.
 
         `workspace_id` is required so the scope cannot be widened by
-        omitting it, the same way `ApiKeyService` re-applies its owner
-        predicate instead of trusting the caller.
+        omitting it, as in `unread_count` and `acknowledge_all`.
         """
         stmt = select(Notification).where(
             Notification.user_id == user_id,

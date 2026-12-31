@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 import { errorTitle } from "./error-title.ts";
 
 // The #512 widening from (\d+) to (\S+) plus the guard change from
@@ -66,14 +65,8 @@ test("errorTitle matches the suffix at the end, parentheses and all", () => {
 });
 
 // Source-scan: the provider is .tsx, which node --test cannot load, so its
-// wiring is asserted on the text instead. fileURLToPath around the URL
-// matches CopyButton.test.ts:3 and SecuritySection.test.ts:3 — readFileSync
-// accepts either form and the other three scans still pass a URL, so either
-// works; keep this one wrapped for uniformity.
-const provider = readFileSync(
-  fileURLToPath(new URL("./use-notification-provider.tsx", import.meta.url)),
-  "utf8",
-);
+// wiring is asserted on the text instead.
+const provider = readFileSync(new URL("./use-notification-provider.tsx", import.meta.url), "utf8");
 
 test('useNotificationProvider routes type: "error" toasts through errorTitle', () => {
   assert.match(

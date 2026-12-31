@@ -75,13 +75,9 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   // identity cache entry changes, so hydration propagates without an
   // observer of our own.
 
-  // react-query emits a cache event for the identity query from every
-  // QueryObserver.updateResult(), including the `new QueryObserver` that a
-  // useGetIdentity() consumer builds inside its OWN render. React compares the
-  // store snapshot against the value it committed last, which lags a render
-  // behind, so those observer-churn events made React schedule this provider's
-  // re-render while another component was rendering. Only a changed identity
-  // entry is news for this provider.
+  // A useGetIdentity() consumer emits cache events for this query from inside its
+  // own render. Passing those on would schedule this provider's re-render while
+  // another component renders, so only a changed entry is passed on.
   const subscribeToIdentity = useCallback(
     (onChange: () => void) => {
       let last = queryClient.getQueryData(IDENTITY_QUERY_KEY);

@@ -9,6 +9,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from email.message import EmailMessage as MimeMessage
+from email.utils import formatdate, make_msgid, parseaddr
 from enum import StrEnum
 
 from email_validator import EmailNotValidError, validate_email
@@ -53,6 +54,10 @@ class EmailMessage:
         mime["From"] = sender
         mime["To"] = self.to
         mime["Subject"] = self.subject
+        # smtplib adds neither, and Gmail refuses mail without a Message-ID.
+        mime["Date"] = formatdate()
+        domain = parseaddr(sender)[1].rpartition("@")[2]
+        mime["Message-ID"] = make_msgid(domain=domain or "localhost")
         mime.set_content(self.text_body)
         if self.html_body:
             mime.add_alternative(self.html_body, subtype="html")

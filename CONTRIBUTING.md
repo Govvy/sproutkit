@@ -110,7 +110,7 @@ Run the checks for the area you touched before opening the PR. CI runs all of
 them on the PR.
 
 ```bash
-make api-lint       # ruff lint and format (apps/api)
+make api-lint       # ruff lint and format (apps/api, scripts/dev.py)
 make api-test       # pytest (apps/api)
 make db-check       # migration heads; models match migrations
 make web-build      # type-check and production build (apps/web)

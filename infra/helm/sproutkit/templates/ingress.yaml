@@ -6,6 +6,8 @@ metadata:
   annotations:
     nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
     nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    # 10 MiB files plus 1 MiB of form overhead, as in infra/docker/nginx.conf.
+    nginx.ingress.kubernetes.io/proxy-body-size: "11m"
 spec:
   {{- if .Values.ingress.className }}
   ingressClassName: {{ .Values.ingress.className }}
