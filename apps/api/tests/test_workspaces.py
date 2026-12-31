@@ -301,6 +301,26 @@ async def test_refine_compliant_list_query(app_client):
     assert len(resp.json()) == 2
 
 
+async def test_list_filters_match_yes_no_fields_and_numeric_names(app_client):
+    """Untyped, `system=true` matched nothing on SQLite and was a 500 on Postgres."""
+    owner = await register_user(app_client, "filters@example.com")
+    ws = await create_workspace(app_client, owner)
+    headers = ws_headers(owner, ws["id"])
+    created = await app_client.post(
+        "/api/v1/roles", json={"name": "2026", "permissions": ["workspace:read"]}, headers=headers
+    )
+    assert created.status_code == 201, created.text
+
+    async def names(query: str) -> set[str]:
+        resp = await app_client.get(f"/api/v1/roles?{query}", headers=headers)
+        assert resp.status_code == 200, resp.text
+        return {r["name"] for r in resp.json()}
+
+    assert await names("system=true") == {"owner", "admin", "editor", "viewer"}
+    assert await names("system=false") == {"2026"}
+    assert await names("name=2026") == {"2026"}
+
+
 async def test_list_query_rejects_mismatched_sort_and_order_lengths(app_client):
     """More order[] than sort[] must be a client error, not an unhandled 500."""
     client = app_client
