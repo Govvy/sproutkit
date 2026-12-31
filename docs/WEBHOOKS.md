@@ -20,7 +20,7 @@ backoff until success or exhaustion, and the log is visible in the UI.
 `member.joined`, `member.role_changed` (an ownership transfer emits one
 `member.role_changed` event per user whose role actually changed, against a
 single `workspace.ownership_transferred` audit record), `member.removed`,
-`apikey.created`, `apikey.revoked`, `audit.entry.created`,
+`apikey.created`, `apikey.updated`, `apikey.revoked`, `audit.entry.created`,
 `conversation.message.created`). An empty `events` list means all events.
 
 ## Delivery format
@@ -51,6 +51,10 @@ Body envelope:
 publishes one `member.role_changed` event per user whose role actually changed
 (promotion + demotion), sharing one id against a single
 `workspace.ownership_transferred` audit record. It is `null` for standalone events.
+
+Timestamps are ISO-8601 with a UTC offset. In `apikey.created`, `data.expires_at`
+is one of these, or `null` for a key that never expires. Parse them instead of
+comparing strings.
 
 Delivery is **at-least-once and unordered** across retries — dedupe on
 `X-Webhook-Delivery` / `event_id` before acting on the payload. Pair related

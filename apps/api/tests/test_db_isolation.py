@@ -32,17 +32,15 @@ async def test_leaked_connection_does_not_block_the_reset():
     _leaked.append(conn)
     await conn.execute("CREATE TABLE leak_scratch (id INTEGER PRIMARY KEY)")
     await conn.execute("INSERT INTO leak_scratch (id) VALUES (1)")
-    # Never committed: the connection keeps sqlite's write lock and a read
-    # snapshot, so any other connection to the same file is either locked out
-    # of DDL or reads a schema that predates the create_all below.
+    # Never committed: the INSERT leaves this connection holding sqlite's write
+    # lock, so DDL from any other connection to the same file is locked out.
 
     await _fresh_db()  # the reset the next test's fixture would otherwise do
     tables = await _table_names()
     assert "leak_scratch" not in tables, "the leaked test's table survived the reset"
     assert {"users", "workspaces", "workspace_members"} <= tables, "schema is incomplete"
     async with engine.connect() as read_conn:
-        # A stale snapshot makes create_all a no-op: the table is in the
-        # catalog but not for the next read.
+        # The reset left a database that can be read, not just a catalog entry.
         await read_conn.execute(text("SELECT count(*) FROM users"))  # raises if unreadable
 
 
