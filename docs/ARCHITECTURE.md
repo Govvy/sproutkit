@@ -324,9 +324,12 @@ that pass neither `default_sort` nor a client sort still emit no `ORDER BY`.
 
 ## 10. Deployment
 
-- **Dev**: docker-compose → postgres + nats; run `make api` / `make web` from terminal
+- **Dev**: `make dev` from the terminal, with embedded Postgres; `make nats-up` adds NATS
+  in Docker (optional)
 - **Container**: `infra/docker/` (multi-stage Dockerfiles)
 - **Kubernetes**: `infra/helm/sproutkit` (api, web, postgres optional, nats optional, ingress, secrets)
-- **Cloud**: `infra/terraform/` example — AWS EKS + RDS + NATS on EKS via Helm
-  (same chart used for GCP GKE / Azure AKS)
+- **Cloud**: `infra/terraform/aws` example — a VPC and an EKS cluster running the Helm
+  chart, with Postgres and NATS inside the cluster (same chart used for GCP GKE /
+  Azure AKS). For a managed database, set `postgres.enabled=false` in the chart
+  values and point `DATABASE_URL` at it
 - All services 12-factor: config via env, structured logs, `/healthz` + `/readyz`
