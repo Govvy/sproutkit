@@ -339,7 +339,10 @@ async def run_job_via_scheduler(
 
     scheduled = await fastapi_app.state.job_scheduler.tick()
 
-    for _ in range(int(timeout_s * 10)):
+    finished: tuple[JobRun, list[str]] | None = None
+
+    async def poll() -> bool:
+        nonlocal finished
         async with SessionFactory() as session:
             run = (
                 (
@@ -352,21 +355,19 @@ async def run_job_via_scheduler(
                 .scalars()
                 .first()
             )
-            if run is not None and run.status in ("success", "failed", "timed_out"):
-                messages = (
-                    (
-                        await session.execute(
-                            select(JobLogEntry.message)
-                            .where(JobLogEntry.run_id == run.id)
-                            .order_by(JobLogEntry.seq)
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
-                return run, list(messages)
-        await asyncio.sleep(0.1)
-    raise AssertionError(f"job {key} did not finish within {timeout_s}s (scheduled={scheduled})")
+            if run is None or run.status not in ("success", "failed", "timed_out"):
+                return False
+            messages = await session.scalars(
+                select(JobLogEntry.message)
+                .where(JobLogEntry.run_id == run.id)
+                .order_by(JobLogEntry.seq)
+            )
+            finished = run, list(messages)
+            return True
+
+    await wait_for(poll, timeout_secs=timeout_s, interval=0.1)
+    assert finished, f"job {key} did not finish within {timeout_s}s (scheduled={scheduled})"
+    return finished
 
 
 async def wait_for(predicate, timeout_secs: float = 3.0, interval: float = 0.02) -> bool:

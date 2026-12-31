@@ -362,7 +362,6 @@ async def test_export_members_csv_keeps_columns_for_members_without_profile(app_
     # without one — the columns must survive the missing row, not vanish with it.
     from sqlalchemy import delete
 
-    from src.db.session import SessionFactory
     from src.models.user_profile import UserProfile
     from src.models.workspace import User
 
@@ -508,7 +507,6 @@ def test_export_csv_leaves_safe_values_untouched():
 @pytest.mark.parametrize("lead", ["=", "＝", "＋", "－", "＠"])
 async def test_export_members_csv_neutralises_injected_display_name(app_client, lead):
     """End to end: a formula-shaped display_name is prefixed in the response."""
-    from src.db.session import SessionFactory
     from src.models.workspace import User
 
     client, h, ws, conv = await _setup(app_client)
@@ -554,7 +552,6 @@ async def test_search_export_permission_check_ignores_suspended_member(app_clien
     """#300: `_can` decides whether job rows reach the caller, so a suspended
     member's row must not count as a membership there."""
     from src.core.permissions import JOB_READ
-    from src.db.session import SessionFactory
     from src.services.search_export import SearchExportService
     from tests.conftest import auth_headers
 

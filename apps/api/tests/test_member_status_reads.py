@@ -16,7 +16,6 @@ import inspect
 import re
 from pathlib import Path
 
-import pytest
 from sqlalchemy import func, select
 
 from src.db.session import SessionFactory
@@ -28,20 +27,6 @@ _OPEN_STATUS_COMPARISON = re.compile(r"WorkspaceMember\.status\s*[!=]=\s*['\"]ac
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src"
 
-# Set by the test before any helper reads it, so `_set_member_status` does not
-# have to thread the workspace through every call.
-_WS_ID = [None]
-
-
-@pytest.fixture
-def ws_slot():
-    """Hand the test the list `_set_member_status` reads, and put its entry back
-    when the test ends, so a failed assert cannot leak the id into the next one.
-    """
-    original = _WS_ID[0]
-    yield _WS_ID
-    _WS_ID[0] = original
-
 
 async def _user_id(email: str) -> str:
     from src.models.workspace import User
@@ -50,7 +35,7 @@ async def _user_id(email: str) -> str:
         return (await session.execute(select(User).where(User.email == email))).scalar_one().id
 
 
-async def _set_member_status(email: str, status: str) -> None:
+async def _set_member_status(ws_id: str, email: str, status: str) -> None:
     """Put a workspace member's row into `status`.
 
     No API writes `invited`, and suspending goes through a manager action, so
@@ -63,7 +48,7 @@ async def _set_member_status(email: str, status: str) -> None:
         member = (
             await session.execute(
                 select(WorkspaceMember).where(
-                    WorkspaceMember.workspace_id == _WS_ID[0], WorkspaceMember.user_id == user.id
+                    WorkspaceMember.workspace_id == ws_id, WorkspaceMember.user_id == user.id
                 )
             )
         ).scalar_one()
@@ -142,7 +127,7 @@ def test_no_open_member_status_comparison_remains():
     assert offenders == [], f"member status compared against a bare literal at {offenders}"
 
 
-async def test_non_active_status_is_excluded_at_every_read(app_client, ws_slot):
+async def test_non_active_status_is_excluded_at_every_read(app_client):
     """Both non-active statuses lose every membership read; `active` keeps them.
 
     One assertion per swept site, so a site that stops consulting the table, or a
@@ -151,7 +136,6 @@ async def test_non_active_status_is_excluded_at_every_read(app_client, ws_slot):
     client = app_client
     owner = await register_user(client, "reads-owner@example.com")
     ws = await create_workspace(client, owner)
-    ws_slot[0] = ws["id"]
     peer = await register_user(client, "reads-peer@example.com")
     await _join(client, peer, await _invite(client, owner, ws, "reads-peer@example.com"))
     target = await register_user(client, "reads-target@example.com")
@@ -160,7 +144,7 @@ async def test_non_active_status_is_excluded_at_every_read(app_client, ws_slot):
     target_id = await _user_id("reads-target@example.com")
 
     for status in ("suspended", "invited"):
-        await _set_member_status("reads-target@example.com", status)
+        await _set_member_status(ws["id"], "reads-target@example.com", status)
         label = f"status={status}"
 
         # services/workspaces.py list_workspaces + api/routes/workspaces.py list filter.
