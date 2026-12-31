@@ -56,8 +56,8 @@ def cookie_secure_for(request: Request | None = None) -> bool:
 
     Explicit REFRESH_COOKIE_SECURE wins; otherwise https requests get Secure
     even when ENVIRONMENT says development (e.g. prod misconfig serving TLS
-    behind a plain-http app server), and plain-http requests skip it so the
-    cookie still stores."""
+    behind a plain-http app server), and plain-http requests skip it only when
+    ENVIRONMENT is development or test, so the cookie still stores there."""
     if settings.refresh_cookie_secure is not None:
         return settings.refresh_cookie_secure
     if _is_https_request(request):

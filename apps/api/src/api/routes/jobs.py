@@ -224,13 +224,13 @@ async def _require_run_access(
 
     An API key is authorized by its own permission list and stays inside its
     own workspace — never by the creator's role, and never over a global run.
-    A key outside the run's workspace gets the same deployment-admin refusal as
-    a global run and as a lookup miss, so no pair of those states is readable
-    from the answer it gets; a session user who is not a member gets 403. A key
-    that passes spends one unit of its usage quota, the same charge
-    require_permission makes, and `response` is what makes that charge
-    observable (the quota headers) — so callers must thread their own
-    Response through, never drop it.
+    Outside the run's workspace it gets the same deployment-admin refusal as for
+    a global run and a lookup miss, so no pair of those is readable from the
+    answer. Inside it, a key without jobs:read is told so, which does reveal the
+    id exists there: the trade `_require_job_access` documents. A session user
+    who is not a member gets 403. A key that passes spends one unit of its usage
+    quota, and `response` makes that charge observable (the quota headers) — so
+    callers must thread their own Response through, never drop it.
     """
     if run.workspace_id is None:
         require_deployment_admin(principal)

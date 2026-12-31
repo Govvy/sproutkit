@@ -62,10 +62,13 @@ by neither uvicorn nor this code, so a proxy configured to send only
 ## Client scheme attribution
 
 `cookie_secure_for()` (`apps/api/src/core/security/cookies.py`) sets `Secure`
-on the refresh cookie only for HTTPS sessions, reading the scheme from
-`request.url.scheme` or the leftmost `X-Forwarded-Proto`. A TLS-terminating
-load balancer ends HTTPS and forwards plain HTTP to nginx, so nginx's `$scheme`
-is always `http`; without a fix the API never sees `https` and skips `Secure`.
+on the refresh cookie for HTTPS sessions, reading the scheme from
+`request.url.scheme` or the leftmost `X-Forwarded-Proto`. For a request it sees
+as plain HTTP it still sets `Secure`, unless `ENVIRONMENT` is `development` (the
+default) or `test`; `REFRESH_COOKIE_SECURE`, when set, overrides both. A
+TLS-terminating load balancer ends HTTPS and forwards plain HTTP to nginx, so
+nginx's `$scheme` is always `http`; without a fix the API never sees `https`,
+and a deployment left on `ENVIRONMENT=development` skips `Secure`.
 
 `infra/docker/nginx.conf` fixes this on the `/api/` and `/api/v1/ws` locations.
 It proves the requesting peer is a proxy this deployment trusts — a
@@ -76,7 +79,10 @@ a peer forwards that peer's `X-Forwarded-Proto` (leftmost entry of a chain,
 client that forges the header straight at nginx, falls back to the local
 `$scheme`, so a spoofed `https` cannot upgrade a plain-HTTP request. Inside a
 cloud VPC the set is wider than the compose subnet — every RFC1918 peer can
-reach it — and an IPv6 peer matches no entry and is therefore untrusted.
+reach it — and an IPv6 peer matches no entry and is therefore untrusted. Behind
+an IPv6 load balancer the API sees every HTTPS session as `http`, so a
+deployment left on `ENVIRONMENT=development` omits `Secure` with no error. Add
+the load balancer's IPv6 range to the set, and set `ENVIRONMENT=production`.
 
 Edit the trust set before going public. nginx has no env-configurable `geo`, so
 edit the ranges in `infra/docker/nginx.conf`: for a load balancer inside a
