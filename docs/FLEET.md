@@ -99,7 +99,7 @@ repository. The fleet workflows and fleet jobs run only when the repository vari
 
 | Job | What it runs | Kind | Adopt on its own |
 |---|---|---|---|
-| `api-lint` | `ruff check` and `ruff format --check` in `apps/api` | Generic | Copy the job. |
+| `api-lint` | `make api-lint`: `ruff check` and `ruff format --check` in `apps/api` and `scripts/dev.py` | Generic | Copy the job and the `api-lint` make target. |
 | `api-test` | `pytest` in `apps/api` | Generic | Copy the job. |
 | `db-check` | `make db-check` (migration heads and model drift) | Generic | Copy the job and `scripts/db-check.sh`. |
 | `conventions-check` | `make conventions-check`: the script-enforceable `CONV-*` rules in `docs/architecture/CONVENTIONS.md` | Generic | Copy the job and `scripts/check-conventions.sh`. |

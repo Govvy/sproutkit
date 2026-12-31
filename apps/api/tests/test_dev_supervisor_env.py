@@ -3,7 +3,6 @@ and must allowlist every loopback name vite serves (127.0.0.1 as well as
 localhost) so the CSRF check accepts the proxied refresh call."""
 
 import importlib.util
-import os
 from pathlib import Path
 
 import pytest
@@ -11,8 +10,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def _load_dev():
-    spec = importlib.util.spec_from_file_location("dev_supervisor", ROOT / "scripts" / "dev.py")
+def _load_dev(path=ROOT / "scripts" / "dev.py"):
+    spec = importlib.util.spec_from_file_location("dev_supervisor", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -82,10 +81,27 @@ def test_user_entries_are_whitespace_stripped(tmp_path, monkeypatch):
     assert all(cookies._origin_allowed(o) for o in origins if "*" not in o)
 
 
-def test_web_port_defaults_to_the_constant(monkeypatch):
+def test_web_port_defaults_to_the_constant(tmp_path, monkeypatch):
+    """Run a copy with another constant: comparing the two values in the real
+    file also passes when `WEB_PORT` falls back to its own "5173" literal."""
     monkeypatch.delenv("WEB_PORT", raising=False)
+    source = (ROOT / "scripts" / "dev.py").read_text()
+    constant = 'DEFAULT_WEB_PORT = "5173"'
+    assert source.count(constant) == 1
+    probe = tmp_path / "dev_probe.py"
+    probe.write_text(source.replace(constant, 'DEFAULT_WEB_PORT = "9999"'))
+    assert _load_dev(probe).WEB_PORT == "9999"
+
+
+def test_the_default_port_is_listed_once(tmp_path, monkeypatch):
+    """`make dev` with no override passes the default port as `web_port` too."""
     dev = _load_dev()
-    assert dev.WEB_PORT == dev.DEFAULT_WEB_PORT
+    monkeypatch.setattr(dev, "ROOT", str(tmp_path))
+    monkeypatch.delenv("CORS_ORIGINS", raising=False)
+    assert dev.dev_allowed_origins(dev.DEFAULT_WEB_PORT) == [
+        f"http://localhost:{dev.DEFAULT_WEB_PORT}",
+        f"http://127.0.0.1:{dev.DEFAULT_WEB_PORT}",
+    ]
 
 
 def test_default_web_port_drives_the_allowed_origins(tmp_path, monkeypatch):
@@ -106,6 +122,6 @@ def test_shell_env_wins_over_file(tmp_path, monkeypatch):
     dev = _load_dev()
     monkeypatch.setattr(dev, "ROOT", str(tmp_path))
     monkeypatch.setenv("CORS_ORIGINS", "https://a.example.com")
-    assert (os.environ.get("CORS_ORIGINS") or dev.api_env_file("CORS_ORIGINS")).split(",") == [
-        "https://a.example.com"
-    ]
+    origins = dev.dev_allowed_origins("5318")
+    assert "https://a.example.com" in origins
+    assert "from-file" not in origins
