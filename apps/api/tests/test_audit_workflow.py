@@ -417,9 +417,11 @@ def test_image_cmd_carries_proxy_flags():
     with a loopback-only default: outside compose nothing remote is trusted
     until the operator names the proxy.
     """
-    cmd = re.search(r"^CMD (.+)$", DOCKERFILE_API.read_text(), re.MULTILINE)
-    assert cmd, "no CMD line in Dockerfile.api"
-    line = cmd.group(1)
+    # Only the last stage ships, and Docker runs the last CMD in it.
+    runtime = re.split(r"^FROM ", DOCKERFILE_API.read_text(), flags=re.MULTILINE)[-1]
+    cmds = re.findall(r"^CMD (.+)$", runtime, re.MULTILINE)
+    assert len(cmds) == 1, f"want exactly one CMD in the runtime stage of Dockerfile.api: {cmds}"
+    line = cmds[0]
     default = re.search(r'--forwarded-allow-ips=\\"\$\{FORWARDED_ALLOW_IPS:-([^}]+)\}\\"', line)
     assert default, (
         f"image CMD must wire --forwarded-allow-ips to FORWARDED_ALLOW_IPS, "
@@ -841,6 +843,7 @@ async def test_create_many_logs_the_recipients_a_redelivery_drops(caplog):
                 == []
             )
 
+    assert len(records()) == 2, [r.getMessage() for r in records()]
     partial, full = records()
     assert source_event_id in partial.getMessage()
     assert source_event_id in full.getMessage()
