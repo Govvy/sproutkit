@@ -2,7 +2,7 @@ import { PlusCircle } from "lucide-react";
 import { Link } from "react-router";
 
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
+import { Card, CARD_TITLE_CLASSES, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
 
 /** What a user who cannot create a workspace is told to do instead. */
 export const ASK_AN_ADMIN = "Ask an administrator to add you to it.";
@@ -32,12 +32,11 @@ export function NoWorkspaceCard({
     <Card>
       <CardHeader>
         {/* CardTitle renders a div, so the title is spelled out as a heading
-            with the classes CardTitle applies; card-title-classes.test.ts
-            keeps the copy in step with the primitive. */}
+            with the classes CardTitle applies. */}
         {headingLevel === 2 ? (
-          <h2 className="font-semibold leading-none tracking-tight">No workspace yet</h2>
+          <h2 className={CARD_TITLE_CLASSES}>No workspace yet</h2>
         ) : (
-          <h1 className="font-semibold leading-none tracking-tight">No workspace yet</h1>
+          <h1 className={CARD_TITLE_CLASSES}>No workspace yet</h1>
         )}
         <CardDescription>
           {single

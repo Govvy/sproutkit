@@ -415,9 +415,7 @@ export function InboxPage() {
   const participantNames = useMemo(
     () =>
       (selectedConversation?.participants ?? []).map((p) =>
-        getDisplayNameFromRow(
-          p as unknown as { display_name: string; first_name?: string | null; last_name?: string | null },
-        ),
+        getDisplayNameFromRow(p),
       ),
     [selectedConversation],
   );
@@ -904,10 +902,8 @@ export function InboxPage() {
                         <span className="text-muted-foreground shrink-0 text-[11px]">{formatListTime(c.last_message_at)}</span>
                         <div className="flex min-w-0 -space-x-1">
                           {c.participants.slice(0, 3).map((p) => {
-                            const name = getDisplayNameFromRow(
-                              p as unknown as { display_name: string; first_name?: string | null; last_name?: string | null },
-                            );
-                            const pEmail = (p as unknown as { email?: string | null }).email ?? null;
+                            const name = getDisplayNameFromRow(p);
+                            const pEmail = p.email ?? null;
                             return (
                               <UserAvatar
                                 key={p.id}
@@ -1104,10 +1100,8 @@ export function InboxPage() {
                       )}
                       <div className="mt-1 flex flex-wrap items-center gap-1">
                         {selectedConversation.participants.slice(0, 2).map((p) => {
-                          const name = getDisplayNameFromRow(
-                            p as unknown as { display_name: string; first_name?: string | null; last_name?: string | null },
-                          );
-                          const pEmail = (p as unknown as { email?: string | null }).email ?? null;
+                          const name = getDisplayNameFromRow(p);
+                          const pEmail = p.email ?? null;
                           const clickable = p.id !== identity?.id;
                           const badgeInner = (
                             <Badge
@@ -1136,8 +1130,8 @@ export function InboxPage() {
                                 avatarUrl={p.avatar_url}
                                 sizeClassName="h-4 w-4"
                                 fallbackClassName="text-[8px]"
-                                firstName={(p as unknown as { first_name?: string | null }).first_name ?? null}
-                                lastName={(p as unknown as { last_name?: string | null }).last_name ?? null}
+                                firstName={p.first_name ?? null}
+                                lastName={p.last_name ?? null}
                                 onClick={p.id === identity?.id ? undefined : () => setSelectedUser({ userId: p.id, fallback: { display_name: name, email: pEmail, avatar_url: p.avatar_url } })}
                               />
                               {name}
@@ -1161,7 +1155,7 @@ export function InboxPage() {
                               <TooltipContent side="bottom" align="start" className="max-w-[260px]">
                                 <div className="flex flex-col gap-1 text-xs">
                                   {selectedConversation.participants.map((p) => {
-                                    const name = getDisplayNameFromRow(p as unknown as { display_name: string; first_name?: string | null; last_name?: string | null });
+                                    const name = getDisplayNameFromRow(p);
                                     return (
                                       <span key={p.id} className="truncate">
                                         {name}
