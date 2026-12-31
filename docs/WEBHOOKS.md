@@ -62,7 +62,7 @@ deliveries on `correlation_id`, not `occurred_at` proximity.
 
 ## Verifying signatures
 
-`signature = "sha256:" + hex(HMAC_SHA256(secret, timestamp + "." + raw_body))`
+`signature = "sha256=" + hex(HMAC_SHA256(secret, timestamp + "." + raw_body))`
 where `timestamp` is the `X-Webhook-Timestamp` value verbatim and `raw_body`
 is the exact request bytes. Compare with a constant-time equality check.
 
@@ -85,6 +85,8 @@ Any 2xx is success. Anything else (non-2xx, timeout after 10s, connection
 error) retries with backoff after attempt N of 1m, 5m, 30m, 2h, 12h; the 6th
 attempt is the last and a failure there marks the delivery `exhausted`.
 Failed attempts record `response_status` / `error` on the delivery row.
+If the API stops during an attempt, the delivery is sent again about five
+minutes later, so the receiver can see it twice.
 `POST …/deliveries/{id}/redeliver` resets a failed/exhausted delivery to
 `pending` (with a best-effort immediate attempt).
 
