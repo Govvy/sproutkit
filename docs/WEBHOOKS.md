@@ -227,7 +227,10 @@ over 100 characters.
   `/api/v1/webhooks/deliveries/{delivery_id}/redeliver` entry from
   `ACTION_ALLOWLIST`.
 - `apps/api/tests/test_roles.py`: remove the four `webhook:*` entries from
-  the expected owner permissions.
+  the expected owner permissions. In
+  `test_every_workspace_route_declares_permission_guard`, lower the three
+  route counts by the 11 webhook routes (at `2e259b1c`: 138 to 127, and 67
+  to 56 twice). The assertion message shows the number to use.
 - `apps/api/tests/test_uuid_ids.py`: remove the four `/api/v1/webhooks/...`
   cases and `services/webhooks.py` from the comment above them.
 - `apps/api/tests/test_workspace_delete_cascade.py`: remove the model
