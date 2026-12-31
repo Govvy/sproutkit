@@ -113,7 +113,7 @@ one, so rotate during a quiet window or tolerate one overlap.
 This section removes webhooks from a project seeded from the template:
 code, tests, docs and the two tables. It was written and followed end to end
 on a scratch branch from `dev` at `6087c0e9`; steps 1 to 7 were repeated at
-`e9248f4f`: 11 files deleted, 37 edited and one project migration added. If
+`6260ad91`: 11 files deleted, 37 edited and one project migration added. If
 your seed is older or newer, line positions differ, but the names below still
 find each spot.
 
