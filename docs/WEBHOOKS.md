@@ -111,10 +111,11 @@ one, so rotate during a quiet window or tolerate one overlap.
 ## Removing webhooks
 
 This section removes webhooks from a project seeded from the template:
-code, tests, docs and the two tables. It was written against `dev` at
-`6087c0e9` and followed end to end on a scratch branch: 11 files deleted,
-36 edited and one project migration added. If your seed is older or
-newer, line positions differ, but the names below still find each spot.
+code, tests, docs and the two tables. It was written and followed end to end
+on a scratch branch from `dev` at `6087c0e9`; steps 1 to 7 were repeated at
+`6260ad91`: 11 files deleted, 36 edited and one project migration added. If
+your seed is older or newer, line positions differ, but the names below still
+find each spot.
 
 The removal deletes this file. Keep a copy open until you finish.
 
@@ -133,13 +134,27 @@ What changes for users:
 
 `make db-new-project` (step 7) diffs a live database against the models,
 so that database must be migrated while the webhook model still exists.
-Use a scratch embedded Postgres so your dev data is untouched, and keep
-this shell open until step 7:
+Use a scratch embedded Postgres so your dev data is untouched.
+`DATABASE_URL` and `USE_SQLITE` take priority over it, also when they come
+from a `.env` file, so override both. From the repository root:
 
 ```bash
+export DATABASE_URL= USE_SQLITE=0
 export EMBEDDED_DB_DIR="$(mktemp -d)"
+(cd apps/api && uv run python -c \
+  'from src.settings import settings; print(settings.resolved_database_url)')
+```
+
+It must print an address that starts with
+`postgresql+asyncpg://postgres:@/postgres?host=`. If it prints anything else,
+stop: the steps below would change that database. Then migrate the scratch database:
+
+```bash
 (cd apps/api && uv run alembic upgrade heads)
 ```
+
+Keep this shell open until the end of step 8. `make db-check` also uses a
+configured `DATABASE_URL` unless this shell overrides it.
 
 ### 2. Delete these files
 
@@ -190,17 +205,24 @@ git rm \
 - `apps/api/src/api/errors.py`: remove `webhooks.py` from the list of
   services in the module docstring.
 
+Re-wrap the comments and docstrings you shortened; `ruff check` rejects lines
+over 100 characters.
+
 ### 4. Edit the API tests
 
 - `apps/api/tests/test_iso_timestamps.py`: in
   `test_job_and_webhook_families_carry_an_offset`, delete the subscription
   `POST`, the `WebhookDelivery` insert and the two `/api/v1/webhooks/...`
   URLs, and rename it `test_job_family_carries_an_offset`. Remove the
-  `WebhookDelivery` import; `ruff check --fix` removes the imports that
-  become unused (`UTC`, `Subjects`).
+  `WebhookDelivery` import; `ruff check --fix` removes the `Subjects`
+  import, which becomes unused.
 - `apps/api/tests/test_list_default_order.py`: delete
   `test_webhook_subscriptions_unsorted_defaults_to_created_at_desc` and its
   import. In the module docstring, "the other six routes" becomes "five".
+- `apps/api/tests/test_crud.py`: the two filter value tables use
+  `WebhookDelivery.response_status` as their integer column. Use
+  `ApiKey.usage_quota` instead (query `usage_quota=ok`) and import `ApiKey`
+  from `src.models.api_key`.
 - `apps/api/tests/test_roles.py`: remove the four `webhook:*` entries from
   the expected owner permissions.
 - `apps/api/tests/test_uuid_ids.py`: remove the four `/api/v1/webhooks/...`
@@ -214,13 +236,6 @@ git rm \
 - `apps/api/tests/test_api_key_security.py` and
   `apps/api/tests/test_service_events.py`: comments only. Drop
   "webhook" from them.
-- `apps/api/tests/test_alembic_v020_upgrade.py`: this one is not about
-  webhooks. Its chained test writes a project migration with
-  `down_revision = "20261120132303"`, the project root. Once you add the
-  drop migration, the root already has a child, so the test sees two
-  project heads and fails. Chain the test migration on the current
-  project head instead: read it from `alembic heads` (the line marked
-  `(project)`), or set it to your drop migration's revision.
 
 ### 5. Edit the web app
 
@@ -274,7 +289,7 @@ git rm \
 Template migration `0008` creates the tables and stays in the template
 chain. Never edit it. Drop the tables in a project migration instead.
 
-In the shell from step 1:
+In the shell from step 1 (in a new shell, run step 1 again, check included):
 
 ```bash
 make db-new-project m="drop webhooks"
@@ -307,17 +322,19 @@ Check the migration both ways on Postgres and SQLite. With two heads,
 name revisions explicitly; `-1` is ambiguous:
 
 ```bash
-cd apps/api
-uv run alembic upgrade heads
-uv run alembic downgrade <revision before the drop>
-uv run alembic upgrade heads
+(cd apps/api \
+  && uv run alembic upgrade heads \
+  && uv run alembic downgrade <revision before the drop> \
+  && uv run alembic upgrade heads)
 ```
 
-For SQLite, set `DATABASE_URL=sqlite+aiosqlite:////tmp/drop-check.db`.
+For SQLite, run `export DATABASE_URL="sqlite+aiosqlite:///$EMBEDDED_DB_DIR/drop.db"`,
+repeat the three commands, then run `export DATABASE_URL=` again.
 
 ### 8. Check
 
-Each must pass:
+Each must pass. Run `ruff format src tests` in `apps/api` first if the
+format check reports blank lines that the deletions left:
 
 ```bash
 make db-check
@@ -331,7 +348,7 @@ make conventions-check
 Then look for what is left:
 
 ```bash
-git grep -l -i webhook -- . ':!specs' ':!docs/product' ':!CHANGELOG.md'
+git grep --untracked -l -i webhook -- . ':!specs' ':!docs/product' ':!CHANGELOG.md'
 ```
 
 The excluded paths are the template's own records, not your app:
@@ -365,8 +382,6 @@ You take updates with `make upstream-pull TAG=vX.Y.Z` (`docs/UPGRADING.md`
 - New references can merge without a conflict: a new file, a test or a
   doc line. After every update, run the `git grep` above and remove
   anything new, then run step 8.
-- A release that changes `apps/api/tests/test_alembic_v020_upgrade.py`
-  can undo your step 4 change to it. Check it after the merge.
 - A template migration that alters `webhook_subscriptions` or
   `webhook_deliveries` would fail on your database, because the tables
   are gone. Check the `db` release notes for those tables before you
