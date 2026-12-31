@@ -934,6 +934,24 @@ class WorkspaceService:
 
     # ------------------------------------------------------------- invitations
 
+    async def require_can_invite_to(self, workspace_id: str, role: Role, *, actor: User) -> None:
+        """Refuse an invitation into a role above the actor's own.
+
+        Managers may assign any role but owner (`set_member_role`), so they are
+        not capped. Anyone else who can invite could otherwise invite a second
+        account of theirs as admin. The route calls this, not `create_invitation`,
+        because the seed also invites on behalf of a suspended owner.
+        """
+        _, actor_role = await self._require_active_member(workspace_id, actor)
+        if is_manager_role_name(actor_role.name):
+            return
+        denied = sorted(set(role.permissions) - set(actor_role.permissions))
+        if denied:
+            raise WorkspaceForbidden(
+                f"cannot grant permissions you do not have: {', '.join(denied)}",
+                code="permission_not_held",
+            )
+
     async def create_invitation(
         self,
         *,
