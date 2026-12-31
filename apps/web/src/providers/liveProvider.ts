@@ -2,6 +2,7 @@ import type { LiveProvider } from "@refinedev/core";
 
 import { tokenStore } from "../utils/storage";
 import { applyMessageCreated, applyNotificationCreated, refetchLiveData } from "./liveCache";
+import { dispatch, liveChannels } from "./liveDispatch";
 
 // Same-origin WebSocket: in dev the vite proxy forwards /api/v1/ws to the
 // backend (works through outer proxies and locally); in production nginx does
@@ -18,17 +19,11 @@ const PING_INTERVAL_MS = 25_000;
 // turn every client into a synchronized reconnect storm.
 const RECONNECT_DELAYS_MS = [1_000, 2_000, 5_000, 10_000];
 
-export type LiveEventHandler = (event: { type: string; ids: string[]; data?: unknown }) => void;
-
-/** Channel names the inbox components subscribe to. */
-export const liveChannels = {
-  notifications: "resources/notifications",
-  conversations: "resources/conversations",
-  conversationMessages: (conversationId: string) =>
-    `resources/conversations/${conversationId}/messages`,
-} as const;
-
 type Callback = (params: { type: string; payload: { ids?: string[]; data?: unknown } }) => void;
+
+export type LiveEventHandler = Callback;
+
+export { liveChannels };
 
 const callbacks = new Map<string, Set<Callback>>();
 let ws: WebSocket | null = null;
@@ -106,7 +101,7 @@ function connect(): void {
       return;
     }
     if (!message?.event || message.event === "pong") return;
-    dispatch(message.event, message.data);
+    receive(message.event, message.data);
   };
 
   ws.onclose = (event) => {
@@ -123,21 +118,10 @@ function emit(channel: string, type: string, data: unknown): void {
   listeners?.forEach((callback) => callback({ type, payload: { data } }));
 }
 
-function dispatch(event: string, data: unknown): void {
-  if (event === "notification.created") {
-    applyNotificationCreated(data);
-    emit(liveChannels.notifications, "created", data);
-  } else if (event === "message.created") {
-    applyMessageCreated(data);
-    const conversationId = (data as { conversation_id?: string } | undefined)?.conversation_id;
-    emit(liveChannels.conversations, "updated", data);
-    if (conversationId) {
-      emit(liveChannels.conversationMessages(conversationId), "created", data);
-      emit("resources/messages", "created", data);
-    }
-  } else if (event === "conversation.renamed") {
-    emit(liveChannels.conversations, "updated", data);
-  }
+function receive(event: string, data: unknown): void {
+  if (event === "notification.created") applyNotificationCreated(data);
+  else if (event === "message.created") applyMessageCreated(data);
+  dispatch(event, data, emit);
 }
 
 // Reconnect with the fresh token on login/refresh; drop the socket on logout.
@@ -153,10 +137,10 @@ tokenStore.onTokensChanged(() => {
  */
 export function subscribeLive(channel: string, handler: LiveEventHandler): () => void {
   if (!callbacks.has(channel)) callbacks.set(channel, new Set());
-  callbacks.get(channel)!.add(handler as unknown as Callback);
+  callbacks.get(channel)!.add(handler);
   connect();
   return () => {
-    callbacks.get(channel)?.delete(handler as unknown as Callback);
+    callbacks.get(channel)?.delete(handler);
   };
 }
 
