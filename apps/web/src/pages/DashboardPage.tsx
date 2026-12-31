@@ -108,7 +108,7 @@ export function DashboardPage() {
     <div className="flex flex-col gap-6">
       <div className="flex items-start justify-between gap-4">
         <div>
-          <h1 className="text-3xl font-bold tracking-tight">{workspace?.name ?? "Workspace"}</h1>
+          <h1 className="text-3xl font-bold tracking-tight">{workspace.name}</h1>
           <p className="text-muted-foreground mt-1">
             Manage your team and collaborate effectively.
           </p>

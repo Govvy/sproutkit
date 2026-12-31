@@ -14,9 +14,10 @@ export const assignableRoles = (roles: Role[]): Role[] =>
 // leaves both MembersPage pickers short of the full role list. `pickable` is the
 // workspace total minus the owner rows this page holds, which is the workspace's
 // owner count only because `_ROLE_RANK` ranks every owner row at 0, so page 1
-// holds all of them; a missing `X-Total-Count` makes the total 0, so it is
-// floored at 0 rather than going negative. That total is unknown, so the notice
-// stays suppressed.
+// holds all of them as long as the page is not shorter than that count.
+// Without an `X-Total-Count` the workspace total is unknown: simple-rest reports
+// the page length as the total, so the page reads as complete and the notice
+// stays suppressed. The floor covers a total below the owner count.
 export const rolePickerCapNotice = (total: number, roles: Role[]): string | null => {
   const assignable = assignableRoles(roles);
   const pickable = Math.max(0, total - (roles.length - assignable.length));
