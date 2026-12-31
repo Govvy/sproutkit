@@ -233,8 +233,16 @@ file record in this installation's database, whoever created it. The job looks
 at every object under `STORAGE_PREFIX`, or in the whole bucket or directory
 when the prefix is empty. If staging and production share a bucket without
 prefixes, each deletes the other's files on its next run. Use a separate bucket
-for each installation, or a separate prefix for every one of them: one
-installation without a prefix still sees all the others.
+or directory for each installation, or a separate prefix for every one of them:
+one installation without a prefix still sees all the others. Prefixes must not
+be nested: `app` also lists and deletes everything under `app/staging/`.
+
+Set `STORAGE_PREFIX` before an installation stores its first file. File records
+hold keys without the prefix, so after adding or changing it the existing files
+are not found, and the job deletes their records. On an S3 installation that
+already has files, disable the job and move the objects under the new prefix
+first. With local storage, use a separate `STORAGE_DIR` instead: the metadata
+files also hold the full key, so moving files is not enough.
 
 An older or new database has no record of newer files, so they are orphans
 too:
@@ -245,7 +253,8 @@ too:
   restored schedule is already due, so the job runs about 10 seconds after
   start with the default settings, before you can disable it. Files uploaded
   after the database backup are orphans and are deleted. To keep them, start
-  with a copy of the storage, disable the job, then connect the real storage.
+  with a copy of the storage and disable the job. Keep it disabled until the
+  real storage is connected and you have checked that downloads work.
 - **A new database** needs an empty bucket, directory or `STORAGE_PREFIX`.
 
 ## Backup / restore
