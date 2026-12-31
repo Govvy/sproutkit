@@ -147,6 +147,8 @@ async def test_register_disabled_403_and_auth_budget_are_free(app_client, monkey
     forgot-password (IP, email) budget does not throttle register."""
     sent = _capture_sends(monkeypatch)
     monkeypatch.setattr(settings, "auth_rate_limit_max_attempts", 2)
+    # Exactly the two registrations below, so a charged 403 would throttle them.
+    monkeypatch.setattr(settings, "auth_register_rate_limit_max_attempts", 2)
 
     monkeypatch.setattr(settings, "auth_allow_registration", False)
     for _ in range(2):
