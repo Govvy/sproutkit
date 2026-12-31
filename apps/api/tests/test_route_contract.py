@@ -40,14 +40,11 @@ ACTION_ALLOWLIST: dict[tuple[str, str], str] = {
 }
 
 # Temporary allowlist for X-Total-Count without apply_query.
-# TODO(#1826): migrate conversations list endpoints to apply_query.
 XTC_ALLOWLIST: dict[tuple[str, str], str] = {
     ("get", "/api/v1/auth/oauth/identities"): "small list, no pagination",
     ("get", "/api/v1/members/support-users"): "small list, manual sort",
     ("get", "/api/v1/notifications/types"): "static types, no pagination",
     ("get", "/api/v1/demo/widgets"): "demo uses manual pagination",
-    ("get", "/api/v1/conversations"): "TODO(#1826): migrate to apply_query",
-    ("get", "/api/v1/conversations/{conversation_id}/messages"): "TODO(#1826): use apply_query",
 }
 
 
