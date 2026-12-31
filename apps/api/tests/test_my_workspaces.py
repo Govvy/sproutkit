@@ -35,7 +35,6 @@ async def test_session_branch_permissions_match_auth_me(app_client):
     assert me.status_code == 200, me.text
     row = next(r for r in lst.json() if r["id"] == ws["id"])
     nested = next(r for r in me.json()["workspaces"] if r["id"] == ws["id"])
-    assert row["permissions"] == nested["permissions"]
     assert row["permissions"], f"expected non-empty owner perms, got {row}"
     assert (row["role"], row["permissions"]) == (nested["role"], nested["permissions"])
 

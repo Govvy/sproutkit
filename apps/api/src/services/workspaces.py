@@ -78,7 +78,8 @@ _TRANSFER_ELIGIBLE: dict[str, bool] = {
 # an idempotent no-op stays a 200 and an undecided status is refused instead of
 # silently inheriting today's meaning. Mirrors `SUSPEND_ALLOWED` /
 # `REACTIVATE_ALLOWED` in `apps/web/src/pages/member-actions.ts`; pinned by
-# `test_suspend_and_reactivate_decide_every_member_status`.
+# `test_suspend_and_reactivate_decide_every_member_status`. All three tables are
+# compared with the web copy by `tests/test_member_status_table_parity.py`.
 _SUSPEND_ALLOWED: dict[str, bool] = {
     MemberStatus.ACTIVE.value: True,
     MemberStatus.INVITED.value: True,
@@ -1365,6 +1366,8 @@ class WorkspaceService:
         actor: User,
         ip_address: str | None = None,
     ) -> Role:
+        # New writes only: a name stored with padding before this rule keeps it, and
+        # a lookup by the trimmed name misses that role until it is renamed.
         name = name.strip()
         if not name:
             raise WorkspaceError("role name cannot be blank", code="role_name_blank")

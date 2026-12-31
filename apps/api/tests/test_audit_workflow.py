@@ -260,7 +260,7 @@ async def test_audit_row_ignores_forwarded_for_without_proxy_middleware(app_clie
     await app_client.post(
         "/api/v1/auth/register",
         json={
-            "email": "audit5@example.com",
+            "email": "audit10@example.com",
             "password": "Password123!",
             "first_name": "Audit",
             "last_name": "User",

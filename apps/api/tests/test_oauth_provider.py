@@ -187,7 +187,9 @@ class _StubIdP:
                 self.wfile.write(body)
 
             # `raw` sends text verbatim; without it the payload is JSON, so a bare
-            # str stays a JSON string rather than becoming an unparseable body.
+            # str stays a JSON string rather than becoming an unparseable body. The
+            # JSON content type then does not describe the body, on purpose: the
+            # client has to cope with a provider that sends one.
             def _send(self, code: int, payload: Any, raw: str | None = None) -> None:
                 body = raw.encode() if raw is not None else json.dumps(payload).encode()
                 self._send_raw(code, body)
@@ -1025,7 +1027,7 @@ async def test_exchange_code_posts_grant_and_returns_tokens(provider, idp):
 
 
 async def test_exchange_code_raises_on_provider_error(provider, idp, caplog):
-    with caplog.at_level("WARNING", logger="src.services.oauth"):
+    with caplog.at_level(logging.WARNING, logger="src.services.oauth"):
         with pytest.raises(OAuthError, match="code exchange failed"):
             await exchange_code(
                 provider,
@@ -1042,7 +1044,7 @@ async def test_exchange_code_flattens_cr_in_the_logged_provider_body(provider, i
     """A bare CR overwrites the line it lands on, so it is flattened like the LF."""
     idp.token_error_body = '{"error": "invalid_grant\rforged: 500"}'
     try:
-        with caplog.at_level("WARNING", logger="src.services.oauth"):
+        with caplog.at_level(logging.WARNING, logger="src.services.oauth"):
             with pytest.raises(OAuthError, match="code exchange failed"):
                 await exchange_code(
                     provider,
@@ -1064,7 +1066,7 @@ async def test_claims_from_id_token_flattens_cr_in_the_logged_failure(provider, 
     only it into the message; an unknown `kid` raises fixed strings."""
     evil = "x\rforged:\n500"
     token = idp.mint(kid=evil, extra_headers={"crit": [evil], evil: True})
-    with caplog.at_level("WARNING", logger="src.services.oauth"):
+    with caplog.at_level(logging.WARNING, logger="src.services.oauth"):
         assert await claims_from_id_token(provider, idp.doc, token, cache) is None
     assert "x forged: 500" in caplog.text
     assert "\r" not in caplog.text

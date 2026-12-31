@@ -181,6 +181,8 @@ async def list_workspaces(
     stmt = stmt.offset(spec.offset).limit(spec.limit)
     rows = await db.execute(stmt)
     memberships = await service.list_workspaces(user.id)
+    # Both queries return active memberships only, so `.get()` below can miss only
+    # when a membership ends between them.
     roles_by_ws = {w.id: role.name for w, role, _ in memberships}
     joined_by_ws = {w.id: m.created_at for w, _, m in memberships}
     perms_by_ws = {w.id: role.permissions for w, role, _ in memberships}
