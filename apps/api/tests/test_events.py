@@ -354,3 +354,25 @@ async def test_workflow_registry_covers_all_subjects(app_client):
         )
     for subject in registered:
         assert subject in ALL, f"registered subject {subject!r} is not in ALL"
+
+
+async def test_nats_client_never_stops_reconnecting(monkeypatch):
+    """A long NATS outage must not close the client for good.
+
+    CI has no NATS server, so this pins the option instead of an outage.
+    """
+    import nats
+
+    from src.events.nats import NatsEventBus
+
+    options: dict = {}
+
+    async def connect(_url, **kwargs):
+        options.update(kwargs)
+        raise ConnectionError("no server in this test")
+
+    monkeypatch.setattr(nats, "connect", connect)
+    with pytest.raises(ConnectionError):
+        await NatsEventBus("nats://unused:4222").start()
+    # nats-py enforces only a positive limit.
+    assert options.get("max_reconnect_attempts") == -1
