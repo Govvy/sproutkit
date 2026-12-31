@@ -113,7 +113,7 @@ one, so rotate during a quiet window or tolerate one overlap.
 This section removes webhooks from a project seeded from the template:
 code, tests, docs and the two tables. It was written and followed end to end
 on a scratch branch from `dev` at `6087c0e9`; steps 1 to 7 were repeated at
-`6260ad91`: 11 files deleted, 36 edited and one project migration added. If
+`e9248f4f`: 11 files deleted, 37 edited and one project migration added. If
 your seed is older or newer, line positions differ, but the names below still
 find each spot.
 
@@ -241,6 +241,8 @@ over 100 characters.
 
 - `apps/web/src/App.tsx`: remove the two page imports, the `webhooks`
   resource and the `webhooks/create` and `webhooks` routes.
+- `apps/web/src/app-routes.test.ts`: remove `"webhooks"` from the expected
+  create resources.
 - `apps/web/src/providers/accessControlProvider.ts`: remove the
   `webhooks` entry.
 - `apps/web/src/providers/resourcePaths.ts`: remove the `webhooks` entry
