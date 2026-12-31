@@ -112,8 +112,8 @@ one, so rotate during a quiet window or tolerate one overlap.
 
 This section removes webhooks from a project seeded from the template:
 code, tests, docs and the two tables. It was written and followed end to end
-on a scratch branch from `dev` at `6087c0e9`; steps 1 to 7 were repeated at
-`6260ad91`: 11 files deleted, 37 edited and one project migration added. If
+on a scratch branch from `dev` at `6087c0e9`; the steps were repeated at
+`2e259b1c`: 11 files deleted, 38 edited and one project migration added. If
 your seed is older or newer, line positions differ, but the names below still
 find each spot.
 
@@ -223,6 +223,9 @@ over 100 characters.
   `WebhookDelivery.response_status` as their integer column. Use
   `ApiKey.usage_quota` instead (query `usage_quota=ok`) and import `ApiKey`
   from `src.models.api_key`.
+- `apps/api/tests/test_route_contract.py`: remove the
+  `/api/v1/webhooks/deliveries/{delivery_id}/redeliver` entry from
+  `ACTION_ALLOWLIST`.
 - `apps/api/tests/test_roles.py`: remove the four `webhook:*` entries from
   the expected owner permissions.
 - `apps/api/tests/test_uuid_ids.py`: remove the four `/api/v1/webhooks/...`
@@ -336,7 +339,10 @@ repeat the three commands, then run `export DATABASE_URL=` again.
 ### 8. Check
 
 Each must pass. Run `ruff format src tests` in `apps/api` first if the
-format check reports blank lines that the deletions left:
+format check reports blank lines that the deletions left.
+
+In a new terminal, run step 1 again, check included, before these commands:
+`make db-check` runs `alembic upgrade heads` against the selected database.
 
 ```bash
 make db-check
