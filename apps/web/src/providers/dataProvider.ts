@@ -9,6 +9,7 @@ import axios, { type AxiosError, type AxiosRequestConfig } from "axios";
 import dataProviderModule from "@refinedev/simple-rest";
 
 import { tokenStore, workspaceStore, identityStore, getActiveWorkspaceId, returnToStore } from "../utils/storage";
+import { detailMessage } from "../utils/errorMessage";
 import { adminListQuery } from "./adminListQuery";
 import { clearAllCaches, queryClient } from "./queryClient";
 import { hasReadById, resourcePath } from "./resourcePaths";
@@ -150,17 +151,8 @@ function normalizeError(error: AxiosError): AxiosError {
   if (typeof detail === "object" && detail !== null && !Array.isArray(detail)) {
     return error;
   }
-  if (typeof detail === "string" && detail) {
-    error.message = detail;
-  } else if (Array.isArray(detail) && detail.length > 0) {
-    error.message = detail
-      .map((entry) =>
-        typeof entry === "object" && entry !== null && "msg" in entry
-          ? String((entry as { msg: unknown }).msg)
-          : String(entry),
-      )
-      .join("; ");
-  }
+  const readable = detailMessage(detail);
+  if (readable) error.message = readable;
   return error;
 }
 
