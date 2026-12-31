@@ -81,6 +81,14 @@ def test_as_mime_builds_multipart_alternative():
     assert single.get_content_type() == "text/plain"
 
 
+def test_as_mime_sets_date_and_unique_message_id():
+    first, second = (_msg().as_mime("SproutKit <noreply@example.com>") for _ in range(2))
+    assert first["Date"].datetime is not None
+    assert first["Message-ID"].startswith("<")
+    assert first["Message-ID"].endswith("@example.com>")
+    assert first["Message-ID"] != second["Message-ID"]
+
+
 async def test_invalid_address_raises_send_error():
     import pytest
 
