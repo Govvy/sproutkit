@@ -241,8 +241,12 @@ Set `STORAGE_PREFIX` before an installation stores its first file. File records
 hold keys without the prefix, so after adding or changing it the existing files
 are not found, and the job deletes their records. On an S3 installation that
 already has files, disable the job and move the objects under the new prefix
-first. With local storage, use a separate `STORAGE_DIR` instead: the metadata
-files also hold the full key, so moving files is not enough.
+first. With local storage, moving files under a prefix is not enough, because
+the metadata files also hold the full key. Use a separate `STORAGE_DIR`
+instead, in this order: disable the job, stop the API, copy the whole storage
+directory to the new `STORAGE_DIR`, start the API with it, check that downloads
+work, then enable the job. With an empty new directory the job deletes every
+file record.
 
 An older or new database has no record of newer files, so they are orphans
 too:
