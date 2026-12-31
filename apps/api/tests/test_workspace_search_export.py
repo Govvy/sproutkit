@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from src.db.session import SessionFactory
 from src.models.audit import AuditLogEntry
+from src.models.core import Notification
 from src.services.search_export import CSV_RESOURCES
 from tests.conftest import (
     create_workspace,
@@ -198,6 +199,54 @@ async def test_search_hides_jobs_without_jobs_view(app_client):
     )
     assert owner_resp.status_code == 200, owner_resp.text
     assert any(r["type"] == "job" for r in owner_resp.json()["results"])
+
+
+@pytest.mark.parametrize(
+    ("permissions", "expected"),
+    [
+        ([], set()),
+        (["message:read"], {"conversation", "message"}),
+        (["member:read"], {"member"}),
+        (["jobs:read"], {"job"}),
+        (["notification:read"], {"notification"}),
+        (["*"], {"conversation", "message", "member", "job", "notification"}),
+    ],
+)
+async def test_search_with_an_api_key_returns_only_what_the_key_may_read(
+    app_client, permissions, expected
+):
+    """The key acts for its creator, so the creator's access is not enough."""
+    client, h, ws, conv = await _setup(app_client)
+    everything = {"conversation", "message", "member", "job", "notification"}
+    async with SessionFactory() as session:
+        session.add(
+            Notification(
+                workspace_id=ws["id"],
+                user_id=conv["created_by_user_id"],
+                type="info",
+                title="Zebra news",
+                body="",
+            )
+        )
+        await session.commit()
+    created = await client.post(
+        "/api/v1/api-keys",
+        json={"name": "search", "permissions": ["workspace:read", *permissions]},
+        headers=h,
+    )
+    assert created.status_code == 201, created.text
+    key = {"Authorization": f"Bearer {created.json()['key']}", "X-Workspace-ID": ws["id"]}
+
+    async def found(headers: dict) -> set[str]:
+        types: set[str] = set()
+        for q in ("zebra", "teammate", "expire stale"):
+            resp = await client.get("/api/v1/workspaces/search", params={"q": q}, headers=headers)
+            assert resp.status_code == 200, resp.text
+            types |= {r["type"] for r in resp.json()["results"]}
+        return types
+
+    assert await found(h) == everything
+    assert await found(key) == expected
 
 
 async def test_search_escapes_like_wildcards(app_client):
