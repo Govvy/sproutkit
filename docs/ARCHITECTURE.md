@@ -275,6 +275,48 @@ Every user/automatic action publishes an audit event (`audit.entry.created`):
 unacknowledged`, `notification.email_failed`, `job.run_*`. The audit workflow persists them (committed) to
 `audit_log_entries`. `notification.email_failed` carries `details.reason` = `no_recipient | no_email | send_failed`.
 
+### Project realtime events (API to web)
+
+A project delivers its own events to the browser over the same WebSocket.
+
+API, in `apps/api/src/project/workflows.py`: subscribe with `fanout=True`, so
+every replica pushes to the sockets it holds.
+
+```python
+def register_workflows(registry, bus, connection_manager=None, cipher=None) -> None:
+    async def on_thing_updated(payload: dict, metadata) -> None:
+        await connection_manager.push(
+            user_id=payload["user_id"], event="thing.updated", payload=payload
+        )
+
+    registry.register("thing.updated", on_thing_updated, fanout=True)
+```
+
+Publish it from a route or service with
+`await bus.publish("thing.updated", {"user_id": user.id, "id": thing_id}, transient=True)`.
+
+Web, in project code under `apps/web/src/project/`: subscribe to
+`events/<event name>`. The pushed payload is `event.payload.data`.
+
+```ts
+import { subscribeLive } from "../providers/liveProvider";
+
+useEffect(
+  () =>
+    subscribeLive("events/thing.updated", (event) => {
+      const thing = event.payload.data as { id: string };
+      // update state or invalidate a query
+    }),
+  [],
+);
+```
+
+Name events `<resource>.<action>`. The template's own names
+(`notification.created`, `message.created`, `conversation.renamed`,
+`connected`, `pong`) are handled by the template and never reach an `events/`
+channel. Events sent while the socket is disconnected are not replayed, so
+reload state from the API where a missed event matters.
+
 ## 7. Scheduled jobs
 
 Framework-level scheduling with atomic execution, DB-backed definitions and

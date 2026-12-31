@@ -65,10 +65,10 @@ OUT="$(find apps/api/src -name '*.py' -exec perl -0777 -ne '
     print "$ARGV:$line\n";
   }' {} +)"
 report CONV-EVT-02 "publish with a string-literal subject" "$OUT"
-# services/conversations.py:815 builds `Subjects.CONVERSATIONS + ".renamed"`
+# services/conversations.py:803 builds `Subjects.CONVERSATIONS + ".renamed"`
 # behind a dead hasattr fallback (Known deviation).
 OUT="$(nomatch_ok grep -rnE "Subjects\.[A-Z_0-9]+ *\+" apps/api/src \
-  | nomatch_ok grep -v "^apps/api/src/services/conversations.py:815:")"
+  | nomatch_ok grep -v "^apps/api/src/services/conversations.py:803:")"
 report CONV-EVT-02 "subject built by concatenating a Subjects constant" "$OUT"
 
 echo "==> CONV-EVT-05: nats is imported only inside events/"
