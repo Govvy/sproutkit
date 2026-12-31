@@ -12,6 +12,9 @@ ENV VITE_API_URL=$VITE_API_URL VITE_WS_URL=$VITE_WS_URL
 RUN npm run build
 
 FROM nginx:1.27-alpine
-COPY infra/docker/nginx.conf /etc/nginx/conf.d/default.conf
+# The image's entrypoint fills in API_UPSTREAM, and only that, at start. The
+# default is the Compose service; the Helm chart sets its own API service.
+ENV API_UPSTREAM=api:8000 NGINX_ENVSUBST_FILTER=^API_UPSTREAM$
+COPY infra/docker/nginx.conf /etc/nginx/templates/default.conf.template
 COPY --from=build /app/dist /usr/share/nginx/html
 EXPOSE 80

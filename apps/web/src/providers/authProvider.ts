@@ -11,6 +11,7 @@ import {
   setActiveWorkspaceId,
 } from "../utils/storage";
 import { postCredentials } from "../utils/credentialPost";
+import { detailMessage } from "../utils/errorMessage";
 import { clearAllCaches, queryClient } from "./queryClient";
 import { resolveAfterAuthRedirect } from "../lib/postAuthLanding.ts";
 import { projectLandingPath } from "../project/landing";
@@ -26,11 +27,11 @@ const post = async (path: string, body: unknown) => {
   if (!resp.ok) {
     const detail = (await resp.json().catch(() => null))?.detail;
     // Preserve structured details (e.g. the 2FA challenge object) for callers
-    // that branch on them; string details stay plain messages.
+    // that branch on them; string details and 422 validation lists become
+    // readable text, so raw Pydantic JSON never reaches the page.
+    const isObject = typeof detail === "object" && detail !== null && !Array.isArray(detail);
     throw new Error(
-      typeof detail === "string" || detail == null
-        ? detail || `request failed (${resp.status})`
-        : JSON.stringify(detail),
+      isObject ? JSON.stringify(detail) : (detailMessage(detail) ?? `request failed (${resp.status})`),
     );
   }
   return resp.status === 204 ? null : resp.json();

@@ -7,12 +7,16 @@ import hashlib
 import hmac
 import json
 import uuid
+from datetime import timedelta
 
 import httpx
+from sqlalchemy import select
 
+from src.container import Container
+from src.core.dates import now_utc
 from src.db.session import SessionFactory
 from src.events.subjects import Subjects
-from src.models.webhook import WebhookDeliveryStatus
+from src.models.webhook import WebhookDelivery, WebhookDeliveryStatus
 from src.services.webhooks import (
     MAX_ATTEMPTS,
     WebhookService,
@@ -23,6 +27,7 @@ from src.services.webhooks import (
     sign_payload,
     verify_signature,
 )
+from tests.conftest import create_workspace, login, register_user, ws_headers
 
 
 def test_sign_verify_round_trip():
@@ -53,8 +58,6 @@ WS4 = str(uuid.uuid4())
 
 
 async def _service(app):
-    from src.container import Container
-
     assert isinstance(app.state.container, Container)
     store = app.state.container.secret_store
     session = SessionFactory()
@@ -62,10 +65,6 @@ async def _service(app):
 
 
 async def _deliveries(session, workspace_id):
-    from sqlalchemy import select
-
-    from src.models.webhook import WebhookDelivery
-
     rows = await session.execute(
         select(WebhookDelivery).where(WebhookDelivery.workspace_id == workspace_id)
     )
@@ -149,9 +148,35 @@ async def test_fan_out_carries_correlation_id_into_payload(app):
         await session.close()
 
 
-async def test_transfer_produces_two_paired_role_changed_deliveries(app_client):
-    from tests.conftest import create_workspace, login, register_user, ws_headers
+async def test_redelivered_event_is_fanned_out_once(app):
+    """The bus redelivers an event whose handler failed after the fan-out."""
+    workspace_id = str(uuid.uuid4())
+    session, service = await _service(app)
 
+    async def fan_out(event_id: str) -> int:
+        return await fan_out_event(
+            session,
+            subject=Subjects.WORKSPACE_MEMBER_JOINED,
+            payload={"workspace_id": workspace_id},
+            event_id=event_id,
+            correlation_id=None,
+            occurred_at="2026-01-01T00:00:00+00:00",
+        )
+
+    try:
+        for path in ("one", "two"):
+            await service.create_subscription(
+                workspace_id, url=f"https://example.com/{path}", events=["member.joined"]
+            )
+        assert await fan_out("first") == 2
+        assert await fan_out("first") == 0
+        assert await fan_out("second") == 2
+        assert len(await _deliveries(session, workspace_id)) == 4
+    finally:
+        await session.close()
+
+
+async def test_transfer_produces_two_paired_role_changed_deliveries(app_client):
     await register_user(app_client, email="wh-owner@example.com")
     await register_user(app_client, email="wh-heir@example.com")
     owner = await login(app_client, email="wh-owner@example.com")
@@ -293,10 +318,6 @@ async def test_retry_then_exhaustion(app):
             for _ in range(MAX_ATTEMPTS):
                 delivery = (await _deliveries(session, WS3))[0]
                 # Fast-forward past the scheduled retry.
-                from datetime import timedelta
-
-                from src.core.dates import now_utc
-
                 delivery.next_retry_at = now_utc() - timedelta(seconds=1)
                 await session.commit()
                 await dispatch_due(session, service._secrets, client=client)
@@ -308,9 +329,70 @@ async def test_retry_then_exhaustion(app):
         await session.close()
 
 
-async def test_deliver_once_signs_envelope():
-    from src.models.webhook import WebhookDelivery
+async def test_delivery_interrupted_mid_request_is_retried(app, monkeypatch):
+    """A process that stops during the request must not strand the delivery.
 
+    A deploy cancels the dispatcher this way; a crash leaves the same row.
+    """
+    from datetime import timedelta
+
+    from src.core.dates import now_utc
+    from src.services import webhooks
+
+    workspace_id = str(uuid.uuid4())
+    sending = asyncio.Event()
+    sent = 0
+
+    async def hang(request: httpx.Request) -> httpx.Response:
+        sending.set()
+        await asyncio.Event().wait()
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        nonlocal sent
+        sent += 1
+        return httpx.Response(200)
+
+    session, service = await _service(app)
+    try:
+        await service.create_subscription(
+            workspace_id, url="https://example.com/hook", events=["member.joined"]
+        )
+        await fan_out_event(
+            session,
+            subject=Subjects.WORKSPACE_MEMBER_JOINED,
+            payload={"workspace_id": workspace_id},
+            event_id="interrupted",
+            correlation_id=None,
+            occurred_at="2026-01-01T00:00:00+00:00",
+        )
+    finally:
+        await session.close()
+
+    async def dispatch(handler) -> int:
+        async with (
+            SessionFactory() as own,
+            httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client,
+        ):
+            return await dispatch_due(own, service._secrets, client=client)
+
+    interrupted = asyncio.create_task(dispatch(hang))
+    await asyncio.wait_for(sending.wait(), timeout=5)
+    # While the request is in flight, no other replica may send it too.
+    assert await dispatch(accept) == 0
+    interrupted.cancel()
+    await asyncio.gather(interrupted, return_exceptions=True)
+
+    later = now_utc() + timedelta(hours=1)
+    monkeypatch.setattr(webhooks, "now_utc", lambda: later)
+    assert await dispatch(accept) == 1
+    assert sent == 1
+    async with SessionFactory() as own:
+        delivery = (await _deliveries(own, workspace_id))[0]
+    assert delivery.status == WebhookDeliveryStatus.SUCCESS
+    assert delivery.next_retry_at is None
+
+
+async def test_deliver_once_signs_envelope():
     seen: dict = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -341,8 +423,6 @@ async def test_deliver_once_signs_envelope():
 
 
 async def test_api_permission_isolation(app_client):
-    from tests.conftest import create_workspace, login, register_user, ws_headers
-
     await register_user(app_client, email="wh1@example.com")
     tokens = await login(app_client, email="wh1@example.com")
     ws = await create_workspace(app_client, tokens, name="WH One")
@@ -383,8 +463,6 @@ async def test_api_permission_isolation(app_client):
 
 
 async def test_get_subscription_by_id(app_client):
-    from tests.conftest import create_workspace, login, register_user, ws_headers
-
     await register_user(app_client, email="whget1@example.com")
     tokens = await login(app_client, email="whget1@example.com")
     ws = await create_workspace(app_client, tokens, name="WH Get One")
@@ -448,8 +526,6 @@ async def test_get_subscription_by_id(app_client):
 
 
 async def test_private_url_rejected(app_client):
-    from tests.conftest import create_workspace, login, register_user, ws_headers
-
     await register_user(app_client, email="wh3@example.com")
     tokens = await login(app_client, email="wh3@example.com")
     ws = await create_workspace(app_client, tokens, name="WH Three")
@@ -489,3 +565,85 @@ async def test_redeliver_resets_failed(app):
         assert redelivered.next_retry_at is not None
     finally:
         await session.close()
+
+
+def _delivery(subscription_id: str, workspace_id: str = WS1):
+    from datetime import timedelta
+
+    from src.core.dates import now_utc
+    from src.models.webhook import WebhookDelivery
+
+    return WebhookDelivery(
+        id=str(uuid.uuid4()),
+        subscription_id=subscription_id,
+        workspace_id=workspace_id,
+        event_type="member.joined",
+        subject=Subjects.WORKSPACE_MEMBER_JOINED,
+        payload={},
+        next_retry_at=now_utc() - timedelta(seconds=1),
+    )
+
+
+async def test_slow_receiver_holds_up_only_its_own_deliveries(app):
+    calls = {"slow.example.com": 0, "fast.example.com": 0}
+    reached, release = asyncio.Event(), asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        calls[request.url.host] += 1
+        if request.url.host == "slow.example.com":
+            reached.set()
+            await release.wait()
+        return httpx.Response(200)
+
+    session, service = await _service(app)
+    try:
+        for workspace_id, host in ((WS1, "slow"), (WS2, "fast")):
+            sub, _secret = await service.create_subscription(
+                workspace_id, url=f"https://{host}.example.com/hook", events=["member.joined"]
+            )
+            session.add_all([_delivery(sub.id, workspace_id) for _ in range(2)])
+        await session.commit()
+
+        busy: set[str] = set()
+
+        async def dispatch() -> int:
+            async with SessionFactory() as own:
+                return await dispatch_due(own, service._secrets, client=client, busy=busy)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            slow = asyncio.create_task(dispatch())
+            await asyncio.wait_for(reached.wait(), timeout=5)
+            assert await asyncio.wait_for(dispatch(), timeout=5) == 2
+            assert calls == {"slow.example.com": 1, "fast.example.com": 2}
+            release.set()
+            assert await slow == 2
+        assert busy == set()
+    finally:
+        await session.close()
+
+
+async def test_deliver_once_limits_the_whole_attempt(monkeypatch):
+    monkeypatch.setattr("src.services.webhooks.DELIVERY_TIMEOUT_SECONDS", 0.1)
+
+    class Slow(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            while True:
+                await asyncio.sleep(0.01)
+                yield b"x"
+
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, stream=Slow()))
+    async with httpx.AsyncClient(transport=transport) as client:
+        result = await asyncio.wait_for(
+            deliver_once(_delivery(str(uuid.uuid4())), "https://example.com", None, client=client),
+            timeout=5,
+        )
+    assert result == (False, None, "no response within 0.1 seconds")
+
+
+async def test_deliver_once_error_can_be_stored():
+    transport = httpx.MockTransport(lambda _request: httpx.Response(500, content=b"a\x00b"))
+    async with httpx.AsyncClient(transport=transport) as client:
+        _ok, _status, error = await deliver_once(
+            _delivery(str(uuid.uuid4())), "https://example.com", None, client=client
+        )
+    assert error == "unexpected status 500: ab"

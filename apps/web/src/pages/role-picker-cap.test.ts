@@ -60,11 +60,14 @@ test("the owner role is matched case-insensitively, like the backend", () => {
   );
 });
 
-// A missing `X-Total-Count` makes the total 0, so an unknown total keeps the
-// notice suppressed. That pins the suppression, not the clamp at 0: nothing
-// compares `pickable` except `pickable > assignable.length`.
+// Without an `X-Total-Count`, simple-rest reports the page length as the total.
+// `0` and `NaN` are what the page would pass if that fallback went away: `?? 0`
+// covers only a nullish total.
 test("no notice when the workspace total is missing", () => {
-  assert.equal(rolePickerCapNotice(0, page(99)), null);
+  const roles = page(99);
+  assert.equal(rolePickerCapNotice(roles.length, roles), null);
+  assert.equal(rolePickerCapNotice(0, roles), null);
+  assert.equal(rolePickerCapNotice(Number.NaN, roles), null);
 });
 
 // `is_manager_role_name` (workspaces.py) case-folds both halves, so a row spelled

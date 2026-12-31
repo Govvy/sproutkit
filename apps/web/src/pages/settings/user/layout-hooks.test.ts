@@ -28,7 +28,7 @@ const blockEnd = (start: number) => {
 
 /**
  * `node --test` cannot render a `.tsx` component here (no jsdom), so the source
- * is read the way `card-title-classes.test.ts` reads `card.tsx`.
+ * is read the way `dashboard-card-headings.test.ts` reads `DashboardPage.tsx`.
  *
  * The `isLoading || !identity` guard returns early, so a hook below it is
  * skipped on the loading render and called on the resolved one — React rejects

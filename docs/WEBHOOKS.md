@@ -20,7 +20,7 @@ backoff until success or exhaustion, and the log is visible in the UI.
 `member.joined`, `member.role_changed` (an ownership transfer emits one
 `member.role_changed` event per user whose role actually changed, against a
 single `workspace.ownership_transferred` audit record), `member.removed`,
-`apikey.created`, `apikey.revoked`, `audit.entry.created`,
+`apikey.created`, `apikey.updated`, `apikey.revoked`, `audit.entry.created`,
 `conversation.message.created`). An empty `events` list means all events.
 
 ## Delivery format
@@ -52,13 +52,17 @@ publishes one `member.role_changed` event per user whose role actually changed
 (promotion + demotion), sharing one id against a single
 `workspace.ownership_transferred` audit record. It is `null` for standalone events.
 
+Timestamps are ISO-8601 with a UTC offset. In `apikey.created`, `data.expires_at`
+is one of these, or `null` for a key that never expires. Parse them instead of
+comparing strings.
+
 Delivery is **at-least-once and unordered** across retries — dedupe on
 `X-Webhook-Delivery` / `event_id` before acting on the payload. Pair related
 deliveries on `correlation_id`, not `occurred_at` proximity.
 
 ## Verifying signatures
 
-`signature = "sha256:" + hex(HMAC_SHA256(secret, timestamp + "." + raw_body))`
+`signature = "sha256=" + hex(HMAC_SHA256(secret, timestamp + "." + raw_body))`
 where `timestamp` is the `X-Webhook-Timestamp` value verbatim and `raw_body`
 is the exact request bytes. Compare with a constant-time equality check.
 
@@ -81,6 +85,8 @@ Any 2xx is success. Anything else (non-2xx, timeout after 10s, connection
 error) retries with backoff after attempt N of 1m, 5m, 30m, 2h, 12h; the 6th
 attempt is the last and a failure there marks the delivery `exhausted`.
 Failed attempts record `response_status` / `error` on the delivery row.
+If the API stops during an attempt, the delivery is sent again about five
+minutes later, so the receiver can see it twice.
 `POST …/deliveries/{id}/redeliver` resets a failed/exhausted delivery to
 `pending` (with a best-effort immediate attempt).
 

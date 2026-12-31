@@ -8,6 +8,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { formatDate } from "./ui";
 import { useWorkspace } from "../contexts/WorkspaceContext";
 import { errorMessage } from "@/utils/errorMessage";
+import { isActionableInvitation } from "../pages/invitation-actions";
 import type { Invitation } from "../types";
 
 /**
@@ -22,7 +23,7 @@ export function usePendingInvitations() {
     method: "get",
   });
   const rows = Array.isArray(result?.data) ? result.data : [];
-  const pending = rows.filter((inv) => inv.status === "pending" && !inv.expired);
+  const pending = rows.filter(isActionableInvitation);
   return { pending, refetch: query.refetch };
 }
 

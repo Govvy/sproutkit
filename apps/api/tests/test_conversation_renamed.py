@@ -16,6 +16,7 @@ from src.events.bus import EventMetadata
 from src.events.factory import WorkflowRegistry
 from src.events.subjects import Subjects
 from src.models.conversation import ConversationParticipant
+from src.models.workspace import WorkspaceMember
 from src.workflows import build_workflows
 
 
@@ -80,10 +81,20 @@ async def test_renamed_malformed_participants_fall_back_to_db():
     are resolved from the DB instead of fanning out garbage."""
     handler, cm = _wired()
     conversation_id = str(uuid.uuid4())
+    workspace_id = str(uuid.uuid4())
     user_a, user_b = str(uuid.uuid4()), str(uuid.uuid4())
     async with SessionFactory() as session:
         session.add_all(
             [
+                *(
+                    WorkspaceMember(
+                        workspace_id=workspace_id,
+                        user_id=user_id,
+                        role_id=str(uuid.uuid4()),
+                        status="active",
+                    )
+                    for user_id in (user_a, user_b)
+                ),
                 ConversationParticipant(
                     conversation_id=conversation_id,
                     participant_type="user",
@@ -115,6 +126,7 @@ async def test_renamed_malformed_participants_fall_back_to_db():
         {"conversation_id": conversation_id, "participant_user_ids": ["u1", " "]},
         {"conversation_id": conversation_id, "participant_user_ids": ["u1", "u1 "]},
     ):
+        payload["workspace_id"] = workspace_id
         await handler(payload, EventMetadata(subject=Subjects.CONVERSATION_RENAMED))
 
     assert [sorted(user_ids) for user_ids, _ in cm.calls] == [

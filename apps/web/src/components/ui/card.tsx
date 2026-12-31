@@ -29,13 +29,16 @@ const CardHeader = React.forwardRef<
 ))
 CardHeader.displayName = "CardHeader"
 
+/** For a card title that has to be a heading: `CardTitle` renders a div. */
+export const CARD_TITLE_CLASSES = "font-semibold leading-none tracking-tight"
+
 const CardTitle = React.forwardRef<
   HTMLDivElement,
   React.HTMLAttributes<HTMLDivElement>
 >(({ className, ...props }, ref) => (
   <div
     ref={ref}
-    className={cn("font-semibold leading-none tracking-tight", className)}
+    className={cn(CARD_TITLE_CLASSES, className)}
     {...props}
   />
 ))

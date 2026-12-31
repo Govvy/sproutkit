@@ -24,6 +24,9 @@ spec:
           ports:
             - containerPort: {{ .Values.web.port }}
               name: http
+          env:
+            - name: API_UPSTREAM
+              value: "{{ include "sproutkit.fullname" . }}-api:80"
           {{- with .Values.web.resources }}
           resources: {{ toYaml . | nindent 12 }}
           {{- end }}

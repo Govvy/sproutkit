@@ -3,6 +3,7 @@
 Same shape as the job scheduler (`src.jobs.scheduler`): a per-process
 asyncio loop ticks every few seconds and asks `dispatch_due` to CAS-claim
 due deliveries (exactly one replica attempts each delivery) and POST them.
+Several loops run side by side, so a slow receiver does not hold up the rest.
 """
 
 from __future__ import annotations
@@ -16,12 +17,15 @@ from src.settings import settings
 
 logger = logging.getLogger(__name__)
 
+DISPATCH_LOOPS = 10
+
 
 class WebhookDispatcher:
     def __init__(self, *, tick_seconds: float = 15.0, secret_store=None) -> None:
         self._tick_seconds = max(1.0, tick_seconds)
         self._secret_store = secret_store
-        self._task: asyncio.Task | None = None
+        self._tasks: list[asyncio.Task] = []
+        self._busy: set[str] = set()
 
     def _store(self):
         if self._secret_store is not None:
@@ -36,25 +40,26 @@ class WebhookDispatcher:
             return Container().secret_store
 
     async def start(self) -> None:
-        if self._task is not None:
+        if self._tasks:
             return
         if settings.environment == "test":
             # Tests drive `dispatch_due()` explicitly; the background loop
             # would only add sqlite write contention around fixture teardown.
             logger.info("webhook dispatcher loop disabled in test environment")
             return
-        self._task = asyncio.create_task(self._loop(), name="webhook-dispatcher")
+        self._tasks = [
+            asyncio.create_task(self._loop(), name=f"webhook-dispatcher-{n}")
+            for n in range(DISPATCH_LOOPS)
+        ]
         logger.info("webhook dispatcher started (tick=%.1fs)", self._tick_seconds)
 
     async def stop(self) -> None:
-        if self._task is None:
+        if not self._tasks:
             return
-        self._task.cancel()
-        try:
-            await self._task
-        except asyncio.CancelledError:
-            pass
-        self._task = None
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks = []
         logger.info("webhook dispatcher stopped")
 
     async def _loop(self) -> None:
@@ -65,7 +70,7 @@ class WebhookDispatcher:
             await asyncio.sleep(self._tick_seconds)
             try:
                 async with SessionFactory() as session:
-                    await dispatch_due(session, store)
+                    await dispatch_due(session, store, busy=self._busy)
             except Exception:
                 logger.exception("webhook dispatcher tick failed")
 

@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 from pathlib import Path
@@ -7,6 +8,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from src.email.base import EmailDriver  # noqa: E402  (base has no settings import)
 from src.events.subjects import EventBusDriver
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_SECRET_KEY = "dev-secret-change-me"
+DEFAULT_FERNET_KEY = "dev-fernet-key-change-me-00000"
+# The defaults below, the Helm chart's placeholder, and nothing at all.
+PUBLISHED_SECRETS = frozenset({DEFAULT_SECRET_KEY, DEFAULT_FERNET_KEY, "change-me", ""})
 
 
 class Settings(BaseSettings):
@@ -41,7 +49,7 @@ class Settings(BaseSettings):
         return False if isinstance(v, str) and not v.strip() else v
 
     # Security
-    secret_key: str = "dev-secret-change-me"
+    secret_key: str = DEFAULT_SECRET_KEY
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 7
     # Browser session refresh cookie (HttpOnly; JS can never read it).
@@ -53,7 +61,7 @@ class Settings(BaseSettings):
     refresh_cookie_secure: bool | None = None
     # Comma-separated Fernet keys (encryption key chosen by
     # SECRET_ENCRYPT_VERSION, rest = decryption/rotation history)
-    fernet_keys: str = "dev-fernet-key-change-me-00000"
+    fernet_keys: str = DEFAULT_FERNET_KEY
     # 1-based index into FERNET_KEYS used to encrypt NEW secrets. Rotation:
     # append the new key to FERNET_KEYS and bump this to its position — old
     # envelopes keep their version and still decrypt.
@@ -198,10 +206,10 @@ class Settings(BaseSettings):
     # or blank name falls through viewer -> editor -> admin -> an arbitrary
     # remaining non-owner role; a workspace with no non-owner role grants no
     # membership. The name only picks the role a new member gets: changing an
-    # existing member's role, suspending one and reactivating one check the
-    # role name ("owner"/"admin", any case) and transferring ownership checks
-    # "owner", so a custom role here cannot do any of them however open its
-    # permission list is (src/services/workspaces.py).
+    # existing member's role, suspending or reactivating one, and re-sending or
+    # revoking an invitation check the role name ("owner"/"admin", any case) and
+    # transferring ownership checks "owner", so a custom role here cannot do any
+    # of them however open its permission list is (src/services/workspaces.py).
     single_workspace_default_role: str = "viewer"
 
     # Scheduled jobs
@@ -249,6 +257,29 @@ class Settings(BaseSettings):
     @property
     def fernet_key_list(self) -> list[str]:
         return [k.strip() for k in self.fernet_keys.split(",") if k.strip()]
+
+    def check_published_secrets(self) -> None:
+        """Refuse a SECRET_KEY that is published in this repository.
+
+        Anyone can sign a valid access token with it. A published encryption
+        key is only logged: using it takes a copy of the database as well, and
+        replacing it means keeping the old key for the stored secrets.
+        """
+        if self.environment in ("development", "test"):
+            return
+        if self.secret_key.strip() in PUBLISHED_SECRETS:
+            raise RuntimeError(
+                "SECRET_KEY is empty or still has its published default value. Set it to a "
+                "random value, for example from `openssl rand -hex 32`."
+            )
+        keys = self.fernet_key_list
+        if 1 <= self.secret_encrypt_version <= len(keys) and (
+            keys[self.secret_encrypt_version - 1] in PUBLISHED_SECRETS
+        ):
+            logger.error(
+                "FERNET_KEYS still has its published default value. Append a random key and "
+                "set SECRET_ENCRYPT_VERSION to its position; keep the old key in the list."
+            )
 
     @property
     def refresh_cookie_secure_effective(self) -> bool:

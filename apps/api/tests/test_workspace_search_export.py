@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from src.db.session import SessionFactory
 from src.models.audit import AuditLogEntry
+from src.models.core import Notification
 from src.services.search_export import CSV_RESOURCES
 from tests.conftest import (
     create_workspace,
@@ -200,6 +201,54 @@ async def test_search_hides_jobs_without_jobs_view(app_client):
     assert any(r["type"] == "job" for r in owner_resp.json()["results"])
 
 
+@pytest.mark.parametrize(
+    ("permissions", "expected"),
+    [
+        ([], set()),
+        (["message:read"], {"conversation", "message"}),
+        (["member:read"], {"member"}),
+        (["jobs:read"], {"job"}),
+        (["notification:read"], {"notification"}),
+        (["*"], {"conversation", "message", "member", "job", "notification"}),
+    ],
+)
+async def test_search_with_an_api_key_returns_only_what_the_key_may_read(
+    app_client, permissions, expected
+):
+    """The key acts for its creator, so the creator's access is not enough."""
+    client, h, ws, conv = await _setup(app_client)
+    everything = {"conversation", "message", "member", "job", "notification"}
+    async with SessionFactory() as session:
+        session.add(
+            Notification(
+                workspace_id=ws["id"],
+                user_id=conv["created_by_user_id"],
+                type="info",
+                title="Zebra news",
+                body="",
+            )
+        )
+        await session.commit()
+    created = await client.post(
+        "/api/v1/api-keys",
+        json={"name": "search", "permissions": ["workspace:read", *permissions]},
+        headers=h,
+    )
+    assert created.status_code == 201, created.text
+    key = {"Authorization": f"Bearer {created.json()['key']}", "X-Workspace-ID": ws["id"]}
+
+    async def found(headers: dict) -> set[str]:
+        types: set[str] = set()
+        for q in ("zebra", "teammate", "expire stale"):
+            resp = await client.get("/api/v1/workspaces/search", params={"q": q}, headers=headers)
+            assert resp.status_code == 200, resp.text
+            types |= {r["type"] for r in resp.json()["results"]}
+        return types
+
+    assert await found(h) == everything
+    assert await found(key) == expected
+
+
 async def test_search_escapes_like_wildcards(app_client):
     # "%_%" matches every row as wildcards; literally it appears nowhere.
     client, h, ws, conv = await _setup(app_client)
@@ -362,7 +411,6 @@ async def test_export_members_csv_keeps_columns_for_members_without_profile(app_
     # without one — the columns must survive the missing row, not vanish with it.
     from sqlalchemy import delete
 
-    from src.db.session import SessionFactory
     from src.models.user_profile import UserProfile
     from src.models.workspace import User
 
@@ -508,7 +556,6 @@ def test_export_csv_leaves_safe_values_untouched():
 @pytest.mark.parametrize("lead", ["=", "＝", "＋", "－", "＠"])
 async def test_export_members_csv_neutralises_injected_display_name(app_client, lead):
     """End to end: a formula-shaped display_name is prefixed in the response."""
-    from src.db.session import SessionFactory
     from src.models.workspace import User
 
     client, h, ws, conv = await _setup(app_client)
@@ -554,7 +601,6 @@ async def test_search_export_permission_check_ignores_suspended_member(app_clien
     """#300: `_can` decides whether job rows reach the caller, so a suspended
     member's row must not count as a membership there."""
     from src.core.permissions import JOB_READ
-    from src.db.session import SessionFactory
     from src.services.search_export import SearchExportService
     from tests.conftest import auth_headers
 

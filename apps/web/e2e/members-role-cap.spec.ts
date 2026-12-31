@@ -61,6 +61,8 @@ const members = (page: Page) =>
 const rowTrigger = (page: Page) =>
   page.getByRole("row").filter({ hasText: "member@example.com" }).getByRole("combobox");
 const inviteTrigger = (page: Page) => page.locator("form").getByRole("combobox");
+// The page's own pickers: the sidebar's workspace switcher is a combobox too.
+const pickers = (page: Page) => page.locator("main").last().getByRole("combobox");
 
 // The sentence the triggers describe themselves with. The two notices label
 // their link differently, so a link is addressed by its accessible name rather
@@ -95,6 +97,16 @@ const inviter = {
       permissions: ["member:read", "member:create", "role:read"],
     },
   ],
+};
+
+// The same role with workspace:update, which is all the roles settings need. It
+// still may not change a member's role, so only the invite notice renders.
+const settingsEditor = {
+  ...inviter,
+  workspaces: inviter.workspaces.map((w) => ({
+    ...w,
+    permissions: [...w.permissions, "workspace:update"],
+  })),
 };
 
 test.describe("role cap notice", () => {
@@ -158,7 +170,20 @@ test.describe("role cap notice", () => {
     // This role cannot change a member's role either, so the members notice is
     // gated off with its picker.
     await expect(cap(page, "members-role-cap")).toHaveCount(0);
-    await expect(page.getByRole("combobox")).toHaveCount(1);
+    await expect(pickers(page)).toHaveCount(1);
+  });
+
+  test("workspace:update alone is enough for the link", async ({ page }) => {
+    await mockApi(page, { signedIn: true, identity: settingsEditor });
+    await members(page);
+    await roles(page, { rest: 99, total: 105 });
+    await page.goto("/members");
+
+    await expect(cap(page, "invite-role-cap")).toContainText(CAP);
+    await expect(cap(page, "members-role-cap")).toHaveCount(0);
+    await page.getByRole("link", { name: /roles in settings/ }).click();
+    await expect(page).toHaveURL(ROLES_ROUTE);
+    await expect(page.getByRole("button", { name: "New role" })).toBeVisible();
   });
 
   test("without the permissions no notice, link, or description renders", async ({ page }) => {
@@ -176,7 +201,7 @@ test.describe("role cap notice", () => {
     await expect(rolesLink(page, "See roles in settings")).toHaveCount(0);
     // No picker renders for this role, so none can point at a notice that is not
     // on the page.
-    await expect(page.getByRole("combobox")).toHaveCount(0);
+    await expect(pickers(page)).toHaveCount(0);
   });
 
   test("an uncapped workspace leaves no dangling description", async ({ page }) => {

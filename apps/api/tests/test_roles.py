@@ -2,14 +2,17 @@
 
 import importlib
 import re
+import sys
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import select
 
 import src.core.permissions as perms
+from src.api.routes.roles import permission_catalog
 from src.db.session import SessionFactory
-from src.models.workspace import Role, WorkspaceMember
+from src.models.workspace import Role, User, WorkspaceMember
 from src.services.auth import AuthService
 from src.services.workspaces import WorkspaceForbidden, WorkspaceService
 from tests.conftest import (
@@ -78,9 +81,6 @@ async def _role_id(client, headers, name: str) -> str:
 
 async def _add_key_only_to_role(role_id: str, permission: str) -> None:
     """Stale key-only scope on a role row; the catalog intersection must drop it."""
-    from src.db.session import SessionFactory
-    from src.models.workspace import Role
-
     async with SessionFactory() as session:
         role = await session.get(Role, role_id)
         assert role is not None, role_id
@@ -116,9 +116,6 @@ async def _seed_legacy_case_role(
 ) -> str:
     """Insert a case-variant `Owner`/`Admin` row #328 stopped new writes from
     creating; return its id. `_check_name_free` still refuses these names."""
-    from src.db.session import SessionFactory
-    from src.models.workspace import Role
-
     async with SessionFactory() as session:
         role = Role(
             workspace_id=workspace_id,
@@ -134,11 +131,6 @@ async def _seed_legacy_case_role(
 
 async def _rename_seeded_role(workspace_id: str, name: str, new_name: str) -> None:
     """Rewrite a seeded row's name out of band, as pre-#328 data spells it."""
-    from sqlalchemy import select
-
-    from src.db.session import SessionFactory
-    from src.models.workspace import Role
-
     async with SessionFactory() as session:
         role = await session.scalar(
             select(Role).where(Role.workspace_id == workspace_id, Role.name == name)
@@ -157,9 +149,6 @@ async def _add_member_holding_role(
     the API, so a member holding one only exists the way it existed in
     production: an out-of-band `role_id` write.
     """
-    from src.db.session import SessionFactory
-    from src.models.workspace import WorkspaceMember
-
     user = await _add_member(client, owner_tokens, ws, email, "viewer")
     membership_id = await _membership_id(client, owner_tokens, ws, email)
     async with SessionFactory() as session:
@@ -355,8 +344,6 @@ async def test_permission_registry_covers_route_guards():
 def test_guarded_permissions_accepts_external_register_permission():
     """Issue #1780: a guard using register_permission outside permissions.py passes,
     and an unknown guard raises at import instead of falling back."""
-    import sys
-
     route_path = ROUTES_DIR / "zz_tmp_external_orders.py"
     unknown_path = ROUTES_DIR / "zz_tmp_unknown_guard.py"
     permission = "zz-tmp-order:read"
@@ -448,12 +435,6 @@ async def test_permission_catalog_handler_refuses_suspended_member(app_client):
     """#300: the handler's own membership lookup must skip suspended rows, so
     the endpoint it reads as authorizing cannot be reached by a suspended
     caller even when a route guard is bypassed."""
-    from fastapi import HTTPException
-
-    from src.api.routes.roles import permission_catalog
-    from src.db.session import SessionFactory
-    from src.models.workspace import User
-
     client = app_client
     owner = await register_user(client, "cat-susp-owner@example.com")
     ws = await create_workspace(client, owner)
@@ -580,6 +561,22 @@ async def test_create_role_accepts_a_name_padded_to_the_50_char_bound(app_client
     assert resp.status_code == 201, resp.text
     assert resp.json()["name"] == name
     assert await _role_id(client, headers, name)
+
+
+async def test_create_role_rejects_a_padded_name_over_the_50_char_bound(app_client):
+    client = app_client
+    owner = await register_user(client, "cr-pad51@example.com")
+    ws = await create_workspace(client, owner)
+    resp = await client.post(
+        "/api/v1/roles",
+        json={"name": f"  {'x' * 51}  ", "permissions": []},
+        headers=ws_headers(owner, ws["id"]),
+    )
+    assert resp.status_code == 422, resp.text
+    # Pin the field: any other 422 would also satisfy a status-only assertion.
+    detail = resp.json()["detail"][0]
+    assert detail["loc"] == ["body", "name"]
+    assert detail["type"] == "string_too_long"
 
 
 async def test_permission_catalog_excludes_legacy_key_only_scope(app_client):
@@ -990,9 +987,6 @@ async def test_roles_default_order_breaks_a_name_tie_on_id(app_client):
     owner = await register_user(client, "list-tie@example.com")
     ws = await create_workspace(client, owner)
     headers = ws_headers(owner, ws["id"])
-    from src.db.session import SessionFactory
-    from src.models.workspace import Role
-
     ids = [f"00000000-0000-4000-8000-00000000000{i}" for i in (1, 2)]
     async with SessionFactory() as session:
         session.add_all(
@@ -1126,9 +1120,6 @@ async def test_legacy_case_duplicate_pair_conflicts_instead_of_500(app_client):
     not assume a single match — an unhandled MultipleResultsFound here is a 500
     on a path the contract promises as 409.
     """
-    from src.db.session import SessionFactory
-    from src.models.workspace import Role
-
     client = app_client
     owner = await register_user(client, "ci6@example.com")
     ws = await create_workspace(client, owner)
@@ -1433,11 +1424,6 @@ async def test_check_name_free_names_the_seeded_row(app_client):
     deleted and re-added after `Admin`, so storage order disagrees with the
     intended one and an unordered `.first()` names `Admin`.
     """
-    from sqlalchemy import select
-
-    from src.db.session import SessionFactory
-    from src.models.workspace import Role
-
     client = app_client
     owner = await register_user(client, "ci13@example.com")
     ws = await create_workspace(client, owner)

@@ -24,8 +24,9 @@ const retry = queryClient.getDefaultOptions().queries?.retry as (
 // called retry. `retry: true` retries forever, so it must not slip past.
 // ponytail: a retry bound to an identifier (`retry: RETRY_BUDGET`) is not
 // detected; extend the alternation when one appears, do not loosen the
-// pattern into matching JSX props.
-const RETRY_OVERRIDE = /retry:\s*(true|false|\d|\()/;
+// pattern into matching JSX props. The lookahead keeps an identifier that
+// starts with a literal (`retry: trueValue`) on that side of the line.
+const RETRY_OVERRIDE = /retry\s*:\s*((?:true|false)(?![\w$])|\d|\()/;
 
 test("a 4xx is never retried", () => {
   for (const statusCode of [400, 401, 403, 404, 409, 422, 429, 499]) {
@@ -85,16 +86,23 @@ test("both retry call sites route through the shared refusal policy", () => {
   assert.match(client, /retry: \(failureCount, error\) => shouldRetry\(failureCount, error, 3\)/);
 });
 
-test("the retry-override scan catches an unbounded retry", () => {
+test("the retry-override scan matches every form of literal override", () => {
   for (const override of [
     "queryOptions: { retry: true }",
     "queryOptions: { retry: false }",
     "queryOptions: { retry: 2 }",
     "retry: (failureCount) => failureCount < 2",
+    "queryOptions: { retry : true }",
+    "queryOptions: {\n  retry:\n    false,\n}",
   ]) {
     assert.equal(RETRY_OVERRIDE.test(override), true, override);
   }
-  for (const notAnOverride of ["<Button retry={false} />", "retry: RetryPolicy"]) {
+  for (const notAnOverride of [
+    "<Button retry={false} />",
+    "retry: RetryPolicy",
+    "retry: trueValue",
+    "retry: false$",
+  ]) {
     assert.equal(RETRY_OVERRIDE.test(notAnOverride), false, notAnOverride);
   }
 });

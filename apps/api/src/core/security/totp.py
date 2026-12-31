@@ -66,7 +66,8 @@ def verify(
     rejected even when the code matches.
     """
     code = code.strip().replace(" ", "")
-    if len(code) != DIGITS or not code.isdigit():
+    # isdigit() also accepts non-ASCII digits, which compare_digest refuses.
+    if len(code) != DIGITS or not (code.isascii() and code.isdigit()):
         return None
     now = int((at if at is not None else time.time()) // STEP_SECONDS)
     for counter in range(now - WINDOW, now + WINDOW + 1):

@@ -1164,14 +1164,7 @@ class ConversationService:
         bound_sorted = sorted(bound, key=lambda r: (r.created_at, r.id))
 
         workspace_name = await self._workspace_name(workspace_id)
-        # Get all participant user ids
-        result = await self._session.execute(
-            select(ConversationParticipant.participant_id).where(
-                ConversationParticipant.conversation_id == conversation_id,
-                ConversationParticipant.participant_type == "user",
-            )
-        )
-        participant_ids = [r[0] for r in result.all()]
+        participant_ids = await active_participant_ids(self._session, workspace_id, conversation_id)
 
         msg_dict = self._message_to_dict(
             msg,
@@ -1277,3 +1270,24 @@ class ConversationService:
     async def get_unread_counts_all(self, *, workspace_id: str, user_id: str) -> dict:
         # Helper for tests: same as above but clearer name
         return await self.get_unread_counts(workspace_id=workspace_id, user_id=user_id)
+
+
+async def active_participant_ids(
+    session: AsyncSession, workspace_id: str, conversation_id: str
+) -> list[str]:
+    """Users to tell about activity in a conversation.
+
+    Leaving, being removed or being suspended keeps the participant row, so the
+    history still names the person. They must not receive anything new.
+    """
+    result = await session.execute(
+        select(ConversationParticipant.participant_id)
+        .join(WorkspaceMember, WorkspaceMember.user_id == ConversationParticipant.participant_id)
+        .where(
+            ConversationParticipant.conversation_id == conversation_id,
+            ConversationParticipant.participant_type == "user",
+            WorkspaceMember.workspace_id == workspace_id,
+            WorkspaceMember.status.in_(ACTIVE_MEMBERSHIP_STATUSES),
+        )
+    )
+    return list(result.scalars().all())
