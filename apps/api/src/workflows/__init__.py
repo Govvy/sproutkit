@@ -480,19 +480,16 @@ def build_workflows(
         # participants from the DB instead of fanning out garbage. An explicit
         # empty list keeps the no-fallback semantics.
         if participant_ids is None:
+            workspace_id = payload.get("workspace_id")
             conversation_id = payload.get("conversation_id")
-            if not conversation_id:
+            if not workspace_id or not conversation_id:
                 return
             async with SessionFactory() as session:
-                from src.models.conversation import ConversationParticipant
+                from src.services.conversations import active_participant_ids
 
-                result = await session.execute(
-                    select(ConversationParticipant.participant_id).where(
-                        ConversationParticipant.conversation_id == conversation_id,
-                        ConversationParticipant.participant_type == "user",
-                    )
+                participant_ids = await active_participant_ids(
+                    session, workspace_id, conversation_id
                 )
-                participant_ids = [r[0] for r in result.all()]
 
         participant_ids = list(dict.fromkeys(participant_ids))
         if not participant_ids:
