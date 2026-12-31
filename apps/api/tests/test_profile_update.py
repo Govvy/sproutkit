@@ -687,6 +687,37 @@ async def test_api_key_holding_profile_update_can_edit_a_member(app_client):
     assert resp.json()["first_name"] == "Via API key"
 
 
+@pytest.mark.parametrize(("scope", "expected"), [("workspace:read", 403), (PROFILE_UPDATE, 200)])
+async def test_api_key_needs_profile_update_for_its_creator_too(app_client, scope, expected):
+    """A key acts for its creator, which must not make the creator "self"."""
+    client = app_client
+    owner = await register_user(client, "ada@example.com")
+    ws = await create_workspace(client, owner)
+    owner_id = await _user_id(client, owner)
+    created = await client.post(
+        "/api/v1/api-keys",
+        json={"name": "k", "permissions": [scope]},
+        headers=ws_headers(owner, ws["id"]),
+    )
+    assert created.status_code == 201, created.text
+    key = {"Authorization": f"Bearer {created.json()['key']}", "X-Workspace-ID": ws["id"]}
+    base = f"/api/v1/users/{owner_id}"
+
+    for method, path, body in (
+        ("PATCH", "/profile", {"bio": "changed"}),
+        ("GET", "/notification-preferences", None),
+        ("PUT", "/notification-preferences", {"digest_enabled": True}),
+        ("GET", "/sessions", None),
+    ):
+        by_key = await client.request(method, base + path, json=body, headers=key)
+        assert by_key.status_code == expected, (method, path, by_key.text)
+        # The creator's own session is not affected.
+        by_session = await client.request(
+            method, base + path, json=body, headers=ws_headers(owner, ws["id"])
+        )
+        assert by_session.status_code == 200, (method, path, by_session.text)
+
+
 async def test_api_key_without_profile_update_cannot_edit_a_member(app_client):
     client = app_client
     owner = await register_user(client, "ada@example.com")
