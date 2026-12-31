@@ -678,6 +678,8 @@ async def test_digest_unexpected_error_aborts_run(app_client, monkeypatch, caplo
     other_me = await _me(app_client, other_user)
     third_me = await _me(app_client, third_user)
     attempts.clear()  # drop registration verification emails
+    # One per batch: emails in the target's own batch have already started.
+    monkeypatch.setattr("src.services.notifications.DIGEST_BATCH", 1)
     monkeypatch.setattr(factory, "send_email", _send)
 
     async with SessionFactory() as session:
@@ -1128,3 +1130,47 @@ def test_notification_type_registration_at_import_in_fresh_interpreter():
     assert ast.literal_eval(done.stdout.strip()) == [key for key, _ in _EXPECTED_TYPES] + [
         "zz_future_service_2013"
     ]
+
+
+async def test_digest_sends_several_emails_at_once(app_client, monkeypatch):
+    """One email at a time, a slow mail server outlasts the job's timeout."""
+    import asyncio
+
+    import src.email.factory as factory
+    from src.db.session import SessionFactory
+    from src.models.core import Notification
+    from src.models.workspace import User
+    from src.services.notifications import DIGEST_BATCH, NotificationService
+
+    sent: list[str] = []
+    active = peak = 0
+
+    async def _send(msg):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+        sent.append(msg.to)
+        return True
+
+    monkeypatch.setattr(factory, "send_email", _send)
+
+    emails = [f"digest-batch-{i}@example.com" for i in range(DIGEST_BATCH + 2)]
+    async with SessionFactory() as session:
+        users = [User(email=email, display_name="Digest") for email in emails]
+        session.add_all(users)
+        await session.flush()
+        service = NotificationService(session)
+        for user in users:
+            session.add(
+                Notification(
+                    user_id=user.id, workspace_id="0" * 32, type="member_joined", title="hi"
+                )
+            )
+            await service.set_digest(user.id, True)
+        count = await service.send_daily_digests()
+
+    assert count == len(emails)
+    assert sorted(sent) == emails
+    assert peak == DIGEST_BATCH
