@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Awaitable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import format_datetime
@@ -203,7 +204,9 @@ def require_deployment_admin(principal: AuthPrincipal) -> None:
     )
 
 
-async def resolve_or_deny(principal: AuthPrincipal, lookup, missing_detail: str):
+async def resolve_or_deny[T](
+    principal: AuthPrincipal, lookup: Awaitable[T | None], missing_detail: str
+) -> T:
     """Resolve a record, or raise the only answer the caller may get.
 
     No key is ever a deployment admin (`AuthPrincipal.is_deployment_admin`), so
