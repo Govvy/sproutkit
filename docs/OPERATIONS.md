@@ -236,10 +236,17 @@ prefixes, each deletes the other's files on its next run. Use a separate bucket
 for each installation, or a separate prefix for every one of them: one
 installation without a prefix still sees all the others.
 
-The same applies after restoring an older database or starting with a new one:
-files it has no record of are orphans. The job can only be disabled in the
-running app, so start with a copy of the files or an empty bucket, and connect
-the real storage once the job is disabled.
+An older or new database has no record of newer files, so they are orphans
+too:
+
+- **After restoring a database**, put a full copy of the files in place before
+  starting the API (see Backup / restore below), never an empty bucket or
+  directory: the job deletes the record of every file it cannot find. A
+  restored schedule is already due, so the job runs about 10 seconds after
+  start with the default settings, before you can disable it. Files uploaded
+  after the database backup are orphans and are deleted. To keep them, start
+  with a copy of the storage, disable the job, then connect the real storage.
+- **A new database** needs an empty bucket, directory or `STORAGE_PREFIX`.
 
 ## Backup / restore
 
