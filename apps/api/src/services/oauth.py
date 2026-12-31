@@ -1048,6 +1048,11 @@ def normalize_identity(
         hd = _claim_str(userinfo_dict.get("hd"))
     tid = _claim_str(claims_dict.get("tid"))
     email_verified = _affirmative(email_source.get("email_verified"))
+    # Entra ID never sends email_verified. Its optional xms_edov claim says that
+    # the domain of the token's `email` claim is verified, so it counts only for
+    # that address, only when signed, and never over an explicit email_verified.
+    if "email_verified" not in claims_dict and _clean_email(claims_dict.get("email")):
+        email_verified = _affirmative(claims_dict.get("xms_edov"))
     name = merged.get("name") or ""
     given = merged.get("given_name")
     family = merged.get("family_name")

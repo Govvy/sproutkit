@@ -998,6 +998,37 @@ def test_normalize_identity_email_verified_missing_is_unverified():
     assert identity["email_verified"] is False
 
 
+_ENTRA_CLAIMS = {"sub": "1", "email": "a@example.com", "xms_edov": True}
+
+
+@pytest.mark.parametrize("flag", [True, "true", 1, "1"])
+def test_normalize_identity_entra_domain_verified_email_counts_as_verified(flag):
+    identity = oauth_svc.normalize_identity(
+        provider_id="p", claims={**_ENTRA_CLAIMS, "xms_edov": flag}, userinfo={}
+    )
+    assert identity["email_verified"] is True
+
+
+@pytest.mark.parametrize(
+    ("claims", "userinfo"),
+    [
+        pytest.param({**_ENTRA_CLAIMS, "xms_edov": False}, {}, id="domain-not-verified"),
+        pytest.param({**_ENTRA_CLAIMS, "xms_edov": "0"}, {}, id="domain-not-verified-string"),
+        pytest.param({**_ENTRA_CLAIMS, "email_verified": False}, {}, id="explicitly-unverified"),
+        pytest.param(
+            {"sub": "1", "preferred_username": "a@example.com", "xms_edov": True},
+            {},
+            id="address-from-another-claim",
+        ),
+        pytest.param({"sub": "1"}, _ENTRA_CLAIMS, id="unsigned"),
+    ],
+)
+def test_normalize_identity_entra_flag_is_refused(claims, userinfo):
+    identity = oauth_svc.normalize_identity(provider_id="p", claims=claims, userinfo=userinfo)
+    assert identity["email"] == "a@example.com"
+    assert identity["email_verified"] is False
+
+
 def test_normalize_identity_claims_email_owns_the_verified_flag():
     # The signed claims supplied the email, so a userinfo flag for a different
     # action does not carry over; the paired claims flag does.
