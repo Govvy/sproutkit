@@ -242,7 +242,7 @@ export type Conversation = {
   participants: Array<{
     type: "user" | "agent";
     id: string;
-    /** @deprecated — use first_name/last_name via formatDisplayName */
+    /** @deprecated — use first_name/last_name via getDisplayNameFromRow() */
     display_name: string;
     first_name?: string | null;
     last_name?: string | null;

@@ -19,7 +19,7 @@ are documented in [docs/FLEET.md](../FLEET.md). They run only when the repositor
 
 | Check | What it verifies | Run locally |
 |---|---|---|
-| `api-lint` | Ruff lint and format in `apps/api` | `make api-lint` |
+| `api-lint` | Ruff lint and format in `apps/api` and `scripts/dev.py` | `make api-lint` |
 | `api-test` | pytest in `apps/api` | `make api-test` |
 | `db-check` | one migration head per chain; models match migrations | `make db-check` |
 | `conventions-check` | the script-enforceable `CONV-*` rules in [CONVENTIONS.md](CONVENTIONS.md) (CI check candidates marked Implemented); Known deviations allowlisted by file and line | `make conventions-check` |

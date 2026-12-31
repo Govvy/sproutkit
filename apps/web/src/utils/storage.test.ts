@@ -13,36 +13,8 @@ import {
   workspaceStore,
 } from "./storage.ts";
 
-test("clear() undoes only the caller's own dismissal for that workspace", () => {
-  onboardingStore.dismiss("w1", "u1");
-  onboardingStore.dismiss("w2", "u1");
-  onboardingStore.dismiss("w1", "u2");
-  assert.equal(onboardingStore.isDismissed("w1", "u1"), true);
-  assert.equal(onboardingStore.isDismissed("w2", "u1"), true);
-  assert.equal(onboardingStore.isDismissed("w1", "u2"), true);
-
-  onboardingStore.clear("w1", "u1");
-  assert.equal(onboardingStore.isDismissed("w1", "u1"), false);
-  assert.equal(onboardingStore.isDismissed("w2", "u1"), true);
-  assert.equal(onboardingStore.isDismissed("w1", "u2"), true);
-});
-
-test("resetSessionState() drops the outgoing user's active workspace and identity", () => {
-  setActiveWorkspaceId("w1");
-  workspaceStore.set("w1");
-  workspaceStore.set("w2", "u2");
-  identityStore.set({ id: "u1" });
-
-  resetSessionState();
-
-  assert.equal(getActiveWorkspaceId(), null);
-  assert.equal(workspaceStore.get(), null);
-  assert.equal(identityStore.get(), null);
-  // The incoming user's own selection survives — seedWorkspace reads it back.
-  assert.equal(workspaceStore.get("u2"), "w2");
-});
-
-test("resetSessionState() removes the identity key instead of storing \"null\"", () => {
+/** Run `body` against a localStorage of its own, handing it the backing map. */
+function withLocalStorage(body: (backing: Map<string, string>) => void) {
   const backing = new Map<string, string>();
   const fake = {
     getItem: (k: string) => (backing.has(k) ? (backing.get(k) as string) : null),
@@ -59,6 +31,65 @@ test("resetSessionState() removes the identity key instead of storing \"null\"",
     configurable: true,
   });
   try {
+    body(backing);
+  } finally {
+    if (real) Object.defineProperty(globalThis, "window", real);
+    else delete (globalThis as Record<string, unknown>)["window"];
+  }
+}
+
+// The in-memory fallback outlives a test, so each onboarding test clears what it set.
+function clearOnboarding() {
+  for (const workspaceId of ["w1", "w2"])
+    for (const userId of ["u1", "u2", null]) onboardingStore.clear(workspaceId, userId);
+}
+
+test("clear() undoes only the caller's own dismissal for that workspace", (t) => {
+  t.after(clearOnboarding);
+  onboardingStore.dismiss("w1", "u1");
+  onboardingStore.dismiss("w2", "u1");
+  onboardingStore.dismiss("w1", "u2");
+  assert.equal(onboardingStore.isDismissed("w1", "u1"), true);
+  assert.equal(onboardingStore.isDismissed("w2", "u1"), true);
+  assert.equal(onboardingStore.isDismissed("w1", "u2"), true);
+
+  onboardingStore.clear("w1", "u1");
+  assert.equal(onboardingStore.isDismissed("w1", "u1"), false);
+  assert.equal(onboardingStore.isDismissed("w2", "u1"), true);
+  assert.equal(onboardingStore.isDismissed("w1", "u2"), true);
+});
+
+test("a dismissal without a user id is stored under one legacy key", (t) => {
+  t.after(clearOnboarding);
+  withLocalStorage((backing) => {
+    onboardingStore.dismiss("w1");
+    assert.deepEqual([...backing], [["tf_onboarding_dismissed:legacy:w1", "1"]]);
+    assert.equal(onboardingStore.isDismissed("w1", null), true);
+    assert.equal(onboardingStore.isDismissed("w1", "u1"), false);
+
+    onboardingStore.clear("w1", null);
+    assert.equal(onboardingStore.isDismissed("w1"), false);
+  });
+});
+
+// Covers what the helper does, not that each sign-in path calls it.
+test("resetSessionState() clears the active workspace and identity, and keeps per-user entries", () => {
+  setActiveWorkspaceId("w1");
+  workspaceStore.set("w1");
+  workspaceStore.set("w2", "u2");
+  identityStore.set({ id: "u1" });
+
+  resetSessionState();
+
+  assert.equal(getActiveWorkspaceId(), null);
+  assert.equal(workspaceStore.get(), null);
+  assert.equal(identityStore.get(), null);
+  // The incoming user's own selection survives — seedWorkspace reads it back.
+  assert.equal(workspaceStore.get("u2"), "w2");
+});
+
+test("resetSessionState() removes the identity key instead of storing \"null\"", () => {
+  withLocalStorage((backing) => {
     identityStore.set({ id: "u1" });
     assert.equal(backing.get("tf_identity"), JSON.stringify({ id: "u1" }));
 
@@ -66,10 +97,7 @@ test("resetSessionState() removes the identity key instead of storing \"null\"",
 
     assert.equal(backing.has("tf_identity"), false, "key must be removed, not \"null\"");
     assert.equal(identityStore.get(), null);
-  } finally {
-    if (real) Object.defineProperty(globalThis, "window", real);
-    else delete (globalThis as Record<string, unknown>)["window"];
-  }
+  });
 });
 
 test("tokenStore.clear() drops the guard-recorded sign-in destination", () => {

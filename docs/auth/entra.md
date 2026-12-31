@@ -23,7 +23,14 @@ Do not register the frontend path `{FRONTEND_URL}/oauth/callback` with the provi
 3. Copy the Application (client) ID. This is the `client_id` value.
 4. Under Certificates & secrets, create a new client secret and copy its value at once. This is the `client_secret` value. Store it only in a secret store.
 5. Under API permissions, confirm that the delegated OpenID Connect permissions needed for sign-in are present, and grant admin consent when your tenant requires it for the deployment application.
-6. Note the tenant identifier (Directory (tenant) ID) for the tenant. Use it in the discovery URL, the issuer, and `allowed_tids` when a tenant restriction is configured.
+6. Add the optional claims `email` and `xms_edov` to the ID token. Any optional claim can be added in the app manifest, under `optionalClaims`:
+
+   ```json
+   "idToken": [{ "name": "email" }, { "name": "xms_edov" }]
+   ```
+
+   Entra does not send `email_verified`. `xms_edov` is its statement that the domain of the `email` claim is verified. Without it, a first sign-in fails under the default [auto-link policy](#auto-link-policy).
+7. Note the tenant identifier (Directory (tenant) ID) for the tenant. Use it in the discovery URL, the issuer, and `allowed_tids` when a tenant restriction is configured.
 
 Console labels drift between portal versions. The required outcomes are the application registration, the web redirect URIs, the client identifier, the client secret, consent for the requested scopes, and the tenant identifier.
 
@@ -34,9 +41,10 @@ Console labels drift between portal versions. The required outcomes are the appl
 | Scopes sent by this application | `openid email profile` by default, or the entry `scopes` value |
 | Subject | The `sub` claim from the signed ID token |
 | Email | The `email` claim, or the first email-shaped `preferred_username` value, or the first email-shaped `upn` value |
+| Verified email | The signed `xms_edov` claim, for the address in the `email` claim only |
 | Tenant | The signed `tid` claim, used by `allowed_tids` |
 
-An Entra account may present no `email` claim. In that case the application falls back to `preferred_username`, then to `upn`, and accepts only the first email-shaped string.
+An Entra account may present no `email` claim. In that case the application falls back to `preferred_username`, then to `upn`, and accepts only the first email-shaped string. `xms_edov` does not cover such an address, so under the default auto-link policy that account cannot complete a first sign-in. Set the user's email address in Entra, or have the user link Entra from their profile's security settings while signed in another way.
 
 ## Configuration sample
 
@@ -87,6 +95,7 @@ See [Auto-link policy](configuration.md#auto-link-policy). Do not set the variab
 
 - No sign-in option: check the startup log for `oauth provider rejected:` for this entry, then check `GET /api/v1/auth/config`.
 - Generic failure after returning from the provider: check that the registered redirect URI matches `{api-base}/api/v1/auth/oauth/entra/callback` for the origin in use, that the test account belongs to the configured tenant, and that the token issuer matches the configured per-tenant issuer. Another tenant's token fails generically under the issuer pin.
+- `email is not verified` in the API log: the token carried no affirmative `xms_edov` for its `email` claim. Check the optional claims from step 6, that the user has an email address in Entra, and that its domain is verified in the tenant.
 - `registration is disabled`: check the entry `allow_signup` value and `AUTH_ALLOW_REGISTRATION` for new users.
 
 See [Troubleshooting generic sign-in failures](configuration.md#troubleshooting-generic-sign-in-failures).

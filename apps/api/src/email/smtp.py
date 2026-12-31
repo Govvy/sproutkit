@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import smtplib
+import ssl
 from dataclasses import dataclass
 
 from src.email.base import EmailMessage, EmailSender, EmailSendError
@@ -50,7 +51,8 @@ class SmtpEmailSender(EmailSender):
             with smtplib.SMTP(cfg.host, cfg.port, timeout=cfg.timeout_s) as smtp:
                 smtp.ehlo()
                 if cfg.use_tls:
-                    smtp.starttls()
+                    # Without a context, smtplib accepts any certificate.
+                    smtp.starttls(context=ssl.create_default_context())
                     smtp.ehlo()
                 if cfg.username and cfg.password:
                     smtp.login(cfg.username, cfg.password)

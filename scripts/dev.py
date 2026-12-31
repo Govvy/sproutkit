@@ -61,6 +61,7 @@ def api_env_file(key: str) -> str:
         pass
     return value
 
+
 def dev_allowed_origins(web_port: str = WEB_PORT) -> list[str]:
     """Origins the API must accept for `make dev`.
 
@@ -71,6 +72,7 @@ def dev_allowed_origins(web_port: str = WEB_PORT) -> list[str]:
     refresh call otherwise. Anything the user configured in .env is kept,
     whitespace-stripped per entry: `a, b` in .env must allowlist `b`, since
     `" b"` matches no Origin header and the CSRF check rejects it."""
+    configured = os.environ.get("CORS_ORIGINS") or api_env_file("CORS_ORIGINS")
     return [
         o
         for o in dict.fromkeys(
@@ -80,14 +82,12 @@ def dev_allowed_origins(web_port: str = WEB_PORT) -> list[str]:
                     for port in (DEFAULT_WEB_PORT, web_port)
                     for host in ("localhost", "127.0.0.1")
                 ),
-                *(
-                    o.strip()
-                    for o in (os.environ.get("CORS_ORIGINS") or api_env_file("CORS_ORIGINS")).split(",")
-                ),
+                *(o.strip() for o in configured.split(",")),
             ]
         )
         if o
     ]
+
 
 def main() -> int:
     stop_signal = None
@@ -129,7 +129,7 @@ def main() -> int:
                 status = proc.poll()
                 if status is not None:
                     print(f"{name} exited (status {status}), stopping the other...")
-                    exit_code = status if status != 0 else exit_code
+                    exit_code = status
                     break
             if exit_code is not None:
                 break
@@ -152,7 +152,7 @@ def main() -> int:
 
 
 def kill_all(procs: dict, sig: int) -> None:
-    for name, proc in procs.items():
+    for proc in procs.values():
         if proc.poll() is not None:
             continue
         try:

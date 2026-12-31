@@ -151,6 +151,10 @@ class MemberStatus(StrEnum):
 # reactivates it). `invited` is active nowhere too — it has no writer and
 # survives only as a pre-0017 value, stated so a future invite-pending status
 # cannot reuse the value silently.
+#
+# This says who is a member. Which status an action accepts is decided per
+# action, in `_TRANSFER_ELIGIBLE`, `_SUSPEND_ALLOWED` and `_REACTIVATE_ALLOWED`
+# (`services/workspaces.py`).
 READS_AS_ACTIVE: dict[str, bool] = {
     MemberStatus.ACTIVE.value: True,
     MemberStatus.INVITED.value: False,

@@ -766,8 +766,9 @@ async def test_key_reaches_only_its_creators_notifications(app_client):
     a key resolves to its creator's `User` and reaches nothing that creator
     could not reach with a session. That is a claim about reach, so it is
     asserted as one — which scopes the endpoint *offers* is a different
-    statement. Drop the `user_id` predicate from the notification queries and
-    this is what goes red."""
+    statement. Drop the `user_id` predicate from the list, ack or delete query
+    and this is what goes red; the bulk and preference routes are in
+    `test_key_bulk_and_preference_routes_stay_with_their_creator`."""
     client = app_client
     owner = await register_user(client, "notif-owner@example.com")
     ws = await create_workspace(client, owner)
@@ -822,6 +823,55 @@ async def test_key_reaches_only_its_creators_notifications(app_client):
     ]:
         resp = await client.request(method, url, json=body, headers=kh)
         assert resp.status_code == status, (method, url, resp.status_code, resp.text)
+
+
+async def test_key_bulk_and_preference_routes_stay_with_their_creator(app_client):
+    """The routes that take no id, so nothing but the `user_id` predicate
+    separates one member's rows from another's."""
+    client = app_client
+    owner = await register_user(client, "scope-owner@example.com")
+    ws = await create_workspace(client, owner)
+    owner_headers = ws_headers(owner, ws["id"])
+    alice = await _add_member(client, owner_headers, ws["id"], "alice@example.com", "editor")
+    bob = await _add_member(client, owner_headers, ws["id"], "bob@example.com", "editor")
+    bob_headers = ws_headers(bob, ws["id"])
+    key = await _create_key(
+        client,
+        ws_headers(alice, ws["id"]),
+        "alice-notifs",
+        ["notification:read", "notification:update"],
+    )
+    kh = _key_headers(key["key"], ws["id"])
+
+    async def ok(method, path, headers, **kwargs):
+        resp = await client.request(
+            method, f"/api/v1/notifications{path}", headers=headers, **kwargs
+        )
+        assert resp.status_code == 200, (method, path, resp.text)
+        return resp.json()
+
+    # Far more than the few notifications Alice's own membership produces, some
+    # of which the bus may still be writing.
+    mine = await _insert_notification(ws["id"], await _user_id(client, alice), "Alice's alert")
+    bob_id = await _user_id(client, bob)
+    theirs = {await _insert_notification(ws["id"], bob_id, "Bob's alert") for _ in range(20)}
+    assert 1 <= (await ok("get", "/unread-count", kh))["count"] < len(theirs)
+
+    # read-all acknowledges Alice's rows and leaves every one of Bob's unread.
+    assert (await ok("patch", "/read-all", kh))["acknowledged"] < len(theirs)
+    acknowledged = {n["id"]: n["acknowledged"] for n in await ok("get", "", kh)}
+    assert acknowledged[mine] is True
+    assert (await ok("get", "/unread-count", bob_headers))["count"] >= len(theirs)
+
+    # Preferences: Alice's key neither reads nor writes Bob's.
+    untouched = {"channels": {}, "digest_enabled": False}
+    bobs = {"channels": {"member_joined": "off"}, "digest_enabled": True}
+    alices = {"channels": {"member_joined": "email"}, "digest_enabled": False}
+    await ok("put", "/preferences", bob_headers, json=bobs)
+    assert await ok("get", "/preferences", kh) == untouched
+    assert await ok("put", "/preferences", kh, json=alices) == alices
+    assert await ok("get", "/preferences", bob_headers) == bobs
+    assert await ok("get", "/preferences", ws_headers(alice, ws["id"])) == alices
 
 
 # ------------------------------------------------- authentication hygiene
@@ -949,6 +999,7 @@ async def test_superuser_key_cannot_reach_superuser_routes(app_client):
     key_headers = _key_headers(key["key"], ws["id"])
     victim_id = await _user_id(client, await register_user(client, "victim@example.com"))
     runs = await _seed_runs(ws["id"])
+    global_definition = await _seed_definition(None)
 
     surfaces = [
         ("get", "/api/v1/admin/users"),
@@ -957,10 +1008,12 @@ async def test_superuser_key_cannot_reach_superuser_routes(app_client):
         ("get", f"/api/v1/users/{victim_id}/export"),
         ("delete", f"/api/v1/users/{victim_id}"),
         # The same rule, reached through routes that resolve their own
-        # superuser check (`_require_run_access`) rather than through
-        # `require_superuser`.
+        # superuser check (`_require_run_access`, `_require_job_access`)
+        # rather than through `require_superuser`.
         ("get", f"/api/v1/jobs/runs/{runs['global']}"),
         ("get", f"/api/v1/jobs/runs/{runs['global']}/logs"),
+        ("get", f"/api/v1/jobs/{global_definition}"),
+        ("get", f"/api/v1/jobs/{global_definition}/runs"),
     ]
     for method, url in surfaces:
         resp = await client.request(method, url, headers=key_headers)
@@ -1212,58 +1265,54 @@ async def test_job_run_access_uses_the_keys_own_permissions(app_client):
     # to return without record_key_use. Each row names the permission its route
     # requires, so the key carries exactly that and no more — the second
     # request's refusal can then only be the quota's doing.
-    for method, url, key_name, required, charged_status, body, refused_body in [
-        ("get", f"/api/v1/jobs/runs/{runs['workspace']}", "quota-run", JOB_READ, 200, None, None),
-        (
-            "get",
-            f"/api/v1/jobs/runs/{runs['workspace']}/logs",
-            "quota-logs",
-            JOB_READ,
-            200,
-            None,
-            None,
-        ),
-        (
-            "get",
-            f"/api/v1/jobs/{runs['definition']}",
-            "quota-definition",
-            JOB_READ,
-            200,
-            None,
-            None,
-        ),
-        (
-            "get",
-            f"/api/v1/jobs/{runs['definition']}/runs",
-            "quota-runs",
-            JOB_READ,
-            200,
-            None,
-            None,
-        ),
-        (
-            "patch",
-            f"/api/v1/jobs/{runs['definition']}",
-            "quota-patch",
-            JOB_UPDATE,
-            200,
-            {"cron_schedule": "30 4 * * *"},
-            {"cron_schedule": "45 5 * * *"},
-        ),
-        (
-            "post",
-            f"/api/v1/jobs/{runs['definition']}/execute",
-            "quota-execute",
-            JOB_UPDATE,
-            201,
-            {},
-            {},
-        ),
+    definition_url = f"/api/v1/jobs/{runs['definition']}"
+    run_url = f"/api/v1/jobs/runs/{runs['workspace']}"
+    # One key per permission, uncapped, for the necessity half of each row.
+    only = {
+        permission: await _create_key(client, headers, f"only-{permission}", [permission])
+        for permission in (JOB_READ, JOB_UPDATE)
+    }
+    for row in [
+        {"method": "get", "url": "/api/v1/jobs", "required": JOB_READ},
+        {"method": "get", "url": run_url, "required": JOB_READ},
+        {"method": "get", "url": f"{run_url}/logs", "required": JOB_READ},
+        {"method": "get", "url": definition_url, "required": JOB_READ},
+        {"method": "get", "url": f"{definition_url}/runs", "required": JOB_READ},
+        {
+            "method": "patch",
+            "url": definition_url,
+            "required": JOB_UPDATE,
+            "body": {"cron_schedule": "30 4 * * *"},
+            "refused_body": {"cron_schedule": "45 5 * * *"},
+        },
+        {
+            "method": "post",
+            "url": f"{definition_url}/execute",
+            "required": JOB_UPDATE,
+            "status": 201,
+            "body": {},
+            "refused_body": {},
+        },
     ]:
-        capped = await _create_key(client, headers, key_name, [required], usage_quota=1)
+        method, url, required = row["method"], row["url"], row["required"]
+        body, refused_body = row.get("body"), row.get("refused_body")
+
+        # The other jobs permission does not open the route, so `required` is
+        # the one the route checks and not merely one that happens to be enough.
+        other_permission = JOB_UPDATE if required == JOB_READ else JOB_READ
+        denied = await client.request(
+            method,
+            url,
+            json=refused_body,
+            headers=_key_headers(only[other_permission]["key"], ws["id"]),
+        )
+        assert denied.status_code == 403, (method, url, denied.text)
+        assert denied.json()["detail"] == f"missing permission: {required}", (method, url)
+
+        capped = await _create_key(client, headers, f"{method} {url}", [required], usage_quota=1)
         capped_headers = _key_headers(capped["key"], ws["id"])
         first = await client.request(method, url, json=body, headers=capped_headers)
-        assert first.status_code == charged_status, (url, first.text)
+        assert first.status_code == row.get("status", 200), (method, url, first.text)
         assert first.headers["X-API-Key-Quota"] == "1", url
         assert first.headers["X-API-Key-Remaining"] == "0", url
         if url.endswith("/runs"):
@@ -1277,8 +1326,8 @@ async def test_job_run_access_uses_the_keys_own_permissions(app_client):
         assert second.status_code == 403, (url, second.text)
         assert "quota" in second.json()["detail"].lower(), url
         async with SessionFactory() as db:
-            row = await db.get(ApiKey, capped["id"])
-            assert row.usage_count == 1, (url, "a refused request must not spend a unit")
+            stored = await db.get(ApiKey, capped["id"])
+            assert stored.usage_count == 1, (url, "a refused request must not spend a unit")
 
     # The refused PATCH never reached the write: the definition still holds
     # the schedule the charged request set.
@@ -1529,7 +1578,8 @@ async def test_key_cannot_probe_definition_existence(app_client):
             ("get", f"/api/v1/jobs/{definition_id}/runs", None),
         ]:
             resp = await client.request(method, url, json=body, headers=kh)
-            answers.add((resp.status_code, resp.json().get("detail")))
+            is_json = resp.headers.get("content-type", "").startswith("application/json")
+            answers.add((resp.status_code, resp.json().get("detail") if is_json else resp.text))
             # A refusal carries no second signal: the quota headers and the
             # list route's X-Total-Count are set only on an authorizing branch.
             # These four asserts cannot fail today — Starlette builds a fresh
@@ -1580,6 +1630,7 @@ async def test_key_cannot_probe_definition_existence(app_client):
     assert missing_session.status_code == 404, missing_session.text
     global_session = await client.get(f"/api/v1/jobs/{global_id}", headers=auth_headers(owner))
     assert global_session.status_code == 403, global_session.text
+    assert global_session.json()["detail"] == "superuser access required", global_session.text
 
 
 async def test_permission_refusal_stays_distinct_from_the_deployment_admin_refusal(app_client):

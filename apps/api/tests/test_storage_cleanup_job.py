@@ -26,6 +26,7 @@ from src.storage.base import AccessDenied, ListPage, StorageUnavailable, StoredO
 from src.storage.local import LocalStorageAdapter
 from src.storage.memory import MemoryStorageAdapter
 from tests.conftest import run_job_via_scheduler
+from tests.test_oauth_linking import pg_session_factory, postgres_url  # noqa: F401
 
 NOW = datetime(2026, 1, 15, 12, 0, tzinfo=UTC)
 OLD = NOW - timedelta(hours=48)
@@ -332,6 +333,33 @@ async def test_multi_page_listing_and_ready_pages(monkeypatch):
         assert not await storage.exists(f"ws/orphan-{i}.txt")
     for i in range(3):
         assert await storage.exists(f"ws/live-{i}.txt")
+
+
+async def test_ready_pages_on_postgres(pg_session_factory):  # noqa: F811
+    """SQLite compares an id with any text; Postgres needs its type."""
+    async with pg_session_factory() as session:
+        # Two share a timestamp, so the page boundary also depends on the id.
+        for n, second in enumerate((0, 1, 1, 2, 3)):
+            session.add(
+                StoredFile(
+                    workspace_id=str(uuid.uuid4()),
+                    key=f"ws/{n}.txt",
+                    status="ready",
+                    created_at=RECENT + timedelta(seconds=second),
+                    size=1,
+                    content_type="text/plain",
+                    sha256="a" * 64,
+                )
+            )
+        await session.commit()
+        service = StoredFileService(session, storage=MemoryStorageAdapter())
+        seen, after = [], None
+        while page := await service.list_ready_page(after=after, limit=2):
+            seen += [row.key for row in page]
+            after = (page[-1].created_at, page[-1].id)
+
+    assert len(seen) == 5
+    assert set(seen) == {f"ws/{n}.txt" for n in range(5)}
 
 
 async def test_non_advancing_cursor_aborts_determination():

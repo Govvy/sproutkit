@@ -83,7 +83,7 @@ function providerVerbDeclarations(
   return { source, literal, declared, blocks };
 }
 
-test("the declared-key scan tolerates every function-member form", () => {
+test("the declared-key scan reads the enumerated function-member forms", () => {
   const members = [
     "  deleteMany: ({ resource }) => resource,\n",
     "  deleteMany: async ({ resource }) => resource,\n",
@@ -99,6 +99,19 @@ test("the declared-key scan tolerates every function-member form", () => {
     );
     assert.deepEqual(declared, ["deleteMany"], member);
     assert.ok(blocks.deleteMany.includes(member.trim()), member);
+  }
+});
+
+test("the declared-key scan does not read accessors or computed keys", () => {
+  for (const member of [
+    "  get deleteMany() { return base; },\n",
+    "  set deleteMany(v) {},\n",
+    `  ["deleteMany"]: ({ resource }) => resource,\n`,
+  ]) {
+    const { declared } = providerVerbDeclarations(
+      `export const dataProvider = {\n  ...base,\n${member}};\n`,
+    );
+    assert.ok(!declared.includes("deleteMany"), member);
   }
 });
 

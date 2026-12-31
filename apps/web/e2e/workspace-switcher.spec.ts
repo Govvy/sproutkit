@@ -8,17 +8,18 @@ import { IDENTITY, mockApi } from "./mock-api";
  * workspace name as plain text when the flag is set, as a picker when it is
  * not. Both branches must survive AppLayout passing the flag down as a prop.
  *
- * Every assertion is scoped to the sidebar header: the dashboard names the
- * same workspace, so a page-global query matches whichever element comes first
- * in the DOM instead of the switcher.
+ * Every assertion is scoped to the sidebar header or content: the dashboard
+ * names the same workspace, so a page-global query matches whichever element
+ * comes first in the DOM instead of the switcher.
  */
-test.describe("workspace switcher", () => {
-  const header = (page: Page) => page.locator('[data-sidebar="header"]');
-  const TWO_WORKSPACES = [
-    { id: "ws-1", name: "Acme Corp", slug: "acme-corp", role: "owner" },
-    { id: "ws-2", name: "Beta Corp", slug: "beta-corp", role: "member" },
-  ];
+const header = (page: Page) => page.locator('[data-sidebar="header"]');
+const content = (page: Page) => page.locator('[data-sidebar="content"]');
+const TWO_WORKSPACES = [
+  { id: "ws-1", name: "Acme Corp", slug: "acme-corp", role: "owner" },
+  { id: "ws-2", name: "Beta Corp", slug: "beta-corp", role: "member" },
+];
 
+test.describe("workspace switcher", () => {
   test("single-workspace mode shows the name without a picker", async ({ page }) => {
     await mockApi(page, { signedIn: true, identity: { ...IDENTITY, single_workspace: true } });
     await page.goto("/");
@@ -43,9 +44,22 @@ test.describe("workspace switcher", () => {
     });
     await page.goto("/");
 
-    await expect(page.getByText("You're not a member of any workspace yet.")).toBeVisible();
+    await expect(content(page).getByText("You're not a member of any workspace yet.")).toBeVisible();
+    await expect(content(page).getByRole("button", { name: "Create workspace" })).toBeVisible();
     await expect(header(page).getByRole("combobox")).toHaveCount(0);
     await expect(header(page).getByText("Acme Corp")).toHaveCount(0);
+  });
+
+  test("single-workspace mode offers no Create workspace button", async ({ page }) => {
+    await mockApi(page, {
+      signedIn: true,
+      identity: { ...IDENTITY, single_workspace: true, workspaces: [] },
+    });
+    await page.goto("/");
+
+    // The message shares the button's block, so the absence is read off a rendered one.
+    await expect(content(page).getByText(/This deployment allows one workspace\./)).toBeVisible();
+    await expect(content(page).getByRole("button", { name: "Create workspace" })).toHaveCount(0);
   });
 
   test("picking another workspace commits the selection", async ({ page }) => {

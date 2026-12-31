@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
-import { errorMessage } from "./errorMessage.ts";
+import { detailMessage, errorMessage } from "./errorMessage.ts";
 
 test("errorMessage renders the interceptor's message instead of [object Object]", () => {
   // 409 string detail: normalizeError copies the FastAPI detail onto message.
@@ -25,6 +25,42 @@ test("errorMessage renders the interceptor's message instead of [object Object]"
   assert.equal(errorMessage({}), "Request failed");
   assert.equal(errorMessage(null), "Request failed");
   assert.equal(errorMessage(undefined), "Request failed");
+});
+
+test("detailMessage turns a 422 validation list into readable text, never JSON", () => {
+  // The body FastAPI returns for POST /auth/register with a reserved-TLD email (#1781).
+  const detail = [
+    {
+      type: "value_error",
+      loc: ["body", "email"],
+      msg: "value is not a valid email address: The part after the @-sign is a special-use or reserved name that cannot be used with email.",
+      input: "ada@acme.test",
+      ctx: { reason: "The part after the @-sign is a special-use or reserved name that cannot be used with email." },
+    },
+  ];
+  const text = detailMessage(detail);
+  assert.equal(
+    text,
+    "value is not a valid email address: The part after the @-sign is a special-use or reserved name that cannot be used with email.",
+  );
+  assert.doesNotMatch(text ?? "", /[[{]/, "raw JSON leaked into the message");
+  assert.equal(
+    detailMessage([
+      { loc: ["body", "password"], msg: "String should have at least 8 characters" },
+      { loc: ["body", "first_name"], msg: "Field required" },
+    ]),
+    "String should have at least 8 characters; Field required",
+  );
+});
+
+test("detailMessage keeps strings, and yields null for objects, empties and nothing", () => {
+  assert.equal(detailMessage("Email already registered"), "Email already registered");
+  // Structured details (the 2FA challenge) are data for the caller, not text.
+  assert.equal(detailMessage({ code: "2fa_required", challenge_token: "t" }), null);
+  assert.equal(detailMessage(""), null);
+  assert.equal(detailMessage([]), null);
+  assert.equal(detailMessage(null), null);
+  assert.equal(detailMessage(undefined), null);
 });
 
 const srcRoot = fileURLToPath(new URL("..", import.meta.url));
@@ -57,8 +93,9 @@ const sweep = (message: string, pattern: RegExp): void => {
 
 
 // The cast body is shared so both sweeps widen together: `[^}]*` covers the member separators this repo
-// uses (`;`, `,`, `|`), cannot cross a `}`, and cannot cross a line break.
-const cast = String.raw`\((\w+) as \{ message\?: string\b[^}]*\s*\}\)\??\.message`;
+// uses (`;`, `,`, `|`) and cannot cross a `}`. It would cross a line break; the line-based walk above is
+// what keeps a cast split over two lines out of scope. `message` has to be the first member.
+const cast = String.raw`\((\w+) as \{ message\?: string\b[^}]*\}\)\??\.message`;
 const nullishSweep = new RegExp(String.raw`String\(` + cast + String.raw` \?\? \1\)`);
 const orStringSweep = new RegExp(cast + String.raw` \|\| String\(\1\)`);
 

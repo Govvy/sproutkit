@@ -1,7 +1,12 @@
 import time
 
+import pytest
+from sqlalchemy import update
+
 from src.core.security.ratelimit import SlidingWindowLimiter
-from src.core.security.totp import current_code, otpauth_uri, secret_from_base32
+from src.core.security.totp import current_code, otpauth_uri, secret_from_base32, verify
+from src.db.session import SessionFactory
+from src.models.workspace import User
 from tests.conftest import auth_headers, login, register_user
 
 
@@ -103,6 +108,59 @@ async def test_wrong_code_keeps_challenge(app_client, monkeypatch):
         },
     )
     assert resp.status_code == 200, resp.text
+
+
+async def test_wrong_code_keeps_setup(app_client):
+    """A typo while enrolling must not invalidate the QR code on the page."""
+    headers = auth_headers(await register_user(app_client, "totp-setup@example.com"))
+    setup_token, right = await _totp_for(app_client, headers)
+
+    async def enable(code):
+        return await app_client.post(
+            "/api/v1/auth/2fa/enable",
+            json={"setup_token": setup_token, "code": code},
+            headers=headers,
+        )
+
+    resp = await enable(_wrong_code(right))
+    assert resp.status_code == 400
+    assert resp.json()["code"] == "two_factor_code_invalid"
+    assert (await enable(right)).status_code == 200
+
+    # A finished setup cannot be used again.
+    resp = await enable(right)
+    assert resp.json()["code"] == "two_factor_setup_invalid"
+
+
+def test_non_ascii_digits_are_a_wrong_code():
+    # str.isdigit() is true for these, and hmac.compare_digest raises on them.
+    assert verify(b"secret", "\uff11\uff12\uff13\uff14\uff15\uff16") is None
+
+
+@pytest.mark.parametrize("route", ["change-password", "set-password"])
+async def test_wrong_codes_are_limited_when_the_password_changes(app_client, monkeypatch, route):
+    from src.settings import settings
+
+    monkeypatch.setattr(settings, "auth_rate_limit_max_attempts", 3)
+    email = f"totp-{route}@example.com"
+    headers = auth_headers(await register_user(app_client, email))
+    b32, _codes = await _enrol(app_client, headers)
+    body = {
+        "new_password": "NewPassword123!",
+        "code": _wrong_code(current_code(secret_from_base32(b32))),
+    }
+    if route == "change-password":
+        body["current_password"] = "Password123!"
+    else:
+        async with SessionFactory() as db:
+            await db.execute(update(User).where(User.email == email).values(password_hash=None))
+            await db.commit()
+
+    statuses = [
+        (await app_client.post(f"/api/v1/auth/{route}", json=body, headers=headers)).status_code
+        for _ in range(4)
+    ]
+    assert statuses == [400, 400, 400, 429]
 
 
 async def test_backup_code_login_single_use(app_client):

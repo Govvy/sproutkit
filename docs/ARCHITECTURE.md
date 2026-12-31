@@ -14,7 +14,7 @@ as a coherent, tested reference implementation you can build a product on.
 apps/api        FastAPI service: auth, workspaces, members, roles, invitations,
                 API keys, notifications, scheduled jobs, outbound webhooks,
                 WS realtime.
-apps/web        Refine.dev SPA (React + Antd).
+apps/web        Refine.dev SPA (React + shadcn/ui on Radix and Tailwind).
 infra/          docker-compose, Dockerfiles, Helm chart, Terraform.
 ```
 
@@ -25,19 +25,66 @@ horizontally behind an ingress; NATS JetStream is the event backbone.
 
 ## 3. Domain model
 
+The template's tables, in three groups. Each line is labelled with the column
+that makes the link, which is on the child table. A circle at the parent end
+means the column can be empty.
+
+Only the links marked `(FK)` are foreign keys in the database. The others are
+plain id columns that the code keeps consistent: deleting a workspace, for
+example, deletes its rows through `apps/api/src/db/cascade.py`. The diagrams show
+the main links, not every id column: `created_by_user_id`, for one, is left out.
+
+`apps/api/tests/test_architecture_doc.py` compares these diagrams, and the event
+tables in section 6, with the code.
+
+**Identity and access**
+
+```mermaid
+erDiagram
+    users ||--o| user_profiles : "user_id (FK)"
+    users ||--o| user_totp_credentials : "user_id (FK)"
+    users ||--o{ oauth_accounts : "user_id (FK)"
+    users ||--o{ refresh_tokens : user_id
+    users ||--o{ auth_tokens : user_id
+    users ||--o{ workspace_members : user_id
+    workspaces ||--o{ workspace_members : workspace_id
+    roles ||--o{ workspace_members : role_id
+    workspaces ||--o{ roles : workspace_id
+    workspaces ||--o{ invitations : workspace_id
+    roles ||--o{ invitations : role_id
+    workspaces ||--o{ api_keys : workspace_id
+    workspaces ||--o{ stored_secrets : workspace_id
 ```
-User ──< WorkspaceMember >── Workspace (slug, name)
-  │        (role_id, status)         │
-  │                                  ├──< Role >── (permissions: string set)
-  │                                  ├──< Invitation > (email, role_id, token, status)
-  │                                  ├──< ApiKey > (name, key_prefix, permissions, revoked_at)
-  │                                  ├──< WebhookSubscription > (url, event filter, active)
-  │                                  │     └──< WebhookDelivery > (status, attempts, backoff)
-  │                                  ├──< JobDefinition > (cron, params, enabled)
-  │                                  │     └──< JobRun > (status, params snapshot, logs)
-  │                                  └──< AuditLogEntry > (immutable, workspace-wide)
-  ├──< RefreshToken >──< Notification > (user_id, type, payload, acknowledged_at)
-  └──< UserProfile > (1:1 users, custom_data JSON, phone/timezone/locale etc.)
+
+**Conversations, notifications and files**
+
+```mermaid
+erDiagram
+    workspaces ||--o{ conversations : workspace_id
+    conversations ||--o{ conversation_participants : conversation_id
+    users |o--o{ conversation_participants : user_id
+    conversations ||--o{ messages : conversation_id
+    users |o--o{ messages : sender_user_id
+    workspaces ||--o{ notifications : workspace_id
+    users ||--o{ notifications : user_id
+    users ||--o{ notification_preferences : user_id
+    workspaces ||--o{ stored_files : workspace_id
+```
+
+A stored file can name what it belongs to, such as a message, in `owner_type`
+and `owner_id`.
+
+**Jobs, webhooks and audit**
+
+```mermaid
+erDiagram
+    workspaces |o--o{ job_definitions : workspace_id
+    job_definitions ||--o{ job_runs : definition_id
+    job_runs ||--o{ job_logs : run_id
+    workspaces ||--o{ webhook_subscriptions : workspace_id
+    webhook_subscriptions ||--o{ webhook_deliveries : subscription_id
+    workspaces |o--o{ audit_log_entries : workspace_id
+    users |o--o{ audit_log_entries : actor_user_id
 ```
 
 - **Workspace** — the tenancy boundary. Every workspace-scoped request carries
@@ -60,7 +107,7 @@ User ──< WorkspaceMember >── Workspace (slug, name)
   subscription, HMAC-signed, retried with backoff (1m→5m→30m→2h→12h, 6
   attempts) until success or `exhausted`. The signing secret lives in the
   `SecretStore`, returned once at creation. See `docs/WEBHOOKS.md`.
-- **UserProfile** — 1:1 with `User` (`user_id` PK FK CASCADE), 9 common columns (`first_name`, `last_name`, `bio`, `phone_number`, `timezone`, `locale`, `date_of_birth`, `website_url`, `location`) + schemaless `custom_data JSON DEFAULT {}` (Merge Patch, 50 keys / 16 KiB). Lazily auto-created on `GET /me/profile` or `GET /auth/me` (ON CONFLICT), cascade-deleted with `User`. Cross-user read is workspace-bounded (404 if not co-member nor superuser) with redacted projection (`phone_number`, `date_of_birth`, `_private*` stripped). See `docs/providers/profile.md` for extension seam.
+- **UserProfile** — 1:1 with `User` (`user_id` PK FK CASCADE), 9 common columns (`first_name`, `last_name`, `bio`, `phone_number`, `timezone`, `locale`, `date_of_birth`, `website_url`, `location`) + schemaless `custom_data JSON DEFAULT {}` (Merge Patch, 50 keys / 16 KiB). Lazily auto-created on `GET /me/profile` or `GET /auth/me` (ON CONFLICT), cascade-deleted with `User`. Cross-user read is workspace-bounded (404 if not co-member nor superuser) with redacted projection (`phone_number`, `date_of_birth`, `_private*` stripped).
 - **JobDefinition / JobRun** — DB-backed scheduled jobs (see §7).
 - **Notification** — persisted per user/workspace, acknowledged via
   `PATCH /notifications/{id}`; pushed in realtime over WebSockets.
@@ -84,9 +131,10 @@ User ──< WorkspaceMember >── Workspace (slug, name)
   - `admin` — manage members, roles, invitations, jobs
   - `editor` — read, manage API keys
   - `viewer` — read-only
-- Role names are stripped on write (`POST /roles`, `PATCH /roles/{id}`) and
-  compared exactly on read, so a row written before the strip existed can hold
-  a padded name that no lookup (auto-join, name-based role lookups) matches.
+- Role names are stripped on write (`POST /roles`, `PATCH /roles/{id}`).
+  Lookups by name fold case but not padding, so a row written before the strip
+  existed can hold a padded name that no lookup (auto-join, name-based role
+  lookups) matches.
   Remediation: rename the row with `PATCH /roles/{id}` — the payload name is
   stripped and the row's own id is excluded from the duplicate check, so
   resubmitting the row's padded name rewrites it stripped. A row named `Owner`
@@ -123,17 +171,19 @@ use a short negative-cache on `(sid -> revoked)` with TTL, not a redesign.
 Pre-deploy access tokens without `sid` are grandfathered (valid until
 expiry, ≤15 min residual window).
 
-Upgrading from a release without the quota window: migration `0019` seeds
-`usage_window_count` from the lifetime `usage_count` and `usage_window_start`
-from the start of the current month, so a key that had already exhausted its
-old lifetime quota stays rejected until the next month boundary.
-From that boundary on every key gets a fresh monthly budget, so a key that had
-*not* exhausted its old lifetime cap is now renewable rather than one-shot.
+Upgrading from a release without the quota window: for keys that have a
+`usage_quota`, migration `0019` seeds `usage_window_count` from the lifetime
+`usage_count` and `usage_window_start` from the start of the current month, so a
+key that had already exhausted its old lifetime quota stays rejected until the
+next month boundary. From that boundary on every key gets a fresh monthly
+budget, so a key that had *not* exhausted its old lifetime cap is now renewable
+rather than one-shot. A key without a quota keeps an empty window, which opens
+on its first use.
 
 ## 6. Events & pub/sub
 
 ```
-events/subjects.py     subject constants (workspaces.*, apikeys.*, audit.*, notifications.*, jobs.*)
+events/subjects.py     subject constants (workspaces.*, apikeys.*, audit.*, notifications.*, conversations.*, jobs.*)
 events/bus.py          EventBus ABC: publish, subscribe(name=), start, stop
 events/inprocess.py    InProcessEventBus  (dev: asyncio in-process)
 events/nats.py         NatsEventBus       (prod: NATS JetStream, streams + durable consumers)
@@ -172,16 +222,17 @@ workflows/*.py         subscribers orchestrated by a small WorkflowRegistry
     can be lost until that replica starts again.
   - Messages are kept for 7 days, acked or not. There is no count or size
     bound, so storage volume is the only other limit; operators size the
-    NATS volume for 7 days of event traffic. A handler that fails for longer
-    than 7 days loses the events that expire.
+    NATS volume for 7 days of event traffic. Events that no replica consumes
+    within 7 days expire.
   - Each handler is its own durable consumer, `st-<subject>--<handler name>`,
     **shared by name across replicas** (queue-group semantics). Several
     handlers on one subject each receive every event. A handler added to an
     existing stream receives only events published after it was added; on a
     stream created by the same start it receives everything from the start.
-  - Handlers ack after success / nack on failure (redelivery, bounded by
-    `max_deliver`). Publishes issued before the bus connects are buffered and
-    flushed on start.
+  - Handlers ack after success / nack on failure. A failed event is redelivered
+    after a growing wait, from 1 second to 5 minutes. After 10 attempts, about
+    19 minutes in all, it is not delivered to that handler again. Publishes
+    issued before the bus connects are buffered and flushed on start.
   - Durable subscriptions on transient subjects are rejected (a durable
     consumer there would never receive anything and would silently accumulate).
   - A work-queue stream left from an older build makes `start()` fail with a
@@ -203,15 +254,19 @@ Durable subjects (persisted; each handler receives every event once, load-balanc
 | `workspaces.member.removed` | publish `notifications.requested` for the removed member |
 | `notifications.requested` | deliver the request per recipient (channel preference, row, immediate email); distinct from the transient `notifications.created` fan-out below |
 | `workspaces.invitation.created` | email unregistered invitees; a failed send is audited (`invitation.email_failed`) |
-| `workspaces.created` | provisioning/analytics hook (TODO) |
+| `workspaces.created` | create the new workspace's scheduled job definitions |
 | `audit.entry.created` | persist an AuditLogEntry row |
-| `apikeys.created` / `apikeys.revoked` | security/monitoring hook (TODO) |
+| `apikeys.created` / `apikeys.updated` / `apikeys.revoked` | security/monitoring hook (TODO) |
+| `conversations.message.created` | publish `notifications.requested` for the participants other than the sender |
+| `jobs.execute` | run one scheduled job (see §7) |
 
-Transient subject (core NATS, realtime fan-out, no persistence):
+Transient subjects (core NATS, realtime fan-out, no persistence):
 
 | Subject | Workflow |
 | --- | --- |
 | `notifications.created` | push to the user's WebSocket sessions |
+| `conversations.message.live` | push the new message to the participants' WebSocket sessions |
+| `conversations.renamed` | push the new title to the participants' WebSocket sessions |
 
 Every user/automatic action publishes an audit event (`audit.entry.created`):
 `user.register/login/token_refresh/logout`, `workspace.created/updated/deleted`,
@@ -269,9 +324,12 @@ that pass neither `default_sort` nor a client sort still emit no `ORDER BY`.
 
 ## 10. Deployment
 
-- **Dev**: docker-compose → postgres + nats; run `make api` / `make web` from terminal
+- **Dev**: `make dev` from the terminal, with embedded Postgres; `make nats-up` adds NATS
+  in Docker (optional)
 - **Container**: `infra/docker/` (multi-stage Dockerfiles)
 - **Kubernetes**: `infra/helm/sproutkit` (api, web, postgres optional, nats optional, ingress, secrets)
-- **Cloud**: `infra/terraform/` example — AWS EKS + RDS + NATS on EKS via Helm
-  (same chart used for GCP GKE / Azure AKS)
+- **Cloud**: `infra/terraform/aws` example — a VPC and an EKS cluster running the Helm
+  chart, with Postgres and NATS inside the cluster (same chart used for GCP GKE /
+  Azure AKS). For a managed database, set `postgres.enabled=false` in the chart
+  values and point `DATABASE_URL` at it
 - All services 12-factor: config via env, structured logs, `/healthz` + `/readyz`

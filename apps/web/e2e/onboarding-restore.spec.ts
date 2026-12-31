@@ -23,13 +23,14 @@ test.describe("onboarding restore", () => {
     await page.keyboard.press("Enter");
 
     // By role, not by text: the focus move only announces a heading if the
-    // title is one, and a plain div matches the text query. The level is
-    // pinned because h2 is the level the card's place in the page outline
-    // depends on, and a name-only query also matches h1 or h3.
-    const heading = page.getByRole("heading", { name: "Get set up", level: 2 });
+    // title is one, and a plain div matches the text query. The level is pinned
+    // because a name-only query matches any level.
+    const heading = page.getByRole("heading", { name: "Get set up", exact: true, level: 2 });
     await expect(heading).toHaveCount(1);
     await expect(heading).toBeVisible();
     await expect(heading).toHaveAccessibleName("Get set up");
+    // The card is for someone who already has a workspace (#758).
+    await expect(page.locator('a[href="/workspaces/create"]')).toHaveCount(0);
     // The focus move is what tells a screen reader the card is back, so it has
     // to survive the styling fix.
     await expect(heading).toBeFocused();

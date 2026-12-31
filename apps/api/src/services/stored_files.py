@@ -7,7 +7,7 @@ from collections.abc import AsyncIterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete, select, tuple_, update
+from sqlalchemy import delete, literal, select, tuple_, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -603,7 +603,9 @@ class StoredFileService:
             after_at, after_id = after
             stmt = stmt.where(
                 tuple_(StoredFile.created_at, StoredFile.id)
-                > tuple_(ensure_utc(after_at), after_id)
+                # A tuple does not pass its column types on to plain values, and
+                # Postgres refuses to compare a uuid with text.
+                > tuple_(ensure_utc(after_at), literal(after_id, StoredFile.id.type))
             )
         stmt = stmt.order_by(StoredFile.created_at.asc(), StoredFile.id.asc()).limit(limit)
         return list((await self._session.execute(stmt)).scalars().all())
