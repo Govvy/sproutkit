@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Sequence
 from datetime import timedelta
 from typing import Any
 
@@ -109,6 +110,18 @@ def job_run_to_dict(r: JobRun, *, schema: dict | None = None) -> dict:
     if schema is not None:
         data["params"] = _mask_params(schema, r.params)
     return data
+
+
+# Each id is a query argument, and Postgres takes at most 32767.
+DELETE_BATCH_SIZE = 10_000
+
+
+async def delete_runs(session: AsyncSession, run_ids: Sequence[str]) -> None:
+    """Delete runs and their logs in batches, without committing."""
+    for start in range(0, len(run_ids), DELETE_BATCH_SIZE):
+        batch = run_ids[start : start + DELETE_BATCH_SIZE]
+        await session.execute(delete(JobLogEntry).where(JobLogEntry.run_id.in_(batch)))
+        await session.execute(delete(JobRun).where(JobRun.id.in_(batch)))
 
 
 def job_log_to_dict(e: JobLogEntry) -> dict:
@@ -500,8 +513,7 @@ class JobService:
             stale = (await self._session.execute(ids_stmt)).scalars().all()
             if not stale:
                 continue
-            await self._session.execute(delete(JobLogEntry).where(JobLogEntry.run_id.in_(stale)))
-            await self._session.execute(delete(JobRun).where(JobRun.id.in_(stale)))
+            await delete_runs(self._session, stale)
             removed += len(stale)
         if removed:
             await self._session.commit()

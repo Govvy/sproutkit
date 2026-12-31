@@ -158,7 +158,8 @@ async def retention_cleanup(ctx: JobContext) -> None:
 
     from src.models.audit import AuditLogEntry
     from src.models.core import Notification
-    from src.models.jobs import JobLogEntry, JobRun
+    from src.models.jobs import JobRun
+    from src.services.jobs import delete_runs
     from src.settings import settings
 
     now = now_utc()
@@ -172,8 +173,7 @@ async def retention_cleanup(ctx: JobContext) -> None:
                 .all()
             )
             if stale:
-                await session.execute(delete(JobLogEntry).where(JobLogEntry.run_id.in_(stale)))
-                await session.execute(delete(JobRun).where(JobRun.id.in_(stale)))
+                await delete_runs(session, stale)
                 runs_removed = len(stale)
         notifs_removed = 0
         if settings.notifications_retention_days > 0:
