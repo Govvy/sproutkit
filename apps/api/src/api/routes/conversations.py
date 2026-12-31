@@ -53,7 +53,7 @@ _MESSAGE_FILTERABLE: set[str] = set()
 
 
 def _parse_archived(raw: str | None) -> bool | None:
-    """`?archived=` (or `archived_eq`, `filter[archived]`): default False, null-ish means all."""
+    """`?archived=` (or `filter[archived]=`): default False, null-ish means all."""
     if raw is None:
         return False
     lv = raw.strip().lower()
@@ -121,6 +121,10 @@ async def list_conversations(
     stmt = service.conversation_list_stmt(
         user_id=user.id, workspace_id=workspace_id, archived=archived, q=q
     )
+    # Ties on the requested column order by `created_at` before `apply_query`'s `id`.
+    if spec.sort_by and "created_at" not in spec.sort_by:
+        spec.sort_by.append("created_at")
+        spec.sort_order.append(spec.sort_order[-1])
     try:
         stmt = apply_query(
             stmt,

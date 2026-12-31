@@ -457,7 +457,7 @@ async def test_text_only_shapes_gain_empty_attachments(app_client):
 async def test_conversation_list_query_contract(app_client):
     """`GET /conversations` goes through `apply_query` (CONV-API-02, #2061).
 
-    Pins what the Inbox sends (`archived=`, `q_like=`, `_sort=last_message_at`),
+    Pins what the Inbox sends (`archived=`, `q=`, `_sort=last_message_at`),
     the order when no sort is sent (latest activity first), an explicit sort, the empty
     `?sort[]=` (#1055), and that an unknown filter is now refused rather than
     silently ignored.
@@ -501,6 +501,24 @@ async def test_conversation_list_query_contract(app_client):
     assert await ids("_sort=title&_order=asc") == [newer["id"], older["id"]]
     assert await ids("_sort=title&_order=desc") == [older["id"], newer["id"]]
 
+    # A tie on the sorted column falls back to `created_at`, not to the uuid4 `id`.
+    tied = await _open_conversation(client, owner, ws, members)
+    low, high = sorted([older["id"], tied["id"]])
+    async with SessionFactory() as session:
+        for conv_id, offset in ((high, 0), (low, 1)):
+            await session.execute(
+                update(Conversation)
+                .where(Conversation.id == conv_id)
+                .values(created_at=stamp + timedelta(minutes=offset))
+            )
+        await session.commit()
+    assert await ids("_sort=title&_order=asc") == [newer["id"], high, low]
+    assert await ids("_sort=title&_order=desc") == [low, high, newer["id"]]
+    shelved = await client.patch(
+        f"/api/v1/conversations/{tied['id']}/archive", json={"archived": True}, headers=headers
+    )
+    assert shelved.status_code == 200, shelved.text
+
     # The Inbox's search and archive filters still reach the service.
     assert await ids("q_like=budg") == [newer["id"]]
     assert await ids("q=kick") == [older["id"]]
@@ -509,8 +527,8 @@ async def test_conversation_list_query_contract(app_client):
     )
     assert archived.status_code == 200, archived.text
     assert await ids("archived=false") == [newer["id"]]
-    assert await ids("archived=true") == [older["id"]]
-    assert sorted(await ids("archived=null")) == sorted([older["id"], newer["id"]])
+    assert sorted(await ids("archived=true")) == sorted([older["id"], tied["id"]])
+    assert len(await ids("archived=null")) == 3
 
     # Not a column filter on this route: refused, where it used to be ignored.
     for query in ("title=Budget", "workspace_id=x", "filter[title][eq]=Budget"):
@@ -568,3 +586,98 @@ async def test_message_list_query_contract(app_client):
     missing = "/api/v1/conversations/00000000-0000-0000-0000-000000000000/messages"
     assert (await client.get(missing, headers=headers)).status_code == 404
     assert (await client.get(f"{missing}?sender_id=x", headers=headers)).status_code == 422
+
+
+async def test_list_query_params_cannot_reach_hidden_rows(app_client):
+    """No filter, sort, search or id parameter widens what a caller can read (#2061)."""
+    client = app_client
+    owner, ws, members = await _setup(client)
+    headers = ws_headers(owner["tokens"], ws["id"])
+    mine = await _open_conversation(client, owner, ws, members)
+
+    # Owner is in neither: one in the same workspace, one in another.
+    async def hidden_conversation(user, workspace, participants) -> dict:
+        resp = await client.post(
+            "/api/v1/conversations",
+            json={
+                "title": "Secret",
+                "participant_user_ids": participants,
+                "initial_message": "classified",
+            },
+            headers=ws_headers(user, workspace["id"]),
+        )
+        assert resp.status_code == 201, resp.text
+        return resp.json()
+
+    hidden = await hidden_conversation(members[0]["tokens"], ws, [members[1]["id"]])
+    outsider = await register_user(client, "outsider@example.com")
+    other_ws = await create_workspace(client, outsider, "Other Corp")
+    colleague = await _add_member(client, outsider, other_ws, "c@example.com", "editor")
+    foreign = await hidden_conversation(outsider, other_ws, [colleague["id"]])
+
+    for extra in (hidden["id"], foreign["id"]):
+        for query in (f"id={extra}", f"ids[]={extra}", "q=classified", "q_like=Secret"):
+            for archived in ("false", "null"):
+                resp = await client.get(
+                    f"/api/v1/conversations?{query}&archived={archived}", headers=headers
+                )
+                assert resp.status_code == 200, (query, resp.text)
+                assert resp.json() == [], query
+                assert resp.headers["X-Total-Count"] == "0"
+    # `ids[]` binds to the UUID column, so a malformed one is the app-wide 404.
+    bad = await client.get("/api/v1/conversations?ids[]=not-a-uuid", headers=headers)
+    assert bad.status_code == 404, bad.text
+    both = await client.get(
+        f"/api/v1/conversations?ids[]={mine['id']}&ids[]={hidden['id']}", headers=headers
+    )
+    assert [c["id"] for c in both.json()] == [mine["id"]]
+    assert both.headers["X-Total-Count"] == "1"
+
+    # A message id from another conversation selects nothing from this one.
+    theirs = await client.get(
+        f"/api/v1/conversations/{hidden['id']}/messages",
+        headers=ws_headers(members[0]["tokens"], ws["id"]),
+    )
+    resp = await client.get(
+        f"/api/v1/conversations/{mine['id']}/messages?ids[]={theirs.json()[0]['id']}",
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == []
+    assert resp.headers["X-Total-Count"] == "0"
+
+    for field in ("id", "workspace_id", "last_message_preview", "archived_at", "last_read_at"):
+        resp = await client.get(f"/api/v1/conversations?_sort={field}", headers=headers)
+        assert resp.status_code == 422, (field, resp.text)
+    for query in ("_sort=body", "_sort=sender_id", "body_like=class", "conversation_id=x"):
+        resp = await client.get(
+            f"/api/v1/conversations/{mine['id']}/messages?{query}", headers=headers
+        )
+        assert resp.status_code == 422, (query, resp.text)
+
+
+async def test_message_list_query_errors_hide_conversation_existence(app_client):
+    """A rejected query answers the same whether or not the conversation is there (#2061)."""
+    client = app_client
+    owner, ws, members = await _setup(client)
+    conv = await _open_conversation(client, owner, ws, members)
+    outsider = await register_user(client, "outsider@example.com")
+    other_ws = await create_workspace(client, outsider, "Other Corp")
+    missing = "00000000-0000-0000-0000-000000000000"
+    other_headers = ws_headers(outsider, other_ws["id"])
+
+    async def answer(conversation_id: str, query: str, headers: dict) -> tuple[int, dict]:
+        resp = await client.get(
+            f"/api/v1/conversations/{conversation_id}/messages?{query}", headers=headers
+        )
+        return resp.status_code, resp.json()
+
+    for query in ("body=hello", "_sort=body", "_order=sideways", "_start=2&_end=1"):
+        existing = await answer(conv["id"], query, other_headers)
+        assert existing[0] == 422, (query, existing)
+        assert existing == await answer(missing, query, other_headers)
+    # Another workspace's conversation looks exactly like a missing one.
+    for query in ("", f"ids[]={missing}", "ids[]=not-a-uuid"):
+        existing = await answer(conv["id"], query, other_headers)
+        assert existing[0] == 404, (query, existing)
+        assert existing == await answer(missing, query, other_headers)
