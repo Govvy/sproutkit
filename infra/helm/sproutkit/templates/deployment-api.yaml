@@ -34,6 +34,10 @@ spec:
               value: {{ .Values.corsOrigins | quote }}
             - name: FRONTEND_URL
               value: {{ .Values.frontendUrl | quote }}
+            {{- with .Values.api.forwardedAllowIps }}
+            - name: FORWARDED_ALLOW_IPS
+              value: {{ . | quote }}
+            {{- end }}
           {{- if .Values.existingSecret }}
           envFrom:
             - secretRef:
